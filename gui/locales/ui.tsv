@@ -273,3 +273,28 @@ Vom Hauptgerät geändert	Changed by the main machine
 Änderung des Hauptgeräts nicht übernommen	The main machine's change was not taken
 Nicht geschickt	Not sent
 Im Datenordner	In the data folder
+Automatik: verleiht von selbst, was gerade frei ist – ohne dich zu stören	Automatic: lends by itself what is free right now – without getting in your way
+Misst laufend, was deine Programme brauchen, lässt eine Reserve frei und gibt Leistung sofort zurück, wenn du sie brauchst. Aufträge laufen dabei mit niedriger Priorität.	It keeps measuring what your programs need, leaves a reserve free and gives power back at once when you need it. Jobs run at low priority while it does.
+automatisch · gerade {} von {}	automatic · {} of {} right now
+automatisch	automatic
+Auslastung ausblenden	Hide the load
+Auslastung …	Load …
+Erst ab Version 0.1.8: vorher dort das Update einspielen.	From version 0.1.8 on only: install the update there first.
+Auslastung dieses Geräts	This machine's load
+offline – Stand {}	offline – as of {}
+gerade gemessen	measured just now
+gemessen vor {} Sekunden	measured {} seconds ago
+{} % · {} von {} Speicher	{} % · {} of {} memory
+{} % ausgelastet	{} % busy
+Grafikkarte	Graphics card
+keine Angabe von diesem Gerät	this machine gives no reading
+Programm	Program
+CPU	CPU
+GPU	GPU
+Auftrag	job
+Automatik: Das Gerät verleiht gerade {} von {} Prozessoren und {} Arbeitsspeicher – was andere Programme dort frei lassen.	Automatic: the machine lends {} of {} processors and {} of memory right now – what other programs there leave free.
+Eingestellt: Das Gerät verleiht {} von {} Prozessoren und {} Arbeitsspeicher.	As set: the machine lends {} of {} processors and {} of memory.
+Aufträge von hier nutzen gerade {} % der Prozessoren und {}, alle anderen Programme {} % und {}.	Jobs from here take {} % of the processors and {} right now, all other programs {} % and {}.
+Zu sehen sind die {} Programme mit dem meisten Verbrauch, von {} Prozessen.	Shown are the {} programs that take the most, of {} processes.
+Automatik: verleiht von selbst, was dort gerade frei ist – ohne den Nutzer zu stören	Automatic: lends by itself what is free there right now – without getting in its user's way
+von selbst, was dort gerade frei ist · {} für Projekte	by itself what is free there right now · {} for projects

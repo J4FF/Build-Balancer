@@ -367,6 +367,32 @@ dropped fails with a message that says so, and sending the project again repairs
   the drive letters with a medium on Windows, what is mounted from a drive on Linux
   (`/proc/mounts`, without the system's own and network mounts), `/` and `/Volumes/*` on
   macOS.
+- **The machine's load.** A thread of the worker looks at the machine as a task manager does
+  (`bb_exec::LoadMeter`): every process with its name, its memory and the processor time it
+  took, in the unit of the machine's own counters, so a share is the difference between two
+  looks. Windows asks `NtQuerySystemInformation` (one call, and it tells of the processes a
+  user may not open -- the virus scanner is often the busy one), Linux reads
+  `/proc/<pid>/status` and `stat`, macOS `proc_pidinfo` (the user's own processes). The
+  graphics processors: on Windows the system's counters "GPU Engine" and "GPU Adapter
+  Memory" through pdh.dll, with names and memory from DXGI -- both loaded from the system
+  folder when asked for, so the programs start on a Windows without them; an adapter that
+  shares its name with another and has one kind of engine only is a virtual display's and
+  left out. On Linux `nvidia-smi` and the amdgpu driver's files; on macOS nothing tells.
+  `load::Snapshot` puts every process of one name together, tells a job's apart (the process
+  trees the job threads keep, and what those started since), keeps the ones that take the
+  most, and goes into the status (`tasks`, `gpus`, `load_cpu`, `jobs_cpu`). A look is taken
+  every ten seconds; every two while the order `watch` is fresh (the main machine sends it
+  while someone looks: `bb top`, the open view in the app) or the machine lends by itself.
+- **Lending by itself** (`Config::auto`). What is lent is then not what is set but what
+  `load::Auto` finds free: all processors less what everything but the jobs (and the worker
+  itself) took at its peak in the last half minute, less the better part of one; all memory
+  less the others' peak, less an eighth (1 to 4 GiB). `Worker::lent()` is the one place that
+  says what is lent, set or measured; jobs are dealt from all processors then, since the
+  number changes while they run. Shrinking never ends a job: it runs at low priority (always,
+  in this mode), so the system gives the processors to the machine's own programs first, and
+  only when less than a twentieth of the memory is free does the job furthest above what it
+  asked for have to go. A job that asks for more memory than is free right now waits rather
+  than being refused. The disk is not part of it.
 - **Set from the main machine.** The order `offer.set` carries an `OfferChange`: what is
   to be lent from now on, each value written as `bb-worker config` takes it ("8", "50%",
   "16G", "E:/=off"; "" leaves it as it is), so a share is resolved on the machine it is a

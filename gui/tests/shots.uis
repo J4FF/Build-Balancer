@@ -12,6 +12,10 @@ shot docs/img/machines.png
 click #1158
 shot docs/img/machine-offer.png
 click #1162
+# ... and as a task manager shows it: its load and the programs that take the most
+click #1122
+shot docs/img/machine-load.png
+click #1122
 click #1002
 shot docs/img/pairing.png
 click #1012

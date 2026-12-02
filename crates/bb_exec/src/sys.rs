@@ -41,9 +41,34 @@ pub struct ProcInfo {
     pub rss: u64,
 }
 
+/// a process as a task manager lists it
+#[derive(Clone, Debug, Default)]
+pub struct Task {
+    pub pid: u32,
+    pub parent: u32,
+    /// its program's name ("cargo.exe", "rustc")
+    pub name: String,
+    /// resident memory in bytes
+    pub rss: u64,
+    /// the processor time it took so far, in the unit of cpu_times()
+    pub cpu: u64,
+}
+
+/// a graphics processor right now
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gpu {
+    pub name: String,
+    /// how busy it is, in percent
+    pub busy: u32,
+    /// its own memory in bytes (0: the system does not say)
+    pub mem_used: u64,
+    pub mem_total: u64,
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::ProcInfo;
+    use super::{Gpu, ProcInfo, Task};
+    use alloc::string::String;
     use alloc::vec::Vec;
 
     #[repr(C)]
@@ -104,6 +129,322 @@ mod imp {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
         fn CloseHandle(handle: isize) -> i32;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemCounters, size: u32) -> i32;
+        fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> usize;
+    }
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+    }
+
+    /// a value of type T at `off` bytes behind `p`, wherever that lies
+    ///
+    /// SAFETY: `p + off .. p + off + size_of::<T>()` has to lie inside a live buffer.
+    unsafe fn rd<T: Copy>(p: *const u8, off: usize) -> T {
+        // SAFETY: the caller's.
+        unsafe { core::ptr::read_unaligned(p.add(off) as *const T) }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+
+    /// Every process with its name, memory and processor time, in one call: what the task
+    /// manager asks as well.  It also tells of the processes a plain user may not open (the
+    /// system's, the virus scanner's), which are often the busy ones.
+    pub fn tasks() -> Vec<Task> {
+        /// SystemProcessInformation, and "the buffer is too small"
+        const PROCESSES: u32 = 5;
+        const TOO_SMALL: i32 = 0xC000_0004u32 as i32;
+        /// the fixed part of SYSTEM_PROCESS_INFORMATION that is read here (64-bit Windows)
+        const RECORD: usize = 0x98;
+        let mut out = Vec::new();
+        if core::mem::size_of::<usize>() != 8 {
+            return out;
+        }
+        // (64-bit words: the records hold such values and start at multiples of eight)
+        let mut buf = alloc::vec![0u64; 1 << 16];
+        for _ in 0..5 {
+            let len = buf.len() * 8;
+            let mut need = 0u32;
+            // SAFETY: the buffer is as long as the call is told.
+            let r = unsafe { NtQuerySystemInformation(PROCESSES, buf.as_mut_ptr() as *mut u8, len as u32, &mut need) };
+            if r == TOO_SMALL {
+                // (processes come between two calls: with room to spare)
+                buf = alloc::vec![0u64; (need as usize).max(len) / 8 + (1 << 14)];
+                continue;
+            }
+            if r < 0 {
+                break;
+            }
+            let base = buf.as_ptr() as *const u8;
+            let mut off = 0usize;
+            while off + RECORD <= len {
+                // SAFETY: the record's fixed part lies inside the buffer (the loop's condition).
+                let (next, user, kernel, name_len, name_at, pid, parent, rss) = unsafe {
+                    let p = base.add(off);
+                    (rd::<u32>(p, 0), rd::<u64>(p, 0x28), rd::<u64>(p, 0x30), rd::<u16>(p, 0x38) as usize, rd::<usize>(p, 0x40), rd::<usize>(p, 0x50), rd::<usize>(p, 0x58), rd::<usize>(p, 0x90))
+                };
+                // the name is a pointer into the same buffer
+                let at = name_at.wrapping_sub(base as usize);
+                let name = if name_len > 0 && name_at >= base as usize && at.saturating_add(name_len) <= len {
+                    // SAFETY: the name lies inside the buffer (checked just now).
+                    let units: Vec<u16> = (0..name_len / 2).map(|i| unsafe { rd::<u16>(base, at + i * 2) }).collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::new()
+                };
+                // (process 0 is the idle time, not a program)
+                if pid != 0 {
+                    out.push(Task { pid: pid as u32, parent: parent as u32, name, rss: rss as u64, cpu: user.saturating_add(kernel) });
+                }
+                if next == 0 {
+                    break;
+                }
+                off += next as usize;
+            }
+            break;
+        }
+        out
+    }
+
+    type PdhOpen = unsafe extern "system" fn(*const u16, usize, *mut isize) -> u32;
+    type PdhAdd = unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> u32;
+    type PdhCollect = unsafe extern "system" fn(isize) -> u32;
+    type PdhArray = unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut u8) -> u32;
+
+    /// a library of the system's own folder only: never one that lies beside the program
+    fn system_library(name: &str) -> isize {
+        const SEARCH_SYSTEM32: u32 = 0x800;
+        // SAFETY: the name ends with NUL.
+        unsafe { LoadLibraryExW(wide(name).as_ptr(), 0, SEARCH_SYSTEM32) }
+    }
+
+    /// The graphics processors, by the system's performance counters ("GPU Engine", "GPU
+    /// Adapter Memory": what the task manager shows) and DXGI for their names and memory.
+    /// Both libraries are loaded when asked for: a Windows without them has no reading, and
+    /// the programs start there all the same.
+    pub struct GpuMeter {
+        collect: Option<PdhCollect>,
+        array: Option<PdhArray>,
+        close: Option<PdhCollect>,
+        query: isize,
+        engine: isize,
+        memory: isize,
+        /// (luid low, luid high, name, its own memory)
+        adapters: Vec<(u32, i32, String, u64)>,
+    }
+
+    impl GpuMeter {
+        pub fn new() -> GpuMeter {
+            let mut m = GpuMeter { collect: None, array: None, close: None, query: 0, engine: 0, memory: 0, adapters: adapters() };
+            let lib = system_library("pdh.dll");
+            if lib == 0 {
+                return m;
+            }
+            // SAFETY: the names end with NUL; each address is checked before it is called, and
+            // the signatures are those of pdh.h.
+            unsafe {
+                let f = |n: &[u8]| GetProcAddress(lib, n.as_ptr());
+                let (open, add, collect, array, close) = (f(b"PdhOpenQueryW\0"), f(b"PdhAddEnglishCounterW\0"), f(b"PdhCollectQueryData\0"), f(b"PdhGetFormattedCounterArrayW\0"), f(b"PdhCloseQuery\0"));
+                if open == 0 || add == 0 || collect == 0 || array == 0 || close == 0 {
+                    return m;
+                }
+                // (PdhCloseQuery takes a query and returns a status, as PdhCollectQueryData does)
+                let (open, add, collect, array, close): (PdhOpen, PdhAdd, PdhCollect, PdhArray, PdhCollect) = (core::mem::transmute(open), core::mem::transmute(add), core::mem::transmute(collect), core::mem::transmute(array), core::mem::transmute(close));
+                let mut query = 0isize;
+                if open(core::ptr::null(), 0, &mut query) != 0 {
+                    return m;
+                }
+                // (a machine without such a counter -- no graphics driver that tells -- has no reading)
+                if add(query, wide("\\GPU Engine(*)\\Utilization Percentage").as_ptr(), 0, &mut m.engine) != 0 {
+                    m.engine = 0;
+                }
+                if add(query, wide("\\GPU Adapter Memory(*)\\Dedicated Usage").as_ptr(), 0, &mut m.memory) != 0 {
+                    m.memory = 0;
+                }
+                // the first look: a rate needs two
+                collect(query);
+                m.query = query;
+                m.collect = Some(collect);
+                m.array = Some(array);
+                m.close = Some(close);
+            }
+            m
+        }
+
+        /// a counter's instances with their values now
+        fn values(&self, counter: isize) -> Vec<(String, f64)> {
+            const DOUBLE: u32 = 0x200;
+            const MORE_DATA: u32 = 0x8000_07D2;
+            let mut out = Vec::new();
+            let Some(array) = self.array.filter(|_| counter != 0) else { return out };
+            let mut buf: Vec<u64> = Vec::new();
+            for _ in 0..3 {
+                let (mut size, mut count) = ((buf.len() * 8) as u32, 0u32);
+                // SAFETY: the buffer is as long as the call is told (none at first: it says how long).
+                let r = unsafe { array(counter, DOUBLE, &mut size, &mut count, if buf.is_empty() { core::ptr::null_mut() } else { buf.as_mut_ptr() as *mut u8 }) };
+                if r == MORE_DATA {
+                    // (instances come and go: some room to spare)
+                    buf = alloc::vec![0u64; size as usize / 8 + 512];
+                    continue;
+                }
+                if r != 0 || buf.is_empty() {
+                    return out;
+                }
+                // an item: the name's address, a status, the value -- three words; the names
+                // lie behind the items in the same buffer
+                let (base, len) = (buf.as_ptr() as usize, buf.len() * 8);
+                for i in 0..(count as usize).min(buf.len() / 3) {
+                    let (name_at, status, value) = (buf[i * 3] as usize, buf[i * 3 + 1] as u32, f64::from_bits(buf[i * 3 + 2]));
+                    // (0 and 1: valid data, new data)
+                    if status > 1 || name_at < base || name_at >= base + len {
+                        continue;
+                    }
+                    let mut units = Vec::new();
+                    let mut at = name_at - base;
+                    while at + 2 <= len {
+                        // SAFETY: inside the buffer (the loop's condition).
+                        let c = unsafe { rd::<u16>(buf.as_ptr() as *const u8, at) };
+                        if c == 0 {
+                            break;
+                        }
+                        units.push(c);
+                        at += 2;
+                    }
+                    out.push((String::from_utf16_lossy(&units), value));
+                }
+                return out;
+            }
+            out
+        }
+
+        /// the graphics processors now, and what each process takes of them (process id, percent)
+        pub fn read(&mut self) -> (Vec<Gpu>, Vec<(u32, u32)>) {
+            let Some(collect) = self.collect else { return (Vec::new(), Vec::new()) };
+            // SAFETY: the query was opened by new() and is open as long as this meter lives.
+            unsafe { collect(self.query) };
+            // "pid_1234_luid_0x00000000_0x0000C5B4_phys_0_eng_0_engtype_3D": the busy share of
+            // one process on one engine.  A processor is as busy as its busiest kind of engine.
+            let mut by_engine: Vec<((u32, i32), String, f64)> = Vec::new();
+            let mut by_pid: Vec<(u32, String, f64)> = Vec::new();
+            for (name, value) in self.values(self.engine) {
+                let (Some(luid), Some(kind)) = (luid_of(&name), name.split("engtype_").nth(1)) else { continue };
+                match by_engine.iter_mut().find(|e| e.0 == luid && e.1 == kind) {
+                    Some(e) => e.2 += value,
+                    None => by_engine.push((luid, String::from(kind), value)),
+                }
+                if let Some(pid) = name.strip_prefix("pid_").and_then(|r| r.split('_').next()).and_then(|p| p.parse::<u32>().ok()).filter(|_| value >= 0.05) {
+                    match by_pid.iter_mut().find(|e| e.0 == pid && e.1 == kind) {
+                        Some(e) => e.2 += value,
+                        None => by_pid.push((pid, String::from(kind), value)),
+                    }
+                }
+            }
+            let memory: Vec<((u32, i32), f64)> = self.values(self.memory).into_iter().filter_map(|(n, v)| luid_of(&n).map(|l| (l, v))).collect();
+            let percent = |v: f64| (v + 0.5).clamp(0.0, 100.0) as u32;
+            let busy = |luid: (u32, i32)| percent(by_engine.iter().filter(|e| e.0 == luid).map(|e| e.2).fold(0.0, f64::max));
+            let used = |luid: (u32, i32)| memory.iter().filter(|m| m.0 == luid).map(|m| m.1.max(0.0) as u64).sum::<u64>();
+            // DXGI did not answer (no adapters): the counters' own, without names
+            let mut list: Vec<((u32, i32), String, u64)> = self.adapters.iter().map(|(low, high, name, total)| ((*low, *high), name.clone(), *total)).collect();
+            if list.is_empty() {
+                for e in &by_engine {
+                    if !list.iter().any(|a| a.0 == e.0) {
+                        list.push((e.0, String::from("GPU"), 0));
+                    }
+                }
+            }
+            // A virtual display (a remote screen's driver, a display hub) shows as one more
+            // adapter under the name of the processor that renders for it.  It has one kind of
+            // engine, a real one several: of adapters with one name, only those with the most.
+            let kinds = |luid: (u32, i32)| by_engine.iter().filter(|e| e.0 == luid).count();
+            let most = |name: &str| list.iter().filter(|a| a.1 == name).map(|a| kinds(a.0)).max().unwrap_or(0);
+            let gpus: Vec<Gpu> = list.iter().filter(|a| kinds(a.0) > 1 || most(&a.1) <= 1).map(|(luid, name, total)| Gpu { name: name.clone(), busy: busy(*luid), mem_used: used(*luid), mem_total: *total }).collect();
+            let mut pids: Vec<(u32, u32)> = Vec::new();
+            for e in &by_pid {
+                let p = percent(e.2);
+                match pids.iter_mut().find(|x| x.0 == e.0) {
+                    Some(x) => x.1 = x.1.max(p),
+                    None => pids.push((e.0, p)),
+                }
+            }
+            pids.retain(|p| p.1 > 0);
+            (gpus, pids)
+        }
+    }
+
+    impl Drop for GpuMeter {
+        fn drop(&mut self) {
+            if let Some(close) = self.close.take().filter(|_| self.query != 0) {
+                // SAFETY: the query was opened by new(), and nothing uses it after this.
+                unsafe { close(self.query) };
+            }
+        }
+    }
+
+    /// the adapter in a counter instance's name: "..luid_0xHIGH_0xLOW.."
+    fn luid_of(name: &str) -> Option<(u32, i32)> {
+        let rest = name.split("luid_0x").nth(1)?;
+        let mut parts = rest.split('_');
+        let high = u32::from_str_radix(parts.next()?, 16).ok()?;
+        let low = u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok()?;
+        Some((low, high as i32))
+    }
+
+    /// the graphics adapters as DXGI lists them: (luid low, luid high, name, own memory)
+    fn adapters() -> Vec<(u32, i32, String, u64)> {
+        /// IDXGIFactory1 {770aae78-f26f-4dba-a829-253c83d1b387}, as the bytes of a GUID
+        const FACTORY1: [u8; 16] = [0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87];
+        /// DXGI_ADAPTER_FLAG_SOFTWARE: the "Basic Render Driver", no processor of its own
+        const SOFTWARE: u32 = 2;
+        type Create = unsafe extern "system" fn(*const u8, *mut *mut usize) -> i32;
+        type Enum = unsafe extern "system" fn(*mut usize, u32, *mut *mut usize) -> i32;
+        type Desc = unsafe extern "system" fn(*mut usize, *mut u8) -> i32;
+        type Release = unsafe extern "system" fn(*mut usize) -> u32;
+        let mut out: Vec<(u32, i32, String, u64)> = Vec::new();
+        let lib = system_library("dxgi.dll");
+        if lib == 0 || core::mem::size_of::<usize>() != 8 {
+            return out;
+        }
+        // SAFETY: COM by hand.  An object starts with the address of its table of methods;
+        // the slots are those of dxgi.h (IUnknown 0..2, IDXGIObject 3..6, IDXGIFactory 7..11,
+        // IDXGIFactory1::EnumAdapters1 12; IDXGIAdapter 7..9, IDXGIAdapter1::GetDesc1 10).
+        // Every object that was handed out is released, and DXGI_ADAPTER_DESC1 (312 bytes on
+        // 64-bit Windows) fits the buffer.
+        unsafe {
+            let create = GetProcAddress(lib, b"CreateDXGIFactory1\0".as_ptr());
+            if create == 0 {
+                return out;
+            }
+            let create: Create = core::mem::transmute(create);
+            let mut factory: *mut usize = core::ptr::null_mut();
+            if create(FACTORY1.as_ptr(), &mut factory) < 0 || factory.is_null() {
+                return out;
+            }
+            let table = *factory as *const usize;
+            let (enum1, release): (Enum, Release) = (core::mem::transmute(*table.add(12)), core::mem::transmute(*table.add(2)));
+            for i in 0..16 {
+                let mut adapter: *mut usize = core::ptr::null_mut();
+                if enum1(factory, i, &mut adapter) < 0 || adapter.is_null() {
+                    break;
+                }
+                let table = *adapter as *const usize;
+                let (desc1, release): (Desc, Release) = (core::mem::transmute(*table.add(10)), core::mem::transmute(*table.add(2)));
+                let mut d = [0u64; 40];
+                if desc1(adapter, d.as_mut_ptr() as *mut u8) >= 0 {
+                    let p = d.as_ptr() as *const u8;
+                    let name: Vec<u16> = (0..128).map(|k| rd::<u16>(p, k * 2)).take_while(|c| *c != 0).collect();
+                    let (memory, low, high, flags) = (rd::<u64>(p, 272), rd::<u32>(p, 296), rd::<i32>(p, 300), rd::<u32>(p, 304));
+                    if flags & SOFTWARE == 0 && !out.iter().any(|a| a.0 == low && a.1 == high) {
+                        out.push((low, high, String::from(String::from_utf16_lossy(&name).trim()), memory));
+                    }
+                }
+                release(adapter);
+            }
+            release(factory);
+        }
+        out
     }
 
     pub fn affinity() -> u64 {
@@ -206,7 +547,8 @@ mod imp {
 /// of the job's command (run.rs): a process there cannot lower what it starts and keep its own.
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::ProcInfo;
+    use super::{Gpu, ProcInfo, Task};
+    use alloc::string::String;
     use alloc::vec::Vec;
     use core::ffi::{c_char, c_int, c_void};
 
@@ -229,6 +571,7 @@ mod imp {
         fn host_statistics64(host: u32, flavor: c_int, info: *mut u32, count: *mut u32) -> c_int;
         fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
         fn signal(sig: c_int, handler: usize) -> usize;
+        fn mach_timebase_info(info: *mut [u32; 2]) -> c_int;
     }
 
     /// struct sigaction of <sys/signal.h> as the kernel takes it (handler, mask, flags)
@@ -325,29 +668,77 @@ mod imp {
         unsafe { getpid() as u32 }
     }
 
-    pub fn processes() -> Vec<ProcInfo> {
-        let mut out = Vec::new();
+    /// the ids of every process
+    fn pids() -> Vec<i32> {
         // SAFETY: a null buffer asks for the number of processes.
         let n = unsafe { proc_listallpids(core::ptr::null_mut(), 0) };
         if n <= 0 {
-            return out;
+            return Vec::new();
         }
         let mut pids = alloc::vec![0i32; n as usize + 64];
         // SAFETY: the buffer is as long as the call is told, in bytes.
         let got = unsafe { proc_listallpids(pids.as_mut_ptr() as *mut c_void, (pids.len() * 4) as c_int) };
-        for &pid in pids.iter().take(got.max(0) as usize) {
-            if pid <= 0 {
+        pids.truncate(got.max(0) as usize);
+        pids.retain(|p| *p > 0);
+        pids
+    }
+
+    /// proc_bsdinfo of a process: flags, status, xstatus, pid, ppid (32 bit each) come first
+    fn bsdinfo(pid: i32) -> Option<[u32; BSDINFO_SIZE / 4]> {
+        let mut info = [0u32; BSDINFO_SIZE / 4];
+        // SAFETY: the buffer has the record's size; a process of another user gives 0.
+        let r = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info.as_mut_ptr() as *mut c_void, BSDINFO_SIZE as c_int) };
+        (r as usize == BSDINFO_SIZE).then_some(info)
+    }
+
+    pub fn processes() -> Vec<ProcInfo> {
+        pids().into_iter().filter_map(|pid| bsdinfo(pid).map(|info| ProcInfo { pid: pid as u32, parent: info[4], rss: 0 })).collect()
+    }
+
+    /// The processes this user may ask about (its own; all of them as root), each with its
+    /// name, memory and processor time.
+    pub fn tasks() -> Vec<Task> {
+        // a process's times count in the units of mach's clock: how many nanoseconds one is
+        let mut base = [0u32; 2];
+        // SAFETY: the record is two 32-bit values (numerator, denominator).
+        if unsafe { mach_timebase_info(&mut base) } != 0 || base[1] == 0 {
+            base = [1, 1];
+        }
+        let mut out = Vec::new();
+        for pid in pids() {
+            let Some(info) = bsdinfo(pid) else { continue };
+            // proc_taskinfo: virtual size, resident size, time as user, time in the system (64 bit each)
+            let mut task = [0u64; TASKINFO_SIZE / 8];
+            // SAFETY: the buffer has the record's size.
+            let r = unsafe { proc_pidinfo(pid, PROC_PIDTASKINFO, 0, task.as_mut_ptr() as *mut c_void, TASKINFO_SIZE as c_int) };
+            if r as usize != TASKINFO_SIZE {
                 continue;
             }
-            // proc_bsdinfo: flags, status, xstatus, pid, ppid (32 bit each) come first
-            let mut info = [0u32; BSDINFO_SIZE / 4];
-            // SAFETY: the buffer has the record's size; a process of another user gives 0.
-            let r = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, info.as_mut_ptr() as *mut c_void, BSDINFO_SIZE as c_int) };
-            if r as usize == BSDINFO_SIZE {
-                out.push(ProcInfo { pid: pid as u32, parent: info[4], rss: 0 });
+            // the name: pbi_name (32 bytes behind twelve 32-bit values and the 16 of pbi_comm), else pbi_comm
+            let bytes: Vec<u8> = info.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let text = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).into_owned();
+            let mut name = text(&bytes[64..96]);
+            if name.is_empty() {
+                name = text(&bytes[48..64]);
             }
+            // (host_statistics, which cpu_times() reads, counts hundredths of a second)
+            let nanos = (task[2] as u128 + task[3] as u128) * base[0] as u128 / base[1] as u128;
+            out.push(Task { pid: pid as u32, parent: info[4], name, rss: task[1], cpu: (nanos / 10_000_000) as u64 });
         }
         out
+    }
+
+    /// macOS tells no program how busy the graphics processor is: no reading there
+    pub struct GpuMeter;
+
+    impl GpuMeter {
+        pub fn new() -> GpuMeter {
+            GpuMeter
+        }
+
+        pub fn read(&mut self) -> (Vec<Gpu>, Vec<(u32, u32)>) {
+            (Vec::new(), Vec::new())
+        }
     }
 
     pub fn rss(pid: u32) -> u64 {
@@ -361,7 +752,7 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::ProcInfo;
+    use super::{Gpu, ProcInfo, Task};
     use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -500,6 +891,74 @@ mod imp {
     pub fn rss(pid: u32) -> u64 {
         read_proc(&format!("/proc/{}/status", pid)).and_then(|b| field_kb(&String::from_utf8_lossy(&b), "VmRSS:")).map_or(0, |kb| kb << 10)
     }
+
+    /// every process with its name, memory and processor time: /proc/<pid>/status and stat
+    pub fn tasks() -> Vec<Task> {
+        let mut out = Vec::new();
+        for e in plat::fs::read_dir("/proc").unwrap_or_default() {
+            let Ok(pid) = e.name.parse::<u32>() else { continue };
+            let (Some(status), Some(stat)) = (read_proc(&format!("/proc/{}/status", pid)), read_proc(&format!("/proc/{}/stat", pid))) else { continue };
+            let status = String::from_utf8_lossy(&status);
+            let name = status.lines().find_map(|l| l.strip_prefix("Name:")).map(|n| String::from(n.trim())).unwrap_or_default();
+            // stat: "pid (name) state ppid ..." -- the name may hold blanks and brackets, so
+            // count from the last bracket: utime and stime are the 12th and 13th value behind it
+            let stat = String::from_utf8_lossy(&stat);
+            let times: Vec<u64> = stat.rsplit(')').next().unwrap_or("").split_ascii_whitespace().skip(11).take(2).filter_map(|v| v.parse().ok()).collect();
+            if times.len() != 2 {
+                continue;
+            }
+            out.push(Task { pid, parent: field_kb(&status, "PPid:").unwrap_or(0) as u32, name, rss: field_kb(&status, "VmRSS:").map_or(0, |kb| kb << 10), cpu: times[0] + times[1] });
+        }
+        out
+    }
+
+    /// The graphics processors: NVIDIA's through its own nvidia-smi (when it is installed),
+    /// AMD's through the files its driver shows.  Others tell nothing a program could read.
+    pub struct GpuMeter {
+        nvidia: Option<String>,
+    }
+
+    impl GpuMeter {
+        pub fn new() -> GpuMeter {
+            GpuMeter { nvidia: crate::resolve("nvidia-smi", &plat::cwd()) }
+        }
+
+        pub fn read(&mut self) -> (Vec<Gpu>, Vec<(u32, u32)>) {
+            let mut out = Vec::new();
+            if let Some(path) = &self.nvidia {
+                match crate::tools::run_brief(path, &["--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"], 4000) {
+                    Some((0, text)) => {
+                        for line in text.lines() {
+                            let f: Vec<&str> = line.split(',').map(str::trim).collect();
+                            if f.len() >= 4 {
+                                let mib = |v: &str| v.parse::<u64>().unwrap_or(0) << 20;
+                                out.push(Gpu { name: String::from(f[0]), busy: f[1].parse::<u32>().unwrap_or(0).min(100), mem_used: mib(f[2]), mem_total: mib(f[3]) });
+                            }
+                        }
+                    }
+                    // it hangs or fails (a driver that is not loaded): not asked again
+                    _ => self.nvidia = None,
+                }
+            }
+            let value = |path: &str| read_proc(path).and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u64>().ok());
+            let mut cards: Vec<String> = plat::fs::read_dir("/sys/class/drm").unwrap_or_default().into_iter().map(|e| e.name).filter(|n| n.starts_with("card") && !n.contains('-')).collect();
+            cards.sort();
+            for card in cards {
+                let dev = format!("/sys/class/drm/{}/device", card);
+                // (only a driver that tells how busy it is: amdgpu does)
+                let Some(busy) = value(&format!("{}/gpu_busy_percent", dev)) else { continue };
+                let vendor = read_proc(&format!("{}/vendor", dev)).map(|b| String::from(String::from_utf8_lossy(&b).trim())).unwrap_or_default();
+                let name = match vendor.as_str() {
+                    "0x1002" => "AMD Radeon",
+                    "0x8086" => "Intel",
+                    "0x10de" => "NVIDIA",
+                    _ => "GPU",
+                };
+                out.push(Gpu { name: String::from(name), busy: (busy as u32).min(100), mem_used: value(&format!("{}/mem_info_vram_used", dev)).unwrap_or(0), mem_total: value(&format!("{}/mem_info_vram_total", dev)).unwrap_or(0) });
+            }
+            (out, Vec::new())
+        }
+    }
 }
 
 /// the processors this process may run on: bit n = processor n (0: unknown, or more than 64)
@@ -548,6 +1007,24 @@ pub fn processes() -> Vec<ProcInfo> {
 /// the resident memory of one process in bytes (0: gone, or not allowed to ask)
 pub fn rss(pid: u32) -> u64 {
     imp::rss(pid)
+}
+
+/// Every process as a task manager lists it: name, memory, processor time so far.  (macOS: the
+/// processes of this user only, unless run as root.)
+pub fn tasks() -> Vec<Task> {
+    imp::tasks()
+}
+
+/// The graphics processors: `GpuMeter::new()` once, then `read()` for each look -> how busy
+/// each one is with its memory, and (Windows) what each process takes of them in percent.
+/// Windows: every processor the system's counters know; Linux: NVIDIA (nvidia-smi) and AMD;
+/// macOS: none.  A rate needs two looks: the first tells nothing yet.
+pub use imp::GpuMeter;
+
+impl Default for GpuMeter {
+    fn default() -> GpuMeter {
+        GpuMeter::new()
+    }
 }
 
 /// The ending signals (SIGHUP, SIGINT, SIGQUIT, SIGTERM) this process ignores, at their

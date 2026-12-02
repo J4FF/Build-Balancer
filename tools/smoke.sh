@@ -297,6 +297,33 @@ check "... and none where its owner keeps that to themselves" 1 "$(grep -c "keep
 check "... which lends what it did" 1 "$(grep -c '"jobs": 3' "$work/worker/worker.json")"
 "$bin/bb-worker$ext" config --data "$work/worker" --main-may-set yes >/dev/null
 
+# the worker's machine as a task manager shows it: its load and the programs that take the
+# most -- a job's among them, told apart from everything else that runs there
+if [ "$win" = 1 ]; then spin='for /l %%i in (0,0,1) do @rem'; else spin='while :; do :; done'; fi
+busy=$("$bb" run -d --json --no-sync --sh "$spin" | job_of)
+wait_for 30 in_state "$busy" running >/dev/null || die "the busy job did not get to run" "$work/worker.out"
+job_seen() { "$bb" top smoke-worker --json 2>/dev/null | grep -q '"job": true' && echo yes; }
+check "bb top shows a job's program among the busiest" yes "$(wait_for 60 job_seen)"
+"$bb" top smoke-worker >"$work/top.out" 2>&1
+check "... with the machine's load" 1 "$(grep -c "processors .* busy of" "$work/top.out")"
+check "... and the program marked as a job's" yes "$(grep -q "(job)" "$work/top.out" && echo yes)"
+"$bin/bb-worker$ext" top --data "$work/worker" >"$work/top-here.out" 2>&1
+check "bb-worker top shows the same on the machine itself" 1 "$(grep -c "processors .* busy of" "$work/top-here.out")"
+"$bb" cancel "$busy" >/dev/null 2>&1
+wait_for 30 in_state "$busy" cancelled >/dev/null
+# lending by itself: what the machine has free, as it finds it -- and jobs still run
+"$bb" limits smoke-worker --auto yes >"$work/limits.out" 2>&1
+check "bb limits --auto yes has the worker lend by itself" 1 "$(grep -c "lends  *by itself" "$work/limits.out")"
+by_itself() { "$bb" workers --json | grep -q '"auto": true' && echo yes; }
+check "... which its status says" yes "$(wait_for 20 by_itself)"
+measured() { [ "$(grep -c "lending by itself what the machine has free" "$work/worker/logs/worker.log" 2>/dev/null)" -ge 1 ] && echo yes; }
+check "... once it has measured what is free" yes "$(wait_for 30 measured)"
+auto=$("$bb" run -d --json --no-sync --sh "echo by-itself" | job_of)
+"$bb" wait "$auto" --timeout 2m >/dev/null 2>&1
+check "... and a job runs on it" by-itself "$("$bb" logs "$auto" 2>/dev/null | tr -d '\r ' | grep -m1 by-itself)"
+"$bb" limits smoke-worker --auto no >"$work/limits.out" 2>&1
+check "bb limits --auto no: back to what is set" 1 "$(grep -c "lends  *what is set" "$work/limits.out")"
+
 # a list of workers that cannot be read is an error, not "no worker" (Linux, macOS: chmod;
 # the Windows case -- a file an administrator wrote -- needs one to test)
 if [ "$win" != 1 ] && [ "$(id -u)" != 0 ]; then

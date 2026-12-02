@@ -2,6 +2,7 @@
 //
 //   sys     processors a process may use, priority, free memory, processor load, the process
 //           list (the one file with `unsafe`: system calls JFLib's platform layer has no use for)
+//   load    what the programs of the machine take right now: a task manager's list
 //   run     find a program, write a script, start it on its processors, read its output,
 //           measure its memory, end it
 //   tools   which build tools a machine has
@@ -12,11 +13,13 @@
 
 extern crate alloc;
 
+pub mod load;
 pub mod run;
 pub mod svc;
 pub mod sys;
 pub mod tools;
 
+pub use load::{Load, LoadMeter, TaskLoad};
 pub use run::{launch, resolve, script, spawn, Proc, Spec};
 
 use alloc::format;

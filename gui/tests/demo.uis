@@ -18,6 +18,8 @@ expect #400 disabled
 click #404
 expect text:"jfWord" missing
 expect text:"netzlabor-alt" exists
+# (the note about it lies over the button for a moment: it goes by itself)
+wait 7000
 click "Alles entfernen"
 expect text:"netzlabor-alt" missing
 # the two notes about it go by themselves
@@ -39,6 +41,14 @@ click #310
 expect text:"Mindestens ein Laufwerk muss Platz für Projekte hergeben." exists
 expect text:"40.0 GiB für Projekte · 182 GiB frei" exists
 wait 7000
+
+# lending by itself (200 + 19): the two sliders rest, and move again when it is off
+click #219
+expect #211 disabled
+expect #212 disabled
+expect_nowarn
+click #219
+expect #211 enabled
 
 # the main machine's workers
 click #21
@@ -66,6 +76,24 @@ click #1225
 expect text:"In der Demo wird nichts verändert." exists
 expect "Übernehmen" missing
 wait 7000
+# another machine as a task manager shows it (+22 in its card): how busy it is, its
+# graphics processor, the programs that take the most
+click #1186
+expect text:"Auslastung dieses Geräts" exists
+expect text:"NVIDIA GeForce RTX 3060" exists
+expect text:"chrome.exe ×23" exists
+expect_nowarn
+shot target/shots/machine-load.png
+click #1186
+expect text:"Auslastung dieses Geräts" missing
+# ... and lending by itself, beside its sliders (+63): the two of processors and memory rest
+click #1222
+click #1227
+expect #1207 disabled
+expect #1225 enabled
+expect_nowarn
+click #1226
+expect "Übernehmen" missing
 size 1040 760
 
 # jobs and one job's result

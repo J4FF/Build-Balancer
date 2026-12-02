@@ -74,6 +74,10 @@ record! {
         /// Only this machine sets what it lends: the main machine's changes (bb limits, the
         /// app's machines page) are refused.  Off by default -- the machines are one owner's.
         pub offer_locked: bool,
+        /// Lend by itself: what other programs leave free of processors and memory, measured
+        /// all the time, at low priority (load::auto_offer).  `cpu` and `ram` are kept for
+        /// when it is switched off again.
+        pub auto: bool,
     }
 }
 
@@ -154,8 +158,8 @@ pub fn default_offer(dir: &str) -> (u32, u64, u64) {
     ((cpus * 3 / 4).max(1), plat::mem_total() / 2, (free / 2).min(50 << 30))
 }
 
-/// Apply --cpu / --ram / --disk / --store / --jobs / --priority / --keep-days / --leave-running /
-/// --main-may-set / --tags / --tools / --name of a command line to a config -> whether
+/// Apply --cpu / --ram / --disk / --store / --jobs / --priority / --auto / --keep-days /
+/// --leave-running / --main-may-set / --tags / --tools / --name of a command line to a config -> whether
 /// anything changed.
 pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, String> {
     let before = c.clone();
@@ -211,6 +215,9 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
     if let Some(v) = cli.value("--leave-running") {
         c.leave_running = yes_no(v).ok_or("--leave-running takes yes or no")?;
     }
+    if let Some(v) = cli.value("--auto") {
+        c.auto = yes_no(v).ok_or("--auto takes yes or no")?;
+    }
     if let Some(v) = cli.value("--main-may-set") {
         c.offer_locked = !yes_no(v).ok_or("--main-may-set takes yes or no")?;
     }
@@ -245,11 +252,12 @@ fn yes_no(v: &str) -> Option<bool> {
 }
 
 /// A change of the main machine's as the options of `bb-worker config`, so it is checked as
-/// they are: the power lent -- processors, memory, disk, drives, jobs at once, priority.  Not
+/// they are: the power lent -- processors, memory, disk, drives, jobs at once, priority, and
+/// whether the machine lends by itself what it has free.  Not
 /// what jobs may do here, the name, or whether the main machine may change it.
 pub fn change_options(ch: &OfferChange) -> Cli {
     let mut cli = Cli::default();
-    for (name, v) in [("--cpu", &ch.cpu), ("--ram", &ch.ram), ("--disk", &ch.disk), ("--jobs", &ch.jobs), ("--priority", &ch.priority)] {
+    for (name, v) in [("--cpu", &ch.cpu), ("--ram", &ch.ram), ("--disk", &ch.disk), ("--jobs", &ch.jobs), ("--priority", &ch.priority), ("--auto", &ch.auto)] {
         if !v.trim().is_empty() {
             cli.opts.push((String::from(name), String::from(v.trim())));
         }
@@ -263,6 +271,9 @@ pub fn change_options(ch: &OfferChange) -> Cli {
 /// what is lent, in one line for the log
 pub fn offer_line(c: &Config) -> String {
     let drives: String = c.stores.iter().map(|s| format!(", {} on {}", if s.disk == 0 { String::from("nothing") } else { bb_core::util::size_text(s.disk) }, s.path)).collect();
+    if c.auto {
+        return format!("by itself what the machine has free of processors and memory, {} disk{}, {} jobs, low priority", bb_core::util::size_text(c.disk), drives, c.jobs);
+    }
     format!("{} processors, {} memory, {} disk{}, {} jobs, {} priority", c.cpu, bb_core::util::size_text(c.ram), bb_core::util::size_text(c.disk), drives, c.jobs, c.priority)
 }
 
@@ -280,15 +291,17 @@ pub fn offer_text(c: &Config) -> String {
         };
         disk += &format!("\n  drive        {}   {}{}", s.path, if s.disk == 0 { String::new() } else { bb_core::util::size_text(s.disk) }, if state.is_empty() { String::new() } else { format!("   ({})", state) });
     }
+    // by itself: what is set stays in the file for when that is switched off again
+    let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
+    let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  processors   {} of {}\n  memory       {} of {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  set by       {}\n",
-        c.cpu,
-        plat::cpu_count(),
-        bb_core::util::size_text(c.ram),
-        bb_core::util::size_text(plat::mem_total()),
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  set by       {}\n",
+        lends,
+        set(format!("{} of {}", c.cpu, plat::cpu_count())),
+        set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
         disk,
         c.jobs,
-        c.priority,
+        if c.auto { "low" } else { c.priority.as_str() },
         if c.keep_days == 0 { String::from("never by itself") } else { format!("projects unused for {} days are removed", c.keep_days) },
         if c.tags.is_empty() { String::from("-") } else { c.tags.join(", ") },
         if c.leave_running { "jobs may start programs that go on after them (bb run --leave-running)" } else { "no: what a job starts ends with it (--leave-running yes allows it)" },

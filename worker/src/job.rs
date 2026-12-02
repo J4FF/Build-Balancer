@@ -425,7 +425,8 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
         let c = w.cfg.lock();
         // (a light job at the priority the jobs have: below them it would wait behind every
         // build on a busy machine, and it is the one that should be answered now)
-        (c.name.clone(), c.priority != "normal", c.leave_running)
+        // (lending by itself is always at low priority: whoever sits at the machine comes first)
+        (c.name.clone(), c.auto || c.priority != "normal", c.leave_running)
     };
     // (the limit of the place as it was when the job started)
     let lent_disk = place.limit;
@@ -513,6 +514,7 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
             next_mem = t + 2000;
             let m = p.memory();
             r.rss.store(m, Relaxed);
+            *r.pids.lock() = p.pids();
             peak = peak.max(m);
         }
         if !any {
@@ -528,6 +530,7 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
     }
     log.finish();
     r.rss.store(0, Relaxed);
+    r.pids.lock().clear();
     done.exit = exit as i64;
     done.peak_ram = peak;
     match stop {

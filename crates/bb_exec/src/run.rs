@@ -241,6 +241,11 @@ impl Proc {
         list.iter().filter(|p| self.tree.contains(&p.pid)).map(|p| if p.rss != 0 { p.rss } else { sys::rss(p.pid) }).sum()
     }
 
+    /// the process and everything below it, as memory() last found them
+    pub fn pids(&self) -> Vec<u32> {
+        self.tree.iter().copied().collect()
+    }
+
     /// end the process and everything it started
     pub fn kill(&mut self) {
         self.child.terminate();

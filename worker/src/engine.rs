@@ -3,7 +3,8 @@
 //   Engine::start(dir)     take the data folder, connect, and work on threads of its own:
 //                          the inbox (orders from the relay), the scheduler (start jobs that
 //                          fit, watch memory, report the status, follow worker.json, tidy up),
-//                          the tool detection, and one thread per running job
+//                          the tool detection, the look at the machine's load (load.rs), and
+//                          one thread per running job
 //   engine.status()        what this machine offers and does right now (also sent to the main machine)
 //   engine.online()        whether the relay took the last status
 //   engine.remove_project  remove a project's files here (cleanup.rs)
@@ -30,6 +31,7 @@ use bb_exec::{Cores, CpuMeter};
 use plat::sync::{Condvar, Mutex};
 
 use crate::config::{self, Config, State};
+use crate::load::{self, Snapshot};
 use crate::{cleanup, job};
 
 /// a job that holds processors right now
@@ -44,6 +46,8 @@ pub struct Running {
     pub cancel: AtomicBool,
     /// memory of its processes, as its thread last measured it
     pub rss: AtomicU64,
+    /// ... and which processes those were
+    pub pids: Mutex<Vec<u32>>,
     /// set by the watchdog: why it has to end
     pub kill: Mutex<Option<String>>,
 }
@@ -68,6 +72,17 @@ impl Sched {
     fn going(&self, project_id: &str, slot: &str) -> bool {
         self.removing.iter().any(|x| x.0 == project_id && (x.1.is_empty() || slot.is_empty() || x.1 == slot))
     }
+}
+
+/// what a worker lends right now (Worker::lent)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lent {
+    pub cpu: u32,
+    pub ram: u64,
+    /// the processors jobs are dealt from
+    pub pool: u32,
+    /// by itself: it follows what other programs take
+    pub auto: bool,
 }
 
 pub struct Worker {
@@ -98,10 +113,31 @@ pub struct Worker {
     /// the last change of the main machine's to what is lent: its id, and why it was not
     /// taken ("": it was) -- told back in the status
     pub offer_reply: Mutex<(String, String)>,
+    /// the machine as a task manager shows it, as the load thread last saw it
+    pub load: Mutex<Snapshot>,
+    /// what the machine lends by itself right now: processors and memory ((0, 0): not
+    /// lending by itself, or not measured yet)
+    pub auto: Mutex<(u32, u64)>,
+    /// someone looks at the load until then (tick_ms): measured and told every two seconds
+    pub watch_until: AtomicU64,
     meter: Mutex<CpuMeter>,
 }
 
 impl Worker {
+    /// What is lent right now: processors, memory, and the processors jobs are dealt from.
+    /// As set -- or, lending by itself (Config::auto), what the load thread found free; jobs
+    /// are then dealt from all processors, because how many are lent changes while they run.
+    pub fn lent(&self) -> Lent {
+        let c = self.cfg.lock();
+        if c.auto {
+            let (cpu, ram) = *self.auto.lock();
+            // (not measured yet: what is set, for the first seconds)
+            let (cpu, ram) = if cpu == 0 { (c.cpu, c.ram) } else { (cpu, ram) };
+            return Lent { cpu, ram, pool: plat::cpu_count().max(1), auto: true };
+        }
+        Lent { cpu: c.cpu, ram: c.ram, pool: c.cpu, auto: false }
+    }
+
     /// this engine was told to stop, or the system asks the whole program to
     pub fn stopping(&self) -> bool {
         self.stop.load(Relaxed) || plat::service::stop_requested()
@@ -284,6 +320,9 @@ impl Engine {
             unpaired: AtomicBool::new(false),
             relay_error: Mutex::new(String::new()),
             offer_reply: Mutex::new((String::new(), String::new())),
+            load: Mutex::new(Snapshot::default()),
+            auto: Mutex::new((0, 0)),
+            watch_until: AtomicU64::new(0),
             meter: Mutex::new(CpuMeter::default()),
         });
         if !w.sched.lock().cores.pinning() {
@@ -297,6 +336,12 @@ impl Engine {
             w.stop.store(true, Relaxed);
             return Err(String::from("the worker's threads could not be started (the system is out of threads or memory)"));
         };
+        // the look at the machine: without it the status tells no programs, and a worker that
+        // lends by itself lends what is set
+        let w4 = w.clone();
+        if plat::thread_spawn(0, Box::new(move || load_loop(&w4))).is_none() {
+            plat::log_warn("worker", "the load of this machine could not be measured (no thread)");
+        }
         // the tools are a help for choosing a worker; jobs run without the list too
         if plat::thread_spawn(0, Box::new(move || tools_loop(&w2))).is_none() {
             plat::log_warn("worker", "the build tools of this machine could not be looked for (no thread)");
@@ -549,10 +594,10 @@ fn reload_config(w: &Worker, seen: &mut i64) {
     let t = plat::fs::stat(&path).map_or(0, |m| m.mtime_ns);
     if t == *seen {
         // processors that could not be re-dealt while jobs ran
-        let lent = w.cfg.lock().cpu;
+        let pool = w.lent().pool;
         let mut s = w.sched.lock();
-        if s.running.is_empty() && s.cores.lent_count() != lent && s.cores.pinning() {
-            s.cores = Cores::new(lent);
+        if s.running.is_empty() && s.cores.lent_count() != pool && s.cores.pinning() {
+            s.cores = Cores::new(pool);
         }
         return;
     }
@@ -573,10 +618,8 @@ fn reload_config(w: &Worker, seen: &mut i64) {
 
 /// start every queued job that fits into what is lent and free
 fn start_jobs(w: &Arc<Worker>) {
-    let (lent_cpu, lent_ram, lent_jobs) = {
-        let c = w.cfg.lock();
-        (c.cpu, c.ram, c.jobs.max(1))
-    };
+    let lent = w.lent();
+    let (lent_cpu, lent_ram, lent_jobs) = (lent.cpu, lent.ram, w.cfg.lock().jobs.max(1));
     loop {
         let mut s = w.sched.lock();
         // the programs are being replaced: what waits keeps waiting (Engine::hold)
@@ -589,8 +632,8 @@ fn start_jobs(w: &Arc<Worker>) {
         let light = s.running.iter().filter(|r| r.spec.light).count();
         let heavy = s.running.len() - light;
         // the lent number changed: deal the processors anew as soon as no job holds any
-        if s.running.is_empty() && s.cores.pinning() && s.cores.lent_count() != lent_cpu {
-            s.cores = Cores::new(lent_cpu);
+        if s.running.is_empty() && s.cores.pinning() && s.cores.lent_count() != lent.pool {
+            s.cores = Cores::new(lent.pool);
         }
         // what the allocator can really pin a job to (fewer than lent when this process itself
         // may only run on some processors)
@@ -622,7 +665,7 @@ fn start_jobs(w: &Arc<Worker>) {
             let cpu = job_cpus(&spec, lent_cpu);
             (cpu, s.cores.take(pinned(cpu)), spec.ram)
         };
-        let r = Arc::new(Running { ram, spec, state: Mutex::new(String::from(proto::ST_SYNCING)), cpu, mask, started: now(), cancel: AtomicBool::new(false), rss: AtomicU64::new(0), kill: Mutex::new(None) });
+        let r = Arc::new(Running { ram, spec, state: Mutex::new(String::from(proto::ST_SYNCING)), cpu, mask, started: now(), cancel: AtomicBool::new(false), rss: AtomicU64::new(0), pids: Mutex::new(Vec::new()), kill: Mutex::new(None) });
         s.running.push(r.clone());
         s.dirty = true;
         drop(s);
@@ -647,9 +690,27 @@ fn start_jobs(w: &Arc<Worker>) {
 /// The memory limit: when the jobs together hold more than is lent, the one furthest above
 /// what it asked for has to end.
 fn watch_memory(w: &Worker) {
-    let lent = w.cfg.lock().ram;
+    let lent = w.lent();
     let s = w.sched.lock();
     let total: u64 = s.running.iter().map(|r| r.rss.load(Relaxed)).sum();
+    if lent.auto {
+        // Lending by itself: what is lent shrinks when other programs take more, and a job
+        // that runs is not ended for that -- only when the machine itself runs short.
+        let (free, floor) = (bb_exec::sys::mem_available(), load::floor(plat::mem_total()));
+        if total == 0 || free == 0 || free >= floor {
+            return;
+        }
+        if let Some(v) = s.running.iter().max_by_key(|r| r.rss.load(Relaxed).saturating_sub(r.ram)) {
+            let mut k = v.kill.lock();
+            if k.is_none() {
+                let why = format!("memory: the machine had only {} left for its own programs, and this job held {} (the worker lends by itself what is free: bb-worker config --auto)", size_text(free), size_text(v.rss.load(Relaxed)));
+                plat::log_warn("worker", &format!("{}: {}", v.spec.id, why));
+                *k = Some(why);
+            }
+        }
+        return;
+    }
+    let lent = lent.ram;
     if lent == 0 || total <= lent {
         return;
     }
@@ -686,6 +747,7 @@ fn status(w: &Worker) -> WorkerStatus {
     drives.extend(c.stores.iter().filter(|s| s.disk > 0 && !config::store_there(s)).map(|s| DriveOffer { path: s.path.clone(), lent: s.disk, ..DriveOffer::default() }));
     let lent_disk: u64 = drives.iter().filter(|d| d.there).map(|d| d.lent).sum();
     let (offer_change, offer_error) = w.offer_reply.lock().clone();
+    let (lent, load) = (w.lent(), w.load.lock().clone());
     // everything that asks the system or takes another lock comes before the scheduler's lock
     let (host, cpu_model, ram_free, cpu_busy) = (plat::net::hostname(), plat::cpu_brand(), bb_exec::sys::mem_available(), w.meter.lock().percent());
     let tools = w.tools.lock().clone();
@@ -706,14 +768,21 @@ fn status(w: &Worker) -> WorkerStatus {
         cpu_busy,
         disk_total: total,
         disk_free: free,
-        offer: Offer { cpu: c.cpu, ram: c.ram, disk: lent_disk, jobs: c.jobs },
+        offer: Offer { cpu: lent.cpu, ram: lent.ram, disk: lent_disk, jobs: c.jobs },
         cpu_reserved: s.running.iter().map(|r| r.cpu).sum(),
         ram_reserved: s.running.iter().map(|r| r.ram).sum(),
         // (a light job reserves nothing at admission, but what it asked for still counts as held)
         ram_used: s.running.iter().map(|r| r.spec.ram.max(r.rss.load(Relaxed))).sum(),
         leave_running: c.leave_running,
-        // (anything but "normal" runs jobs low)
-        priority: String::from(if c.priority == "normal" { "normal" } else { "low" }),
+        // (anything but "normal" runs jobs low, and so does lending by itself)
+        priority: String::from(if c.priority == "normal" && !lent.auto { "normal" } else { "low" }),
+        auto: lent.auto,
+        load_time: load.time,
+        load_cpu: load.busy,
+        jobs_cpu: load.jobs_cpu,
+        tasks: load.tasks,
+        procs: load.procs,
+        gpus: load.gpus,
         drives,
         offer_locked: c.offer_locked,
         offer_change,
@@ -723,7 +792,7 @@ fn status(w: &Worker) -> WorkerStatus {
         enforce_ram: String::from("watchdog"),
         enforce_disk: String::from("quota"),
         running: s.running.iter().map(|r| brief(&r.spec, &r.state.lock(), r.cpu, r.ram, r.started)).collect(),
-        queued: s.queue.iter().map(|q| brief(q, proto::ST_QUEUED, job_cpus(q, c.cpu), q.ram, 0)).collect(),
+        queued: s.queue.iter().map(|q| brief(q, proto::ST_QUEUED, job_cpus(q, lent.cpu), q.ram, 0)).collect(),
         workspaces,
         tools,
         tags: c.tags.clone(),
@@ -747,6 +816,45 @@ fn send_status(w: &Worker) -> bool {
                 plat::log_error("worker", "the relay no longer admits this worker: it was removed on the main machine, or this machine was paired anew elsewhere.  Pair it again (bb-worker join RELAY CODE --force, or the app)");
             }
             false
+        }
+    }
+}
+
+/// Look at the machine as a task manager does: every ten seconds, and every two while
+/// someone watches (ORDER_WATCH) or the machine lends by itself -- which is decided here,
+/// from what everything but the jobs takes (load.rs).
+fn load_loop(w: &Worker) {
+    let mut meter = bb_exec::LoadMeter::new();
+    let mut auto = load::Auto::default();
+    // (a share of the processors takes two looks)
+    meter.look();
+    // (the first look that tells comes two seconds after the start, not ten)
+    let mut last = tick_ms().saturating_sub(8000);
+    while !w.stopping() {
+        let (watched, by_itself) = (tick_ms() < w.watch_until.load(Relaxed), w.cfg.lock().auto);
+        if tick_ms() < last + if watched || by_itself { 2000 } else { 10_000 } {
+            plat::sleep_ms(200);
+            continue;
+        }
+        last = tick_ms();
+        let look = meter.look();
+        let pids: Vec<u32> = w.sched.lock().running.iter().flat_map(|r| r.pids.lock().clone()).collect();
+        let snap = Snapshot::of(&look, &pids, bb_exec::sys::own_pid(), now());
+        let offer = if by_itself { auto.offer(&snap, plat::cpu_count().max(1), plat::mem_total(), bb_exec::sys::mem_available()) } else { (0, 0) };
+        if !by_itself {
+            auto.clear();
+        }
+        let before = core::mem::replace(&mut *w.auto.lock(), offer);
+        let changed = before != offer;
+        // (said when it begins, not with every change: that is what the status is for)
+        if by_itself && before == (0, 0) {
+            plat::log_info("worker", &format!("lending by itself what the machine has free: {} processors and {} of memory right now", offer.0, size_text(offer.1)));
+        }
+        *w.load.lock() = snap;
+        // told at once: what is lent changed (jobs may fit now), or someone is looking
+        if changed || watched {
+            w.sched.lock().dirty = true;
+            w.wake.notify_all();
         }
     }
 }
@@ -869,6 +977,11 @@ fn order(w: &Arc<Worker>, v: &Value) {
             w.restart.fetch_max(RESTART_UPDATE, Relaxed);
             w.wake.notify_all();
         }
+        proto::ORDER_WATCH => {
+            // (as long as the main machine asks, and no longer: nobody looks after that)
+            let secs = j::u64_of(v, "secs").clamp(1, 120);
+            w.watch_until.store(tick_ms() + secs * 1000, Relaxed);
+        }
         proto::ORDER_OFFER => {
             let Some(change) = v.get("change").and_then(OfferChange::from_json) else { return };
             set_offer(w, &change);
@@ -944,6 +1057,8 @@ fn take_job(w: &Arc<Worker>, spec: JobSpec) {
     if plat::file_exists(&spec_path) == 1 {
         return;
     }
+    // (lending by itself: as much as the machine could ever have free -- the job waits for it)
+    let ram_most = if c.auto { load::offer(0, 0, plat::cpu_count(), plat::mem_total()).1 } else { c.ram };
     let bad = if spec.protocol != bb_core::PROTOCOL {
         Some(format!("the job speaks protocol {}, this worker {}: update the older program", spec.protocol, bb_core::PROTOCOL))
     } else if !bb_core::util::id_ok(&spec.project_id) || spec.slot.is_empty() || bb_core::util::slug(&spec.slot) != spec.slot {
@@ -952,8 +1067,8 @@ fn take_job(w: &Arc<Worker>, spec: JobSpec) {
         Some(format!("\"{}\" is not a folder inside the project", spec.cwd))
     } else if spec.env.iter().any(|e| e.name.is_empty() || e.name.contains(['=', '\0']) || e.value.contains('\0')) {
         Some(String::from("an environment variable has a name or value that cannot be set"))
-    } else if spec.ram > c.ram {
-        Some(format!("the job asks for {} of memory, this worker lends {}", size_text(spec.ram), size_text(c.ram)))
+    } else if spec.ram > ram_most {
+        Some(format!("the job asks for {} of memory, this worker lends {}", size_text(spec.ram), size_text(ram_most)))
     } else {
         None
     };

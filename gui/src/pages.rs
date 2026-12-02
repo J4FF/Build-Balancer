@@ -338,18 +338,47 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     // not be rounded, and marked as changed here, by merely being shown.
     let (cpu0, ram0) = (cpu, ram);
     let mut changed = 0u32;
+    // by itself: what the machine has free right now -- the two sliders rest, and show
+    // what the worker in this window lends at the moment
+    let auto0 = c.auto as i32;
+    let mut auto = auto0;
+    changed |= ui.switch(id::WORKER + 19, t("Automatik: verleiht von selbst, was gerade frei ist – ohne dich zu stören"), &mut auto) << 1;
+    let by_itself = auto != 0;
+    if by_itself {
+        ui.next_size(-1, 0);
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Misst laufend, was deine Programme brauchen, lässt eine Reserve frei und gibt Leistung sofort zurück, wenn du sie brauchst. Aufträge laufen dabei mit niedriger Priorität."));
+    }
+    let lent_now = status.as_ref().filter(|s| s.auto && by_itself).map(|s| (s.offer.cpu, s.offer.ram));
+    let now_text = |amount: Option<String>, of: String| match amount {
+        Some(a) => tf("automatisch · gerade {} von {}", &[&a, &of]),
+        None => String::from(t("automatisch")),
+    };
     ui.gridbox_begin(id::WORKER + 10, &[150, -1, 190], 0, 10);
+    if by_itself {
+        ui.disabled_push();
+    }
     ui.text(TS_BODY, t("Prozessoren"));
     changed |= ui.slider(id::WORKER + 11, &mut cpu, &Range::new(1, cpus, 1, RG_TIP));
-    ui.text(TS_BODY | TX_SECONDARY, &tf("{} von {}", &[&format!("{}", cpu), &format!("{}", cpus)]));
+    ui.text(TS_BODY | TX_SECONDARY, &if by_itself { now_text(lent_now.map(|l| format!("{}", l.0)), format!("{}", cpus)) } else { tf("{} von {}", &[&format!("{}", cpu), &format!("{}", cpus)]) });
     ui.text(TS_BODY, t("Arbeitsspeicher"));
     changed |= ui.slider(id::WORKER + 12, &mut ram, &Range::new(1, (ram_total / half_gib) as i32, 1, 0));
-    ui.text(TS_BODY | TX_SECONDARY, &tf("{} von {}", &[&size_text(if ram == ram0 { c.ram } else { ram as u64 * half_gib }), &size_text(ram_total)]));
+    ui.text(TS_BODY | TX_SECONDARY, &if by_itself { now_text(lent_now.map(|l| size_text(l.1)), size_text(ram_total)) } else { tf("{} von {}", &[&size_text(if ram == ram0 { c.ram } else { ram as u64 * half_gib }), &size_text(ram_total)]) });
+    if by_itself {
+        ui.disabled_pop();
+    }
     ui.gridbox_end();
     changed |= drives(g, ui, &mut c);
     let low0 = (c.priority != "normal") as i32;
     let mut low = low0;
-    changed |= ui.switch(id::WORKER + 14, t("Rücksicht nehmen: Aufträge laufen mit niedriger Priorität"), &mut low) << 1;
+    if by_itself {
+        // (by itself, jobs always run low: shown, not asked)
+        let mut on = 1;
+        ui.disabled_push();
+        ui.switch(id::WORKER + 14, t("Rücksicht nehmen: Aufträge laufen mit niedriger Priorität"), &mut on);
+        ui.disabled_pop();
+    } else {
+        changed |= ui.switch(id::WORKER + 14, t("Rücksicht nehmen: Aufträge laufen mit niedriger Priorität"), &mut low) << 1;
+    }
     let leave0 = c.leave_running as i32;
     let mut leave = leave0;
     changed |= ui.switch(id::WORKER + 17, t("Aufträge dürfen Programme starten, die nach ihnen weiterlaufen (bb run --leave-running)"), &mut leave) << 1;
@@ -376,6 +405,9 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     }
     if low != low0 {
         c.priority = String::from(if low != 0 { "low" } else { "normal" });
+    }
+    if auto != auto0 {
+        c.auto = auto != 0;
     }
     if leave != leave0 {
         c.leave_running = leave != 0;
@@ -688,12 +720,27 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     } else if v.admitted {
         ui.text(TS_BODY | TX_SECONDARY, t("Hat sich noch nicht gemeldet: läuft Build Balancer dort, und ist „Leistung verleihen“ eingeschaltet?"));
     }
+    // its machine as a task manager shows it
+    let load_open = g.load_worker.as_ref().is_some_and(|w| w.id == v.paired.id);
+    if let (true, Some(s)) = (load_open, v.status.as_ref().filter(|s| s.has_load())) {
+        load_section(ui, base, v, s);
+    }
     // what it lends, set from here
     let editing = g.offer_edit.as_ref().is_some_and(|e| e.worker == v.paired.id);
     if let (true, Some(s)) = (editing, &v.status) {
         offer_editor(g, ui, base, v, s);
     }
     ui.box_begin(0, BOX_H | BOX_END | BOX_XCENTER, 8);
+    if let Some(s) = v.status.as_ref().filter(|_| v.admitted) {
+        ui.next_flags(ST_COMPACT | if s.has_load() { 0 } else { ST_DISABLED });
+        ui.next_icon(IC_OFFICE_CHART);
+        if ui.button(base + 22, if load_open { t("Auslastung ausblenden") } else { t("Auslastung …") }) & EV_ACT != 0 && s.has_load() {
+            g.toggle_load(ui, &v.paired);
+        }
+        if !s.has_load() {
+            ui.tooltip(t("Erst ab Version 0.1.8: vorher dort das Update einspielen."));
+        }
+    }
     if g.offer_waits(&v.paired.id) {
         busy_row(ui, base + 60, t("Wird übernommen …"));
     } else if let (false, Some(s)) = (editing, v.status.as_ref().filter(|_| v.admitted)) {
@@ -721,6 +768,75 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     ui.spacer(12);
 }
 
+/// A machine as a task manager shows it, in its card on the main machine: how busy its
+/// processors, its memory and its graphics processors are, and the programs that take the
+/// most -- a job's told apart from everything else that runs there.  (ids: base + 23 .. 30)
+fn load_section(ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerStatus) {
+    let pct = |tenths: u32| format!("{}.{}", tenths / 10, tenths % 10);
+    let n = |x: u32| format!("{}", x);
+    ui.spacer(4);
+    ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
+    ui.next_size(-1, 0);
+    ui.text(TS_BODY_STRONG, t("Auslastung dieses Geräts"));
+    let age = (now() - s.load_time).max(0);
+    let when = if !v.online {
+        tf("offline – Stand {}", &[&ago(s.load_time)])
+    } else if age < 6 {
+        String::from(t("gerade gemessen"))
+    } else {
+        tf("gemessen vor {} Sekunden", &[&format!("{}", age)])
+    };
+    ui.text(TS_CAPTION | TX_SECONDARY, &when);
+    ui.box_end();
+    let used = s.ram_total.saturating_sub(s.ram_free);
+    let gpu_text = |g: &proto::GpuLoad| if g.mem_total > 0 { tf("{} % · {} von {} Speicher", &[&n(g.busy), &size_text(g.mem_used), &size_text(g.mem_total)]) } else { tf("{} % ausgelastet", &[&n(g.busy)]) };
+    ui.gridbox_begin(base + 23, &[-1, -1, -1], 0, 16);
+    meter_cell(ui, base + 24, t("Prozessoren"), &tf("{} % ausgelastet", &[&pct(s.load_cpu)]), s.load_cpu as u64, 1000);
+    meter_cell(ui, base + 25, t("Arbeitsspeicher"), &tf("{} von {} belegt", &[&size_text(used), &size_text(s.ram_total)]), used, s.ram_total);
+    if s.gpus.is_empty() {
+        ui.box_begin(0, BOX_V, 4);
+        ui.text(TS_CAPTION | TX_SECONDARY, t("Grafikkarte"));
+        ui.text(TS_BODY | TX_SECONDARY, t("keine Angabe von diesem Gerät"));
+        ui.box_end();
+    }
+    // (more than one: the next cells of the grid)
+    for (i, g) in s.gpus.iter().enumerate().take(4) {
+        meter_cell(ui, base + 26 + i as u32, &g.name, &gpu_text(g), g.busy as u64, 100);
+    }
+    ui.gridbox_end();
+
+    let any_gpu = s.tasks.iter().any(|b| b.gpu > 0);
+    ui.gridbox_begin(base + 30, &[-1, 90, 130, 70], 0, 6);
+    for head in [t("Programm"), t("CPU"), t("Arbeitsspeicher"), if any_gpu { t("GPU") } else { "" }] {
+        ui.text(TS_CAPTION | TX_SECONDARY, head);
+    }
+    for b in &s.tasks {
+        ui.box_begin(0, BOX_H | BOX_XCENTER, 6);
+        ui.text(TS_BODY | TX_ELLIPSIS, &if b.count > 1 { format!("{} ×{}", b.name, b.count) } else { b.name.clone() });
+        if b.job {
+            ui.badge(BADGE_ACCENT, t("Auftrag"));
+        }
+        ui.box_end();
+        ui.text(TS_BODY, &format!("{} %", pct(b.cpu)));
+        ui.text(TS_BODY, &size_text(b.ram));
+        ui.text(TS_BODY | TX_SECONDARY, &if b.gpu > 0 { format!("{} %", b.gpu) } else { String::new() });
+    }
+    ui.gridbox_end();
+    // what that means for what it lends
+    let others_cpu = s.load_cpu.saturating_sub(s.jobs_cpu);
+    let others_ram = used.saturating_sub(s.ram_used);
+    let lent = if s.auto {
+        tf("Automatik: Das Gerät verleiht gerade {} von {} Prozessoren und {} Arbeitsspeicher – was andere Programme dort frei lassen.", &[&n(s.offer.cpu), &n(s.cpu_total), &size_text(s.offer.ram)])
+    } else {
+        tf("Eingestellt: Das Gerät verleiht {} von {} Prozessoren und {} Arbeitsspeicher.", &[&n(s.offer.cpu), &n(s.cpu_total), &size_text(s.offer.ram)])
+    };
+    let who = tf("Aufträge von hier nutzen gerade {} % der Prozessoren und {}, alle anderen Programme {} % und {}.", &[&pct(s.jobs_cpu), &size_text(s.ram_used), &pct(others_cpu), &size_text(others_ram)]);
+    ui.next_size(-1, 0);
+    ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &format!("{} {}", lent, who));
+    ui.next_size(-1, 0);
+    ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Zu sehen sind die {} Programme mit dem meisten Verbrauch, von {} Prozessen.", &[&format!("{}", s.tasks.len()), &n(s.procs)]));
+}
+
 /// The sliders of what another machine lends, in its card: processors, memory, each place for
 /// projects, jobs at once, priority.  Only what is moved is sent; the machine checks it as its
 /// own settings and says whether it took it.  (ids: base + 42 .. 57, 59, 61, 62)
@@ -729,15 +845,33 @@ fn offer_editor(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerS
     let n = |x: i32| format!("{}", x);
     ui.spacer(4);
     ui.text(TS_BODY_STRONG, t("Was dieses Gerät verleiht"));
+    // by itself: what the machine has free of processors and memory -- the two sliders rest
+    if !s.has_load() {
+        ui.disabled_push();
+    }
+    ui.switch(base + 63, t("Automatik: verleiht von selbst, was dort gerade frei ist – ohne den Nutzer zu stören"), &mut e.now.auto);
+    if !s.has_load() {
+        ui.disabled_pop();
+        ui.tooltip(t("Erst ab Version 0.1.8: vorher dort das Update einspielen."));
+    }
+    let by_itself = e.now.auto != 0;
+    // (what it lends right now by itself, where it does already)
+    let now_text = |amount: String, of: String| if s.auto { tf("automatisch · gerade {} von {}", &[&amount, &of]) } else { String::from(t("automatisch")) };
     ui.gridbox_begin(base + 42, &[190, -1, 230], 0, 10);
+    if by_itself {
+        ui.disabled_push();
+    }
     ui.text(TS_BODY, t("Prozessoren"));
     ui.slider(base + 43, &mut e.now.cpu, &Range::new(1, s.cpu_total.max(1) as i32, 1, RG_TIP));
-    ui.text(TS_BODY | TX_SECONDARY, &tf("{} von {}", &[&n(e.now.cpu), &n(s.cpu_total as i32)]));
+    ui.text(TS_BODY | TX_SECONDARY, &if by_itself { now_text(format!("{}", s.offer.cpu), format!("{}", s.cpu_total)) } else { tf("{} von {}", &[&n(e.now.cpu), &n(s.cpu_total as i32)]) });
     ui.text(TS_BODY, t("Arbeitsspeicher"));
     ui.slider(base + 44, &mut e.now.ram, &Range::new(1, ((s.ram_total / state::HALF_GIB) as i32).max(1), 1, 0));
     // (unmoved, it shows what is lent exactly: a value set elsewhere need not be a step of the slider)
     let ram = if e.now.ram == e.start.ram { s.offer.ram } else { e.now.ram as u64 * state::HALF_GIB };
-    ui.text(TS_BODY | TX_SECONDARY, &tf("{} von {}", &[&size_text(ram), &size_text(s.ram_total)]));
+    ui.text(TS_BODY | TX_SECONDARY, &if by_itself { now_text(size_text(s.offer.ram), size_text(s.ram_total)) } else { tf("{} von {}", &[&size_text(ram), &size_text(s.ram_total)]) });
+    if by_itself {
+        ui.disabled_pop();
+    }
     for (i, path) in e.paths.iter().enumerate().take(12) {
         let label = if path.is_empty() { String::from(t("Im Datenordner")) } else { drive_label(path) };
         ui.text(TS_BODY | TX_ELLIPSIS, &label);
@@ -758,7 +892,15 @@ fn offer_editor(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerS
     ui.next_size(110, 0);
     ui.number_box(base + 57, &mut e.now.jobs, &Range::new(1, 16, 1, 0));
     ui.spacer(16);
-    ui.switch(base + 59, t("Rücksicht nehmen: niedrige Priorität"), &mut e.now.low);
+    // (by itself, jobs always run low: whoever sits at the machine comes first)
+    if by_itself {
+        let mut on = 1;
+        ui.disabled_push();
+        ui.switch(base + 59, t("Rücksicht nehmen: niedrige Priorität"), &mut on);
+        ui.disabled_pop();
+    } else {
+        ui.switch(base + 59, t("Rücksicht nehmen: niedrige Priorität"), &mut e.now.low);
+    }
     ui.box_end();
     ui.box_begin(0, BOX_H | BOX_END | BOX_XCENTER, 8);
     let (mut send, mut close) = (false, false);
@@ -1156,11 +1298,18 @@ fn demo_status(name: &str, os: &str, cpu: (u32, u32, u32), ram_gib: (u64, u64), 
         cpu_model: String::from(if os == "linux" { "AMD Ryzen 7 5800U" } else { "Intel Core i5-12400" }),
         cpu_total: cpu.2,
         ram_total: ram_gib.1 << 31,
+        // (two fifths of it free: other programs run there, too)
+        ram_free: (ram_gib.1 << 31) * 2 / 5,
         offer: state::offer(cpu.1, ram_gib.1, disk_gib.1),
         cpu_reserved: cpu.1 - cpu.0,
         disk_used: disk_gib.0 << 30,
         tools: state::tools(tool_names),
         priority: String::from("low"),
+        // as a task manager shows it (the programs and the graphics processor are added per machine)
+        load_time: now(),
+        load_cpu: (cpu.1 - cpu.0) * 1000 / cpu.2 + 87,
+        jobs_cpu: (cpu.1 - cpu.0) * 1000 / cpu.2,
+        procs: 312,
         // (the data folder only; a drive of its own is added where it has one)
         drives: alloc::vec![proto::DriveOffer { path: String::new(), lent: disk_gib.1 << 30, used: disk_gib.0 << 30, free: 182 << 30, total: 476 << 30, there: true }],
         ..WorkerStatus::default()
@@ -1197,6 +1346,15 @@ pub fn demo(g: &mut Gui) {
     g.place_used = alloc::vec![(String::new(), 8 << 30), (String::from("/media/laptop/Extern"), 3 << 30)];
     let mut me = demo_status("laptop", "linux", (2, 6, 8), (8, 12), (11, 40), &["cargo", "rustc", "gcc", "g++", "clang", "cmake", "make", "python3", "git"]);
     me.running = alloc::vec![state::brief("j-k7m2x9pq4d", "kritzel", proto::ST_RUNNING, 4, "cargo build --release")];
+    me.tasks = alloc::vec![
+        state::task("rustc", 4, 441, 2310, 0, true),
+        state::task("cargo", 1, 59, 96, 0, true),
+        state::task("firefox", 14, 41, 2870, 0, false),
+        state::task("gnome-shell", 1, 22, 412, 0, false),
+        state::task("code", 11, 17, 1630, 0, false),
+        state::task("Xwayland", 1, 7, 148, 0, false),
+    ];
+    me.gpus = alloc::vec![proto::GpuLoad { name: String::from("AMD Radeon"), busy: 6, mem_used: 512 << 20, mem_total: 4 << 30 }];
     me.drives.push(proto::DriveOffer { path: String::from("/media/laptop/Extern"), lent: 200 << 30, used: 3 << 30, free: 1700 << 30, total: 1863 << 30, there: true });
     me.offer.disk += 200 << 30;
     g.wstatus = Some(me.clone());
@@ -1209,6 +1367,18 @@ pub fn demo(g: &mut Gui) {
     let mut tower = demo_status("tower", "windows", (8, 8, 12), (16, 16), (3, 60), &["cargo", "rustc", "cl", "msbuild", "cmake", "python", "node", "npm", "git"]);
     tower.workspaces = alloc::vec![state::workspace("p-kritzel0001", "kritzel", 29, 1)];
     tower.ram_total = 32 << 30;
+    tower.ram_free = 19 << 30;
+    tower.load_cpu = 143;
+    tower.procs = 248;
+    tower.tasks = alloc::vec![
+        state::task("chrome.exe", 23, 61, 3420, 4, false),
+        state::task("Discord.exe", 6, 38, 1090, 9, false),
+        state::task("MsMpEng.exe", 1, 21, 310, 0, false),
+        state::task("dwm.exe", 1, 12, 133, 3, false),
+        state::task("explorer.exe", 2, 6, 242, 0, false),
+        state::task("svchost.exe", 84, 5, 1480, 0, false),
+    ];
+    tower.gpus = alloc::vec![proto::GpuLoad { name: String::from("NVIDIA GeForce RTX 3060"), busy: 14, mem_used: 1843 << 20, mem_total: 12 << 30 }];
     tower.drives.push(proto::DriveOffer { path: String::from("E:/"), lent: 100 << 30, used: 0, free: 812 << 30, total: 931 << 30, there: true });
     tower.offer.disk += 100 << 30;
     g.fleet = alloc::vec![
