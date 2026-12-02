@@ -50,8 +50,16 @@ pub struct Task {
     pub name: String,
     /// resident memory in bytes
     pub rss: u64,
+    /// ... and what of it is the process's alone: pages it shares with others (a library
+    /// that several of them load) count once per process in `rss`, and would be counted
+    /// several times in a sum.  Windows: the private working set; Linux: RssAnon; macOS tells
+    /// no such figure: `rss`.
+    pub private: u64,
     /// the processor time it took so far, in the unit of cpu_times()
     pub cpu: u64,
+    /// When it started, as a number that grows with time (the unit is the system's own; 0:
+    /// not known).  With the id it names this process and no other: ids are used again.
+    pub start: u64,
 }
 
 /// a graphics processor right now
@@ -70,6 +78,8 @@ mod imp {
     use super::{Gpu, ProcInfo, Task};
     use alloc::string::String;
     use alloc::vec::Vec;
+    use core::sync::atomic::AtomicIsize;
+    use core::sync::atomic::Ordering::Relaxed;
 
     #[repr(C)]
     struct MemStatus {
@@ -130,6 +140,7 @@ mod imp {
         fn CloseHandle(handle: isize) -> i32;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemCounters, size: u32) -> i32;
         fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
+        fn FreeLibrary(module: isize) -> i32;
         fn GetProcAddress(module: isize, name: *const u8) -> usize;
     }
 
@@ -182,9 +193,9 @@ mod imp {
             let mut off = 0usize;
             while off + RECORD <= len {
                 // SAFETY: the record's fixed part lies inside the buffer (the loop's condition).
-                let (next, user, kernel, name_len, name_at, pid, parent, rss) = unsafe {
+                let (next, private, start, user, kernel, name_len, name_at, pid, parent, rss) = unsafe {
                     let p = base.add(off);
-                    (rd::<u32>(p, 0), rd::<u64>(p, 0x28), rd::<u64>(p, 0x30), rd::<u16>(p, 0x38) as usize, rd::<usize>(p, 0x40), rd::<usize>(p, 0x50), rd::<usize>(p, 0x58), rd::<usize>(p, 0x90))
+                    (rd::<u32>(p, 0), rd::<u64>(p, 0x08), rd::<u64>(p, 0x20), rd::<u64>(p, 0x28), rd::<u64>(p, 0x30), rd::<u16>(p, 0x38) as usize, rd::<usize>(p, 0x40), rd::<usize>(p, 0x50), rd::<usize>(p, 0x58), rd::<usize>(p, 0x90))
                 };
                 // the name is a pointer into the same buffer
                 let at = name_at.wrapping_sub(base as usize);
@@ -197,7 +208,10 @@ mod imp {
                 };
                 // (process 0 is the idle time, not a program)
                 if pid != 0 {
-                    out.push(Task { pid: pid as u32, parent: parent as u32, name, rss: rss as u64, cpu: user.saturating_add(kernel) });
+                    // (the private working set is part of the working set; a system that does
+                    // not fill it in says 0)
+                    let rss = rss as u64;
+                    out.push(Task { pid: pid as u32, parent: parent as u32, name, rss, private: if private == 0 { rss } else { private.min(rss) }, cpu: user.saturating_add(kernel), start });
                 }
                 if next == 0 {
                     break;
@@ -214,11 +228,34 @@ mod imp {
     type PdhCollect = unsafe extern "system" fn(isize) -> u32;
     type PdhArray = unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut u8) -> u32;
 
-    /// a library of the system's own folder only: never one that lies beside the program
-    fn system_library(name: &str) -> isize {
+    /// pdh.dll and dxgi.dll, once they are loaded (0: not yet, or not there)
+    static PDH: AtomicIsize = AtomicIsize::new(0);
+    static DXGI: AtomicIsize = AtomicIsize::new(0);
+
+    /// A library of the system's own folder only -- never one that lies beside the program --,
+    /// loaded once and kept for as long as the program runs: a meter made anew (the app
+    /// lends, stops, lends again) takes no further hold of it, and nothing is ever unloaded
+    /// under code that may still be in it.
+    fn system_library(name: &str, loaded: &AtomicIsize) -> isize {
         const SEARCH_SYSTEM32: u32 = 0x800;
+        let have = loaded.load(Relaxed);
+        if have != 0 {
+            return have;
+        }
         // SAFETY: the name ends with NUL.
-        unsafe { LoadLibraryExW(wide(name).as_ptr(), 0, SEARCH_SYSTEM32) }
+        let lib = unsafe { LoadLibraryExW(wide(name).as_ptr(), 0, SEARCH_SYSTEM32) };
+        if lib == 0 {
+            return 0;
+        }
+        match loaded.compare_exchange(0, lib, Relaxed, Relaxed) {
+            Ok(_) => lib,
+            // another thread was first: its hold is the one that stays
+            Err(first) => {
+                // SAFETY: the handle LoadLibraryExW just gave; the library stays loaded by the first hold.
+                unsafe { FreeLibrary(lib) };
+                first
+            }
+        }
     }
 
     /// The graphics processors, by the system's performance counters ("GPU Engine", "GPU
@@ -239,7 +276,7 @@ mod imp {
     impl GpuMeter {
         pub fn new() -> GpuMeter {
             let mut m = GpuMeter { collect: None, array: None, close: None, query: 0, engine: 0, memory: 0, adapters: adapters() };
-            let lib = system_library("pdh.dll");
+            let lib = system_library("pdh.dll", &PDH);
             if lib == 0 {
                 return m;
             }
@@ -325,45 +362,70 @@ mod imp {
             let Some(collect) = self.collect else { return (Vec::new(), Vec::new()) };
             // SAFETY: the query was opened by new() and is open as long as this meter lives.
             unsafe { collect(self.query) };
-            // "pid_1234_luid_0x00000000_0x0000C5B4_phys_0_eng_0_engtype_3D": the busy share of
-            // one process on one engine.  A processor is as busy as its busiest kind of engine.
-            let mut by_engine: Vec<((u32, i32), String, f64)> = Vec::new();
-            let mut by_pid: Vec<(u32, String, f64)> = Vec::new();
+            // "pid_1234_luid_0x00000000_0x0000C5B4_phys_0_eng_3_engtype_Copy": the busy share of
+            // one process on one engine.  An engine is as busy as its processes together, and
+            // a processor as busy as its busiest engine -- two engines of one kind (a card
+            // has several that copy) are two, not one of twice the load.
+            struct Engine {
+                luid: (u32, i32),
+                /// "0_eng_3": which one of the adapter's
+                id: String,
+                kind: String,
+                busy: f64,
+            }
+            let mut by_engine: Vec<Engine> = Vec::new();
+            let mut by_pid: Vec<(u32, (u32, i32), String, f64)> = Vec::new();
             for (name, value) in self.values(self.engine) {
                 let (Some(luid), Some(kind)) = (luid_of(&name), name.split("engtype_").nth(1)) else { continue };
-                match by_engine.iter_mut().find(|e| e.0 == luid && e.1 == kind) {
-                    Some(e) => e.2 += value,
-                    None => by_engine.push((luid, String::from(kind), value)),
+                let Some(id) = name.split("_phys_").nth(1).and_then(|r| r.split("_engtype_").next()) else { continue };
+                match by_engine.iter_mut().find(|e| e.luid == luid && e.id == id) {
+                    Some(e) => e.busy += value,
+                    None => by_engine.push(Engine { luid, id: String::from(id), kind: String::from(kind), busy: value }),
                 }
                 if let Some(pid) = name.strip_prefix("pid_").and_then(|r| r.split('_').next()).and_then(|p| p.parse::<u32>().ok()).filter(|_| value >= 0.05) {
-                    match by_pid.iter_mut().find(|e| e.0 == pid && e.1 == kind) {
-                        Some(e) => e.2 += value,
-                        None => by_pid.push((pid, String::from(kind), value)),
+                    match by_pid.iter_mut().find(|e| e.0 == pid && e.1 == luid && e.2 == id) {
+                        Some(e) => e.3 += value,
+                        None => by_pid.push((pid, luid, String::from(id), value)),
                     }
                 }
             }
+            // No engine told anything -- the counter is not there, or could not be read: no
+            // reading at all, rather than every processor "0 % busy".  (One that nothing uses
+            // has no engines either, but then another has, or the desktop itself.)
+            if by_engine.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
             let memory: Vec<((u32, i32), f64)> = self.values(self.memory).into_iter().filter_map(|(n, v)| luid_of(&n).map(|l| (l, v))).collect();
             let percent = |v: f64| (v + 0.5).clamp(0.0, 100.0) as u32;
-            let busy = |luid: (u32, i32)| percent(by_engine.iter().filter(|e| e.0 == luid).map(|e| e.2).fold(0.0, f64::max));
+            let busy = |luid: (u32, i32)| percent(by_engine.iter().filter(|e| e.luid == luid).map(|e| e.busy).fold(0.0, f64::max));
             let used = |luid: (u32, i32)| memory.iter().filter(|m| m.0 == luid).map(|m| m.1.max(0.0) as u64).sum::<u64>();
             // DXGI did not answer (no adapters): the counters' own, without names
             let mut list: Vec<((u32, i32), String, u64)> = self.adapters.iter().map(|(low, high, name, total)| ((*low, *high), name.clone(), *total)).collect();
             if list.is_empty() {
                 for e in &by_engine {
-                    if !list.iter().any(|a| a.0 == e.0) {
-                        list.push((e.0, String::from("GPU"), 0));
+                    if !list.iter().any(|a| a.0 == e.luid) {
+                        list.push((e.luid, String::from("GPU"), 0));
                     }
                 }
             }
             // A virtual display (a remote screen's driver, a display hub) shows as one more
             // adapter under the name of the processor that renders for it.  It has one kind of
             // engine, a real one several: of adapters with one name, only those with the most.
-            let kinds = |luid: (u32, i32)| by_engine.iter().filter(|e| e.0 == luid).count();
+            let kinds = |luid: (u32, i32)| {
+                let mut seen: Vec<&str> = Vec::new();
+                for e in by_engine.iter().filter(|e| e.luid == luid) {
+                    if !seen.contains(&e.kind.as_str()) {
+                        seen.push(e.kind.as_str());
+                    }
+                }
+                seen.len()
+            };
             let most = |name: &str| list.iter().filter(|a| a.1 == name).map(|a| kinds(a.0)).max().unwrap_or(0);
             let gpus: Vec<Gpu> = list.iter().filter(|a| kinds(a.0) > 1 || most(&a.1) <= 1).map(|(luid, name, total)| Gpu { name: name.clone(), busy: busy(*luid), mem_used: used(*luid), mem_total: *total }).collect();
+            // a process: its busiest engine
             let mut pids: Vec<(u32, u32)> = Vec::new();
             for e in &by_pid {
-                let p = percent(e.2);
+                let p = percent(e.3);
                 match pids.iter_mut().find(|x| x.0 == e.0) {
                     Some(x) => x.1 = x.1.max(p),
                     None => pids.push((e.0, p)),
@@ -403,7 +465,7 @@ mod imp {
         type Desc = unsafe extern "system" fn(*mut usize, *mut u8) -> i32;
         type Release = unsafe extern "system" fn(*mut usize) -> u32;
         let mut out: Vec<(u32, i32, String, u64)> = Vec::new();
-        let lib = system_library("dxgi.dll");
+        let lib = system_library("dxgi.dll", &DXGI);
         if lib == 0 || core::mem::size_of::<usize>() != 8 {
             return out;
         }
@@ -479,12 +541,12 @@ mod imp {
         }
     }
 
-    pub fn mem_available() -> u64 {
+    pub fn mem_available() -> Option<u64> {
         // SAFETY: MemStatus is the layout of MEMORYSTATUSEX, its length field says so.
         let mut s: MemStatus = unsafe { core::mem::zeroed() };
         s.length = core::mem::size_of::<MemStatus>() as u32;
         // SAFETY: the pointer leads to a live structure of the announced size.
-        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { s.avail_phys } else { 0 }
+        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.avail_phys)
     }
 
     pub fn cpu_times() -> (u64, u64) {
@@ -639,16 +701,16 @@ mod imp {
         if r == 0 && v != 0 { v } else { 16384 }
     }
 
-    pub fn mem_available() -> u64 {
+    pub fn mem_available() -> Option<u64> {
         // vm_statistics64 starts with free, active, inactive and wired page counts (32 bit each);
         // the buffer is larger than every version of the record
         let mut info = [0u32; 64];
         let mut count = info.len() as u32;
         // SAFETY: the buffer holds `count` 32-bit values; the port needs no release for one call.
         if unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, info.as_mut_ptr(), &mut count) } != 0 {
-            return 0;
+            return None;
         }
-        (info[0] as u64 + info[2] as u64) * page_size()
+        Some((info[0] as u64 + info[2] as u64) * page_size())
     }
 
     pub fn cpu_times() -> (u64, u64) {
@@ -723,7 +785,11 @@ mod imp {
             }
             // (host_statistics, which cpu_times() reads, counts hundredths of a second)
             let nanos = (task[2] as u128 + task[3] as u128) * base[0] as u128 / base[1] as u128;
-            out.push(Task { pid: pid as u32, parent: info[4], name, rss: task[1], cpu: (nanos / 10_000_000) as u64 });
+            // when it started: pbi_start_tvsec and pbi_start_tvusec, the record's last two
+            // 64-bit values (bytes 120 and 128), as microseconds
+            let word = |at: usize| u64::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
+            let start = word(120).saturating_mul(1_000_000).saturating_add(word(128));
+            out.push(Task { pid: pid as u32, parent: info[4], name, rss: task[1], private: task[1], cpu: (nanos / 10_000_000) as u64, start });
         }
         out
     }
@@ -854,8 +920,8 @@ mod imp {
         line[name.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().ok()
     }
 
-    pub fn mem_available() -> u64 {
-        read_proc("/proc/meminfo").and_then(|b| field_kb(&String::from_utf8_lossy(&b), "MemAvailable:")).map_or(0, |kb| kb << 10)
+    pub fn mem_available() -> Option<u64> {
+        read_proc("/proc/meminfo").and_then(|b| field_kb(&String::from_utf8_lossy(&b), "MemAvailable:")).map(|kb| kb << 10)
     }
 
     pub fn cpu_times() -> (u64, u64) {
@@ -901,13 +967,16 @@ mod imp {
             let status = String::from_utf8_lossy(&status);
             let name = status.lines().find_map(|l| l.strip_prefix("Name:")).map(|n| String::from(n.trim())).unwrap_or_default();
             // stat: "pid (name) state ppid ..." -- the name may hold blanks and brackets, so
-            // count from the last bracket: utime and stime are the 12th and 13th value behind it
+            // count from the last bracket: utime and stime are the 12th and 13th value behind
+            // it, starttime (ticks since the machine started) the 20th
             let stat = String::from_utf8_lossy(&stat);
-            let times: Vec<u64> = stat.rsplit(')').next().unwrap_or("").split_ascii_whitespace().skip(11).take(2).filter_map(|v| v.parse().ok()).collect();
-            if times.len() != 2 {
-                continue;
-            }
-            out.push(Task { pid, parent: field_kb(&status, "PPid:").unwrap_or(0) as u32, name, rss: field_kb(&status, "VmRSS:").map_or(0, |kb| kb << 10), cpu: times[0] + times[1] });
+            let values: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_ascii_whitespace().collect();
+            let value = |i: usize| values.get(i).and_then(|v| v.parse::<u64>().ok());
+            let (Some(user), Some(system), Some(start)) = (value(11), value(12), value(19)) else { continue };
+            let rss = field_kb(&status, "VmRSS:").map_or(0, |kb| kb << 10);
+            // (RssAnon: the pages that are the process's alone; a kernel before 4.5 does not tell)
+            let private = field_kb(&status, "RssAnon:").map_or(rss, |kb| (kb << 10).min(rss));
+            out.push(Task { pid, parent: field_kb(&status, "PPid:").unwrap_or(0) as u32, name, rss, private, cpu: user + system, start });
         }
         out
     }
@@ -915,19 +984,24 @@ mod imp {
     /// The graphics processors: NVIDIA's through its own nvidia-smi (when it is installed),
     /// AMD's through the files its driver shows.  Others tell nothing a program could read.
     pub struct GpuMeter {
+        /// nvidia-smi, where it is installed
         nvidia: Option<String>,
+        /// it failed this many times in a row, and is not asked again before `nvidia_at` (tick_ms)
+        nvidia_fails: u32,
+        nvidia_at: u64,
     }
 
     impl GpuMeter {
         pub fn new() -> GpuMeter {
-            GpuMeter { nvidia: crate::resolve("nvidia-smi", &plat::cwd()) }
+            GpuMeter { nvidia: crate::resolve("nvidia-smi", &plat::cwd()), nvidia_fails: 0, nvidia_at: 0 }
         }
 
         pub fn read(&mut self) -> (Vec<Gpu>, Vec<(u32, u32)>) {
             let mut out = Vec::new();
-            if let Some(path) = &self.nvidia {
+            if let Some(path) = self.nvidia.as_ref().filter(|_| bb_core::util::tick_ms() >= self.nvidia_at) {
                 match crate::tools::run_brief(path, &["--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"], 4000) {
                     Some((0, text)) => {
+                        self.nvidia_fails = 0;
                         for line in text.lines() {
                             let f: Vec<&str> = line.split(',').map(str::trim).collect();
                             if f.len() >= 4 {
@@ -936,8 +1010,13 @@ mod imp {
                             }
                         }
                     }
-                    // it hangs or fails (a driver that is not loaded): not asked again
-                    _ => self.nvidia = None,
+                    // It hangs or fails -- a driver that is being loaded, or is not there at
+                    // all: asked again later, half a minute at first and ever more rarely (ten
+                    // minutes at most), so one that recovers is read again without a restart.
+                    _ => {
+                        self.nvidia_fails = (self.nvidia_fails + 1).min(6);
+                        self.nvidia_at = bb_core::util::tick_ms() + (15_000u64 << self.nvidia_fails).min(600_000);
+                    }
                 }
             }
             let value = |path: &str| read_proc(path).and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u64>().ok());
@@ -984,8 +1063,15 @@ pub fn restore_priority(old: u32) {
     imp::restore_priority(old)
 }
 
-/// memory programs can still get without swapping (0: unknown)
+/// memory programs can still get without swapping (0: unknown -- or none: mem_free() tells
+/// the two apart)
 pub fn mem_available() -> u64 {
+    imp::mem_available().unwrap_or(0)
+}
+
+/// Memory programs can still get without swapping; None when the system does not say.  A
+/// machine that is out of memory says Some(0), which is not "unknown" to whoever watches it.
+pub fn mem_free() -> Option<u64> {
     imp::mem_available()
 }
 

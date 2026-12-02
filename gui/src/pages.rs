@@ -722,8 +722,12 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     }
     // its machine as a task manager shows it
     let load_open = g.load_worker.as_ref().is_some_and(|w| w.id == v.paired.id);
-    if let (true, Some(s)) = (load_open, v.status.as_ref().filter(|s| s.has_load())) {
-        load_section(ui, base, v, s);
+    if load_open {
+        match v.status.as_ref().filter(|s| s.has_load()) {
+            Some(s) => load_section(ui, base, v, s),
+            // (open, and nothing to show: said, so the button below still fits what is seen)
+            None => ui.text(TS_BODY | TX_SECONDARY, t("Dieses Gerät meldet gerade keine Auslastung.")),
+        }
     }
     // what it lends, set from here
     let editing = g.offer_edit.as_ref().is_some_and(|e| e.worker == v.paired.id);
@@ -731,14 +735,20 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
         offer_editor(g, ui, base, v, s);
     }
     ui.box_begin(0, BOX_H | BOX_END | BOX_XCENTER, 8);
-    if let Some(s) = v.status.as_ref().filter(|_| v.admitted) {
-        ui.next_flags(ST_COMPACT | if s.has_load() { 0 } else { ST_DISABLED });
+    // Its load: to open where the machine tells one -- and always to put away again, also
+    // when it tells none any more (it went offline, was removed at the relay).
+    let told = v.status.as_ref().filter(|_| v.admitted);
+    if load_open || told.is_some() {
+        let can = load_open || told.is_some_and(|s| s.has_load());
+        ui.next_flags(ST_COMPACT | if can { 0 } else { ST_DISABLED });
         ui.next_icon(IC_OFFICE_CHART);
-        if ui.button(base + 22, if load_open { t("Auslastung ausblenden") } else { t("Auslastung …") }) & EV_ACT != 0 && s.has_load() {
+        if ui.button(base + 22, if load_open { t("Auslastung ausblenden") } else { t("Auslastung …") }) & EV_ACT != 0 && can {
             g.toggle_load(ui, &v.paired);
         }
-        if !s.has_load() {
+        if !can && told.is_some_and(|s| !s.knows_load()) {
             ui.tooltip(t("Erst ab Version 0.1.8: vorher dort das Update einspielen."));
+        } else if !can {
+            ui.tooltip(t("Das Gerät misst gerade zum ersten Mal – gleich ist die Auslastung da."));
         }
     }
     if g.offer_waits(&v.paired.id) {
@@ -824,13 +834,13 @@ fn load_section(ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerStatus) {
     ui.gridbox_end();
     // what that means for what it lends
     let others_cpu = s.load_cpu.saturating_sub(s.jobs_cpu);
-    let others_ram = used.saturating_sub(s.ram_used);
+    let others_ram = used.saturating_sub(s.jobs_ram);
     let lent = if s.auto {
         tf("Automatik: Das Gerät verleiht gerade {} von {} Prozessoren und {} Arbeitsspeicher – was andere Programme dort frei lassen.", &[&n(s.offer.cpu), &n(s.cpu_total), &size_text(s.offer.ram)])
     } else {
         tf("Eingestellt: Das Gerät verleiht {} von {} Prozessoren und {} Arbeitsspeicher.", &[&n(s.offer.cpu), &n(s.cpu_total), &size_text(s.offer.ram)])
     };
-    let who = tf("Aufträge von hier nutzen gerade {} % der Prozessoren und {}, alle anderen Programme {} % und {}.", &[&pct(s.jobs_cpu), &size_text(s.ram_used), &pct(others_cpu), &size_text(others_ram)]);
+    let who = tf("Aufträge von hier nutzen gerade {} % der Prozessoren und {}, alle anderen Programme {} % und {}.", &[&pct(s.jobs_cpu), &size_text(s.jobs_ram), &pct(others_cpu), &size_text(others_ram)]);
     ui.next_size(-1, 0);
     ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &format!("{} {}", lent, who));
     ui.next_size(-1, 0);
@@ -846,11 +856,11 @@ fn offer_editor(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerS
     ui.spacer(4);
     ui.text(TS_BODY_STRONG, t("Was dieses Gerät verleiht"));
     // by itself: what the machine has free of processors and memory -- the two sliders rest
-    if !s.has_load() {
+    if !s.knows_load() {
         ui.disabled_push();
     }
     ui.switch(base + 63, t("Automatik: verleiht von selbst, was dort gerade frei ist – ohne den Nutzer zu stören"), &mut e.now.auto);
-    if !s.has_load() {
+    if !s.knows_load() {
         ui.disabled_pop();
         ui.tooltip(t("Erst ab Version 0.1.8: vorher dort das Update einspielen."));
     }
@@ -867,7 +877,7 @@ fn offer_editor(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerS
     ui.text(TS_BODY, t("Arbeitsspeicher"));
     ui.slider(base + 44, &mut e.now.ram, &Range::new(1, ((s.ram_total / state::HALF_GIB) as i32).max(1), 1, 0));
     // (unmoved, it shows what is lent exactly: a value set elsewhere need not be a step of the slider)
-    let ram = if e.now.ram == e.start.ram { s.offer.ram } else { e.now.ram as u64 * state::HALF_GIB };
+    let ram = if e.now.ram == e.start.ram { e.ram_set } else { e.now.ram as u64 * state::HALF_GIB };
     ui.text(TS_BODY | TX_SECONDARY, &if by_itself { now_text(size_text(s.offer.ram), size_text(s.ram_total)) } else { tf("{} von {}", &[&size_text(ram), &size_text(s.ram_total)]) });
     if by_itself {
         ui.disabled_pop();
@@ -1310,6 +1320,8 @@ fn demo_status(name: &str, os: &str, cpu: (u32, u32, u32), ram_gib: (u64, u64), 
         load_cpu: (cpu.1 - cpu.0) * 1000 / cpu.2 + 87,
         jobs_cpu: (cpu.1 - cpu.0) * 1000 / cpu.2,
         procs: 312,
+        set_cpu: cpu.1,
+        set_ram: ram_gib.1 << 30,
         // (the data folder only; a drive of its own is added where it has one)
         drives: alloc::vec![proto::DriveOffer { path: String::new(), lent: disk_gib.1 << 30, used: disk_gib.0 << 30, free: 182 << 30, total: 476 << 30, there: true }],
         ..WorkerStatus::default()
@@ -1354,6 +1366,7 @@ pub fn demo(g: &mut Gui) {
         state::task("code", 11, 17, 1630, 0, false),
         state::task("Xwayland", 1, 7, 148, 0, false),
     ];
+    me.jobs_ram = 2406 << 20;
     me.gpus = alloc::vec![proto::GpuLoad { name: String::from("AMD Radeon"), busy: 6, mem_used: 512 << 20, mem_total: 4 << 30 }];
     me.drives.push(proto::DriveOffer { path: String::from("/media/laptop/Extern"), lent: 200 << 30, used: 3 << 30, free: 1700 << 30, total: 1863 << 30, there: true });
     me.offer.disk += 200 << 30;

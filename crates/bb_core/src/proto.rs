@@ -250,6 +250,11 @@ record! {
         /// It lends by itself what the machine has free (Config::auto): `offer` is what that
         /// is right now, and follows what other programs there take.
         pub auto: bool,
+        /// What is set there of processors and memory: what `offer` says, unless it lends by
+        /// itself -- then what it goes back to when that is switched off.  (0: a worker
+        /// before 0.1.8.)
+        pub set_cpu: u32,
+        pub set_ram: u64,
         /// The machine as a task manager shows it, measured at `load_time` (0: a worker before
         /// 0.1.8, which does not tell): how busy all processors together were and what this
         /// worker's jobs took of them (tenths of a percent), the programs that take the most
@@ -258,6 +263,9 @@ record! {
         pub load_time: i64,
         pub load_cpu: u32,
         pub jobs_cpu: u32,
+        /// the memory the jobs' processes take, as measured -- `ram_used` is what they hold of
+        /// what is lent, which is what they asked for where that is more
+        pub jobs_ram: u64,
         pub tasks: Vec<TaskBrief>,
         pub procs: u32,
         pub gpus: Vec<GpuLoad>,
@@ -305,7 +313,23 @@ impl WorkerStatus {
         self.tools.iter().any(|t| t.name.eq_ignore_ascii_case(name))
     }
 
-    /// whether it tells its load (a worker from 0.1.8 on, once it has looked)
+    /// whether its version is this one or a later one ("0.1.8", "v0.2.0-rc1"; false when it
+    /// cannot be read)
+    pub fn since(&self, major: u32, minor: u32, patch: u32) -> bool {
+        let mut parts = self.version.trim().trim_start_matches('v').split(['.', '-', '+']).map(|p| p.parse::<u32>().ok());
+        match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c) >= (major, minor, patch),
+            _ => false,
+        }
+    }
+
+    /// Whether it knows the load of its machine and how to lend by itself: a worker from
+    /// 0.1.8 on.  What it can do, not whether it has measured yet (has_load).
+    pub fn knows_load(&self) -> bool {
+        self.since(0, 1, 8)
+    }
+
+    /// whether it has told its load: it knows how, and has looked at its machine
     pub fn has_load(&self) -> bool {
         self.load_time > 0
     }
@@ -323,7 +347,8 @@ impl WorkerStatus {
             if self.auto { ", by itself" } else { "" },
             size_text(self.ram_total.saturating_sub(self.ram_free)),
             size_text(self.ram_total),
-            size_text(self.ram_used),
+            // (what their processes take, not what they asked for)
+            size_text(self.jobs_ram),
             size_text(self.offer.ram)
         );
         for g in &self.gpus {

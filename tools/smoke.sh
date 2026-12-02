@@ -309,8 +309,10 @@ check "... with the machine's load" 1 "$(grep -c "processors .* busy of" "$work/
 check "... and the program marked as a job's" yes "$(grep -q "(job)" "$work/top.out" && echo yes)"
 "$bin/bb-worker$ext" top --data "$work/worker" >"$work/top-here.out" 2>&1
 check "bb-worker top shows the same on the machine itself" 1 "$(grep -c "processors .* busy of" "$work/top-here.out")"
+check "... and knows the job of the worker that lends there" yes "$(grep -q "(job)" "$work/top-here.out" && echo yes)"
 "$bb" cancel "$busy" >/dev/null 2>&1
-wait_for 30 in_state "$busy" cancelled >/dev/null
+# (a job that went on would hold what the next steps need: said here, not as a timeout there)
+wait_for 30 in_state "$busy" cancelled >/dev/null || die "the busy job did not end when it was cancelled" "$work/worker.out"
 # lending by itself: what the machine has free, as it finds it -- and jobs still run
 "$bb" limits smoke-worker --auto yes >"$work/limits.out" 2>&1
 check "bb limits --auto yes has the worker lend by itself" 1 "$(grep -c "lends  *by itself" "$work/limits.out")"

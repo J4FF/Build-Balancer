@@ -350,7 +350,8 @@ fn limits(args: &[String]) -> CmdResult {
         if s.drives.is_empty() {
             return Err(format!("\"{}\" runs version {}, which cannot be told what to lend yet: `bb update -w {}` first", w.name, s.version, w.name));
         }
-        if !change.auto.is_empty() && !s.has_load() {
+        // (what it can do, not whether it has measured yet: a worker that just started knows the order)
+        if !change.auto.is_empty() && !s.knows_load() {
             return Err(format!("\"{}\" runs version {}, which cannot lend by itself yet: `bb update -w {}` first", w.name, s.version, w.name));
         }
         if s.offer_locked {
@@ -426,8 +427,11 @@ fn top(args: &[String], json: bool) -> CmdResult {
         let Some(s) = v.status.as_ref() else {
             return Err(format!("\"{}\" has not reported yet", w.name));
         };
-        if !s.has_load() {
+        if !s.knows_load() {
             return Err(format!("\"{}\" runs version {}, which does not tell its load yet: `bb update -w {}` first", w.name, s.version, w.name));
+        }
+        if !s.has_load() {
+            return Err(format!("\"{}\" has not looked at its machine yet (it does a moment after it starts): try again", w.name));
         }
         seen = s.load_time;
         let age = (bb_core::util::now() - s.load_time).max(0) as u64;

@@ -60,6 +60,8 @@ pub struct OfferEdit {
     /// what the projects take in each
     pub used: Vec<u64>,
     pub free: Vec<u64>,
+    /// the memory that is set there, to the byte (the slider counts in steps)
+    pub ram_set: u64,
     /// as it lent when the card was opened, and as the sliders say now: only what was moved
     /// is sent (anything else may have been changed on the machine itself meanwhile)
     pub start: OfferValues,
@@ -72,9 +74,13 @@ pub const HALF_GIB: u64 = 1 << 29;
 impl OfferEdit {
     pub fn new(worker: &str, s: &WorkerStatus) -> OfferEdit {
         let there: Vec<&proto::DriveOffer> = s.drives.iter().filter(|d| d.there).collect();
+        // What is set there.  A machine that lends by itself lends something else right now
+        // -- and goes back to what is set when that is switched off: the sliders have to
+        // show that, or "off" would leave it with limits nobody saw.
+        let (cpu, ram) = if s.auto && s.set_cpu > 0 { (s.set_cpu, s.set_ram) } else { (s.offer.cpu, s.offer.ram) };
         let v = OfferValues {
-            cpu: s.offer.cpu.max(1) as i32,
-            ram: ((s.offer.ram / HALF_GIB) as i32).max(1),
+            cpu: cpu.max(1) as i32,
+            ram: ((ram / HALF_GIB) as i32).max(1),
             disk: there.iter().map(|d| (d.lent >> 30) as i32).collect(),
             jobs: s.offer.jobs.max(1) as i32,
             low: (s.priority != "normal") as i32,
@@ -87,6 +93,7 @@ impl OfferEdit {
             max: there.iter().map(|d| (((d.free + d.used) >> 30) as i32).max((d.lent >> 30) as i32).max(1)).collect(),
             used: there.iter().map(|d| d.used).collect(),
             free: there.iter().map(|d| d.free).collect(),
+            ram_set: ram,
             start: v.clone(),
             now: v,
         }
@@ -926,7 +933,12 @@ impl Gui {
         }
         // a worker's load shows: it is asked to go on looking, and what it tells is fetched as
         // often as it looks
-        let watching = self.page == Page::Fleet && self.load_worker.is_some();
+        // (a machine that was unpaired meanwhile is looked at no more; one that is offline,
+        // or too old to tell, is not asked -- the words would only pile up in its inbox)
+        if self.fleet_loaded && self.load_worker.as_ref().is_some_and(|w| !self.fleet.iter().any(|v| v.paired.id == w.id)) {
+            self.load_worker = None;
+        }
+        let watching = self.page == Page::Fleet && self.load_worker.as_ref().is_some_and(|w| self.fleet.iter().any(|v| v.paired.id == w.id && v.online && v.status.as_ref().is_some_and(|s| s.knows_load())));
         if watching && self.ticks % 12 == 0 {
             self.watch(ui);
         }

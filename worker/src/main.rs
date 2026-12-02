@@ -299,10 +299,19 @@ fn project_lines(dir: &str) -> String {
 /// bb-worker top: this machine as a task manager shows it -- what the main machine sees of it
 /// (bb top there), looked at here over a second, and what it would lend by itself right now
 fn top_cmd(dir: &str) -> i32 {
-    let mut meter = bb_exec::LoadMeter::new();
+    // A worker that lends on this data folder (it holds the lock, and wrote its process id):
+    // what it started are its jobs.  The worker itself knows them better -- it keeps what a
+    // job's processes started after their parent ended --, so a job's program may show
+    // here without its mark, never another program with it.
+    let lending = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none();
+    let worker = if lending { plat::read_file(&engine::pid_file(dir)).and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u32>().ok()).unwrap_or(0) } else { 0 };
+    let (mut meter, mut gpu) = (bb_exec::LoadMeter::new(), bb_exec::sys::GpuMeter::new());
     meter.look();
+    gpu.read();
     plat::sleep_ms(1000);
-    let snap = load::Snapshot::of(&meter.look(), &[], 0, bb_core::util::now());
+    let (look, (gpus, gpu_of)) = (meter.look(), gpu.read());
+    let jobs: Vec<u32> = look.tasks.iter().filter(|t| worker != 0 && t.parent == worker).map(|t| t.pid).collect();
+    let snap = load::Snapshot::of(&look, &gpus, &gpu_of, &jobs, worker, bb_core::util::now());
     let (cpus, ram_total, ram_free) = (plat::cpu_count().max(1), plat::mem_total(), bb_exec::sys::mem_available());
     let c = config::load(dir).unwrap_or_default();
     let by_itself = load::Auto::default().offer(&snap, cpus, ram_total, ram_free);
@@ -316,6 +325,7 @@ fn top_cmd(dir: &str) -> i32 {
         load_time: snap.time,
         load_cpu: snap.busy,
         jobs_cpu: snap.jobs_cpu,
+        jobs_ram: snap.jobs_ram,
         tasks: snap.tasks,
         procs: snap.procs,
         gpus: snap.gpus,

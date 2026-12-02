@@ -193,6 +193,10 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("priority", j::s(&s.priority));
     // it lends by itself what the machine has free: cpu.lent and ram.lent are what that is right now
     o.insert("auto", Value::Bool(s.auto));
+    // ... and these what is set there, which it goes back to when that is switched off
+    if s.set_cpu > 0 {
+        o.insert("set", j::obj([("cpu", j::n(s.set_cpu as u64)), ("ram", j::n(s.set_ram))]));
+    }
     if s.has_load() {
         // the machine as a task manager shows it (permille: tenths of a percent of all processors together)
         o.insert(
@@ -202,6 +206,8 @@ pub fn view_json(v: &WorkerView) -> Value {
                 ("cpu_busy_permille", j::n(s.load_cpu as u64)),
                 ("cpu_jobs_permille", j::n(s.jobs_cpu as u64)),
                 ("ram_used", j::n(s.ram_total.saturating_sub(s.ram_free))),
+                // (what the jobs' processes take, as measured; ram.held is what they hold of what is lent)
+                ("ram_jobs", j::n(s.jobs_ram)),
                 ("processes", j::n(s.procs as u64)),
                 ("programs", Value::Array(s.tasks.iter().map(|t| j::obj([("name", j::s(&t.name)), ("processes", j::n(t.count as u64)), ("cpu_permille", j::n(t.cpu as u64)), ("ram", j::n(t.ram)), ("gpu_percent", j::n(t.gpu as u64)), ("job", Value::Bool(t.job))])).collect())),
                 ("gpus", Value::Array(s.gpus.iter().map(|g| j::obj([("name", j::s(&g.name)), ("busy_percent", j::n(g.busy as u64)), ("memory_used", j::n(g.mem_used)), ("memory_total", j::n(g.mem_total))])).collect())),
@@ -243,7 +249,13 @@ pub fn offer_text(s: &WorkerStatus) -> String {
     let now = if s.auto { "   (right now)" } else { "" };
     format!(
         "  lends        {}\n  processors   {} of {}{}\n  memory       {} of {}{}\n  disk         {}  jobs at once {}\n  priority     {}\n  set by       {}\n",
-        if s.auto { "by itself what the machine has free, without getting in its user's way (bb limits --auto no: what is set)" } else { "what is set (bb limits --auto yes: by itself what the machine has free)" },
+        if !s.auto {
+            String::from("what is set (bb limits --auto yes: by itself what the machine has free)")
+        } else if s.set_cpu > 0 {
+            format!("by itself what the machine has free, without getting in its user's way (bb limits --auto no: what is set, {} processors and {})", s.set_cpu, size_text(s.set_ram))
+        } else {
+            String::from("by itself what the machine has free, without getting in its user's way (bb limits --auto no: what is set)")
+        },
         s.offer.cpu,
         s.cpu_total,
         now,

@@ -429,8 +429,11 @@ bb limits tower --auto yes          # from the main machine
   eighth of the memory (1 to 4 GiB). So a program that is started finds room that is there.
 - Jobs always run at low priority: on the processors they hold, the system serves the
   machine's own programs first.
+- A job starts only into memory that is free at that moment: what it asks for (256 MiB at
+  least), on top of what running jobs asked for and have not taken yet, above a twentieth
+  of the memory that always stays free. Until then it waits.
 - A job that runs is never ended because the machine's owner needs more -- only when the
-  machine itself runs out of memory (less than a twentieth free).
+  machine itself runs out of memory (less than that twentieth free).
 - The disk stays as set: what lies on a drive does not get in anyone's way.
 
 The sliders for processors and memory rest while it is on, and show what the machine lends
