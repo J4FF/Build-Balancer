@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 use bb_core::util::{out, size_text, tick_ms, Cli};
 use bb_exec::svc;
 use bb_worker::engine::not_paired;
-use bb_worker::{cleanup, config, engine, join};
+use bb_worker::{cleanup, config, engine, join, load};
 
 const SERVICE: &str = if cfg!(windows) {
     "BuildBalancerWorker"
@@ -50,8 +50,8 @@ const SERVICE: &str = if cfg!(windows) {
 } else {
     "buildbalancer-worker"
 };
-const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
 fn fail(s: &str) -> i32 {
     plat::log_error("worker", s);
@@ -71,6 +71,8 @@ fn usage() -> i32 {
          \x20                [--main-may-set yes|no]   may the main machine set what is lent (bb limits; yes)\n\
          bb-worker status\n\
          bb-worker drives                   the drives projects can be kept on, with their free space\n\
+         bb-worker top                      this machine as a task manager shows it: how busy it is and\n\
+         \x20                                  which programs take the most (bb top NAME on the main machine)\n\
          bb-worker tools                    the build tools jobs can use on this machine\n\
          bb-worker clean [PROJECT | --all]  remove a project's files here (no argument: list them)\n\
          bb-worker leave [--purge]          forget the pairing (--purge: and every file kept here)\n\
@@ -124,6 +126,7 @@ fn run() -> i32 {
         "config" => config_cmd(&cli, &dir),
         "status" => status_cmd(&dir),
         "drives" => drives_cmd(&dir),
+        "top" => top_cmd(&dir),
         "tools" => {
             // what a job on this machine can use, as this user (a service sees its own PATH)
             let t0 = tick_ms();
@@ -291,6 +294,48 @@ fn project_lines(dir: &str) -> String {
         return String::from("  no project has files here\n");
     }
     list.iter().map(|p| format!("  {:<24} {:>10}   used {} ago   {} slot(s)   {}\n", p.name, size_text(p.bytes), bb_core::util::ago_text(p.used), p.slots.len(), p.id)).collect()
+}
+
+/// bb-worker top: this machine as a task manager shows it -- what the main machine sees of it
+/// (bb top there), looked at here over a second, and what it would lend by itself right now
+fn top_cmd(dir: &str) -> i32 {
+    // A worker that lends on this data folder (it holds the lock, and wrote its process id):
+    // what it started are its jobs.  The worker itself knows them better -- it keeps what a
+    // job's processes started after their parent ended --, so a job's program may show
+    // here without its mark, never another program with it.
+    let lending = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none();
+    let worker = if lending { plat::read_file(&engine::pid_file(dir)).and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u32>().ok()).unwrap_or(0) } else { 0 };
+    let (mut meter, mut gpu) = (bb_exec::LoadMeter::new(), bb_exec::sys::GpuMeter::new());
+    meter.look();
+    gpu.read();
+    plat::sleep_ms(1000);
+    let (look, (gpus, gpu_of)) = (meter.look(), gpu.read());
+    let jobs: Vec<u32> = look.tasks.iter().filter(|t| worker != 0 && t.parent == worker).map(|t| t.pid).collect();
+    let snap = load::Snapshot::of(&look, &gpus, &gpu_of, &jobs, worker, bb_core::util::now());
+    let (cpus, ram_total, ram_free) = (plat::cpu_count().max(1), plat::mem_total(), bb_exec::sys::mem_available());
+    let c = config::load(dir).unwrap_or_default();
+    let by_itself = load::Auto::default().offer(&snap, cpus, ram_total, ram_free);
+    let lent = if c.auto { by_itself } else { (c.cpu, c.ram) };
+    let s = bb_core::proto::WorkerStatus {
+        cpu_total: cpus,
+        ram_total,
+        ram_free,
+        offer: bb_core::proto::Offer { cpu: lent.0, ram: lent.1, ..Default::default() },
+        auto: c.auto,
+        load_time: snap.time,
+        load_cpu: snap.busy,
+        jobs_cpu: snap.jobs_cpu,
+        jobs_ram: snap.jobs_ram,
+        tasks: snap.tasks,
+        procs: snap.procs,
+        gpus: snap.gpus,
+        ..Default::default()
+    };
+    out(&s.load_text());
+    if !c.auto {
+        out(&format!("\nlending by itself (bb-worker config --auto yes) it would lend {} processors and {} of memory right now\n", by_itself.0, size_text(by_itself.1)));
+    }
+    0
 }
 
 /// bb-worker drives: what --store can name

@@ -46,6 +46,8 @@ pub struct OfferValues {
     pub jobs: i32,
     /// jobs run with low priority
     pub low: i32,
+    /// it lends by itself what the machine has free
+    pub auto: i32,
 }
 
 /// a worker's lending being changed on the machines page
@@ -58,6 +60,8 @@ pub struct OfferEdit {
     /// what the projects take in each
     pub used: Vec<u64>,
     pub free: Vec<u64>,
+    /// the memory that is set there, to the byte (the slider counts in steps)
+    pub ram_set: u64,
     /// as it lent when the card was opened, and as the sliders say now: only what was moved
     /// is sent (anything else may have been changed on the machine itself meanwhile)
     pub start: OfferValues,
@@ -70,12 +74,17 @@ pub const HALF_GIB: u64 = 1 << 29;
 impl OfferEdit {
     pub fn new(worker: &str, s: &WorkerStatus) -> OfferEdit {
         let there: Vec<&proto::DriveOffer> = s.drives.iter().filter(|d| d.there).collect();
+        // What is set there.  A machine that lends by itself lends something else right now
+        // -- and goes back to what is set when that is switched off: the sliders have to
+        // show that, or "off" would leave it with limits nobody saw.
+        let (cpu, ram) = if s.auto && s.set_cpu > 0 { (s.set_cpu, s.set_ram) } else { (s.offer.cpu, s.offer.ram) };
         let v = OfferValues {
-            cpu: s.offer.cpu.max(1) as i32,
-            ram: ((s.offer.ram / HALF_GIB) as i32).max(1),
+            cpu: cpu.max(1) as i32,
+            ram: ((ram / HALF_GIB) as i32).max(1),
             disk: there.iter().map(|d| (d.lent >> 30) as i32).collect(),
             jobs: s.offer.jobs.max(1) as i32,
             low: (s.priority != "normal") as i32,
+            auto: s.auto as i32,
         };
         OfferEdit {
             worker: String::from(worker),
@@ -84,6 +93,7 @@ impl OfferEdit {
             max: there.iter().map(|d| (((d.free + d.used) >> 30) as i32).max((d.lent >> 30) as i32).max(1)).collect(),
             used: there.iter().map(|d| d.used).collect(),
             free: there.iter().map(|d| d.free).collect(),
+            ram_set: ram,
             start: v.clone(),
             now: v,
         }
@@ -114,8 +124,12 @@ impl OfferEdit {
         if a.jobs != b.jobs {
             c.jobs = format!("{}", b.jobs);
         }
-        if a.low != b.low {
+        // (by itself, jobs run low whatever is set: the switch is not asked then)
+        if a.low != b.low && b.auto == 0 {
             c.priority = String::from(if b.low != 0 { "low" } else { "normal" });
+        }
+        if a.auto != b.auto {
+            c.auto = String::from(if b.auto != 0 { "yes" } else { "no" });
         }
         c
     }
@@ -211,6 +225,9 @@ pub struct Gui {
     pub offer_sent: Vec<OfferSent>,
     /// the last change of the main machine's this machine's worker told of (id, error)
     offer_told: (String, String),
+    /// the worker whose load shows in its card: it is asked to look at its machine often
+    pub load_worker: Option<PairedWorker>,
+    watch_task: Outcome<String>,
 
     pub jobs: Vec<JobRec>,
     jobs_task: Outcome<(Vec<JobRec>, String)>,
@@ -288,6 +305,8 @@ impl Gui {
             offer_task: None,
             offer_sent: Vec::new(),
             offer_told: (String::new(), String::new()),
+            load_worker: None,
+            watch_task: None,
             jobs: Vec::new(),
             jobs_task: None,
             job_sel: String::new(),
@@ -701,6 +720,28 @@ impl Gui {
         })));
     }
 
+    /// Show a worker's load in its card, or put it away again.  While it shows, the worker
+    /// is asked to look at its machine every two seconds (tick).
+    pub fn toggle_load(&mut self, ui: &mut Ui, worker: &PairedWorker) {
+        if self.load_worker.as_ref().is_some_and(|w| w.id == worker.id) {
+            self.load_worker = None;
+            return;
+        }
+        self.load_worker = Some(worker.clone());
+        self.watch(ui);
+        self.refresh_fleet(ui);
+    }
+
+    /// tell the worker whose load shows that someone is looking (the word lasts WATCH_SECS)
+    fn watch(&mut self, ui: &mut Ui) {
+        let Some(worker) = self.load_worker.clone() else { return };
+        if self.demo || self.watch_task.is_some() {
+            return;
+        }
+        let dir = self.main_dir.clone();
+        self.watch_task = Some(ui.spawn(spawn_blocking(move || ops::watch(&Ctx::load(&dir)?, &worker).map(|_| String::new()))));
+    }
+
     /// whether a change sent to this worker waits for its answer
     pub fn offer_waits(&self, worker: &str) -> bool {
         self.offer_task.is_some() || self.offer_sent.iter().any(|s| s.worker == worker)
@@ -714,7 +755,12 @@ impl Gui {
             let status = fleet.iter().find(|v| v.paired.id == sent.worker).and_then(|v| v.status.as_ref());
             match status.filter(|s| s.offer_change == sent.change) {
                 Some(s) if s.offer_error.is_empty() => {
-                    let what = tf("{} Prozessoren, {} RAM, {} für Projekte", &[&format!("{}", s.offer.cpu), &size_text(s.offer.ram), &size_text(s.offer.disk)]);
+                    // (by itself: what that is, it measures from now on)
+                    let what = if s.auto {
+                        tf("von selbst, was dort gerade frei ist · {} für Projekte", &[&size_text(s.offer.disk)])
+                    } else {
+                        tf("{} Prozessoren, {} RAM, {} für Projekte", &[&format!("{}", s.offer.cpu), &size_text(s.offer.ram), &size_text(s.offer.disk)])
+                    };
                     ui.toast(IB_SUCCESS, &tf("{} verleiht jetzt", &[&sent.name]), &what, 0);
                     false
                 }
@@ -885,7 +931,19 @@ impl Gui {
                 self.offer_told = reply;
             }
         }
+        // a worker's load shows: it is asked to go on looking, and what it tells is fetched as
+        // often as it looks
+        // (a machine that was unpaired meanwhile is looked at no more; one that is offline,
+        // or too old to tell, is not asked -- the words would only pile up in its inbox)
+        if self.fleet_loaded && self.load_worker.as_ref().is_some_and(|w| !self.fleet.iter().any(|v| v.paired.id == w.id)) {
+            self.load_worker = None;
+        }
+        let watching = self.page == Page::Fleet && self.load_worker.as_ref().is_some_and(|w| self.fleet.iter().any(|v| v.paired.id == w.id && v.online && v.status.as_ref().is_some_and(|s| s.knows_load())));
+        if watching && self.ticks % 12 == 0 {
+            self.watch(ui);
+        }
         match self.page {
+            _ if watching && self.ticks % 2 == 0 => self.refresh_fleet(ui),
             // (a change sent to a worker: its answer is looked for every other second)
             _ if !self.offer_sent.is_empty() && self.ticks % 2 == 1 => self.refresh_fleet(ui),
             Page::Fleet | Page::Project if self.ticks % 4 == 1 => self.refresh_fleet(ui),
@@ -1020,6 +1078,8 @@ impl Gui {
             }
             self.offer_answers(ui);
         }
+        // (a worker that does not hear it goes on looking every ten seconds: nothing to say)
+        let _ = done(&mut self.watch_task);
         if let Some(r) = done(&mut self.offer_task) {
             match r {
                 Ok(sent) => {
@@ -1140,6 +1200,11 @@ pub fn offer(cpu: u32, ram_gib: u64, disk_gib: u64) -> Offer {
 
 pub fn brief(id: &str, project: &str, state: &str, cpu: u32, command: &str) -> JobBrief {
     JobBrief { id: String::from(id), project: String::from(project), slot: String::from("main"), state: String::from(state), cpu, ram: 0, started: now() - 95, command: String::from(command) }
+}
+
+/// a program of the demo's task lists: processes, tenths of a percent of the processors, MiB, percent of the graphics processor
+pub fn task(name: &str, count: u32, cpu: u32, ram_mib: u64, gpu: u32, job: bool) -> proto::TaskBrief {
+    proto::TaskBrief { name: String::from(name), count, cpu, ram: ram_mib << 20, gpu, job }
 }
 
 pub fn tools(names: &[&str]) -> Vec<Tool> {

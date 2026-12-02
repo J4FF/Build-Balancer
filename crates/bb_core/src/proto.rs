@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use agent_core::record;
 
 use crate::j::{self, Json, Value};
+use crate::util::size_text;
 
 record! {
     /// what a relay says about itself to anyone who asks
@@ -156,6 +157,35 @@ record! {
 }
 
 record! {
+    /// A program on a worker, as its task list tells it: every process of one name together.
+    pub struct TaskBrief {
+        pub name: String,
+        /// how many processes
+        pub count: u32,
+        /// what they take of all processors together, in tenths of a percent
+        pub cpu: u32,
+        /// resident memory in bytes
+        pub ram: u64,
+        /// what they take of a graphics processor, in percent (Windows workers only)
+        pub gpu: u32,
+        /// they belong to jobs of this worker
+        pub job: bool,
+    }
+}
+
+record! {
+    /// a graphics processor of a worker right now
+    pub struct GpuLoad {
+        pub name: String,
+        /// how busy it is, in percent
+        pub busy: u32,
+        /// its own memory in bytes (0: not known)
+        pub mem_used: u64,
+        pub mem_total: u64,
+    }
+}
+
+record! {
     /// What a worker is to lend from now on, main machine -> worker (ORDER_OFFER): the power
     /// it lends, not what jobs may do there.  Each value is written as `bb-worker config` takes
     /// it ("8", "50%", "16G", "low"), and "" leaves it as it is.  The worker checks it as it
@@ -171,13 +201,15 @@ record! {
         pub stores: Vec<String>,
         pub jobs: String,
         pub priority: String,
+        /// "yes": lend by itself what the machine has free (Config::auto); "no": what is set
+        pub auto: String,
     }
 }
 
 impl OfferChange {
     /// whether it changes nothing
     pub fn is_empty(&self) -> bool {
-        [&self.cpu, &self.ram, &self.disk, &self.jobs, &self.priority].iter().all(|v| v.trim().is_empty()) && self.stores.is_empty()
+        [&self.cpu, &self.ram, &self.disk, &self.jobs, &self.priority, &self.auto].iter().all(|v| v.trim().is_empty()) && self.stores.is_empty()
     }
 }
 
@@ -215,6 +247,28 @@ record! {
         pub leave_running: bool,
         /// "low": jobs run below the normal priority there, "normal" ("": a worker before 0.1.7)
         pub priority: String,
+        /// It lends by itself what the machine has free (Config::auto): `offer` is what that
+        /// is right now, and follows what other programs there take.
+        pub auto: bool,
+        /// What is set there of processors and memory: what `offer` says, unless it lends by
+        /// itself -- then what it goes back to when that is switched off.  (0: a worker
+        /// before 0.1.8.)
+        pub set_cpu: u32,
+        pub set_ram: u64,
+        /// The machine as a task manager shows it, measured at `load_time` (0: a worker before
+        /// 0.1.8, which does not tell): how busy all processors together were and what this
+        /// worker's jobs took of them (tenths of a percent), the programs that take the most
+        /// (of the processors, and of the memory) out of `procs` processes, and the graphics
+        /// processors (Windows: all; Linux: NVIDIA's and AMD's; macOS: none).
+        pub load_time: i64,
+        pub load_cpu: u32,
+        pub jobs_cpu: u32,
+        /// the memory the jobs' processes take, as measured -- `ram_used` is what they hold of
+        /// what is lent, which is what they asked for where that is more
+        pub jobs_ram: u64,
+        pub tasks: Vec<TaskBrief>,
+        pub procs: u32,
+        pub gpus: Vec<GpuLoad>,
         /// every place projects are kept in, the data folder first.  A worker before 0.1.7
         /// does not say (empty), and cannot be told to lend something else either.
         pub drives: Vec<DriveOffer>,
@@ -257,6 +311,68 @@ impl WorkerStatus {
 
     pub fn has_tool(&self, name: &str) -> bool {
         self.tools.iter().any(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    /// whether its version is this one or a later one ("0.1.8", "v0.2.0-rc1"; false when it
+    /// cannot be read)
+    pub fn since(&self, major: u32, minor: u32, patch: u32) -> bool {
+        let mut parts = self.version.trim().trim_start_matches('v').split(['.', '-', '+']).map(|p| p.parse::<u32>().ok());
+        match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c) >= (major, minor, patch),
+            _ => false,
+        }
+    }
+
+    /// Whether it knows the load of its machine and how to lend by itself: a worker from
+    /// 0.1.8 on.  What it can do, not whether it has measured yet (has_load).
+    pub fn knows_load(&self) -> bool {
+        self.since(0, 1, 8)
+    }
+
+    /// whether it has told its load: it knows how, and has looked at its machine
+    pub fn has_load(&self) -> bool {
+        self.load_time > 0
+    }
+
+    /// The machine as a task manager shows it, for a terminal: the processors, the memory,
+    /// the graphics processors, and the programs that take the most.
+    pub fn load_text(&self) -> String {
+        let pct = |tenths: u32| format!("{}.{}%", tenths / 10, tenths % 10);
+        let mut t = format!(
+            "  processors   {} busy of {}   (jobs here: {})   lent: {}{}\n  memory       {} of {} used   (jobs here: {})   lent: {}\n",
+            pct(self.load_cpu),
+            self.cpu_total,
+            pct(self.jobs_cpu),
+            self.offer.cpu,
+            if self.auto { ", by itself" } else { "" },
+            size_text(self.ram_total.saturating_sub(self.ram_free)),
+            size_text(self.ram_total),
+            // (what their processes take, not what they asked for)
+            size_text(self.jobs_ram),
+            size_text(self.offer.ram)
+        );
+        for g in &self.gpus {
+            let memory = if g.mem_total > 0 { format!(", {} of {} of its memory", size_text(g.mem_used), size_text(g.mem_total)) } else { String::new() };
+            t += &format!("  graphics     {}: {}% busy{}\n", g.name, g.busy, memory);
+        }
+        if self.gpus.is_empty() {
+            t += "  graphics     no reading (Windows: every graphics processor; Linux: NVIDIA with nvidia-smi, AMD; macOS: none)\n";
+        }
+        let any_gpu = self.tasks.iter().any(|b| b.gpu > 0);
+        t += &format!("\n  {:<34} {:>7} {:>10}{}\n", "PROGRAM", "CPU", "MEMORY", if any_gpu { "   GPU" } else { "" });
+        for b in &self.tasks {
+            let mut name: String = b.name.chars().take(22).collect();
+            if b.count > 1 {
+                name += &format!(" x{}", b.count);
+            }
+            if b.job {
+                name += " (job)";
+            }
+            let gpu = if b.gpu > 0 { format!("{:>5}%", b.gpu) } else { String::new() };
+            t += &format!("  {:<34} {:>7} {:>10}{}\n", name, pct(b.cpu), size_text(b.ram), gpu);
+        }
+        t += &format!("  (the {} programs that take the most, of {} processes)\n", self.tasks.len(), self.procs);
+        t
     }
 
     /// whether the main machine can change what it lends: a worker that knows the order
@@ -374,6 +490,10 @@ pub const ORDER_WS_REMOVE: &str = "ws.remove";
 pub const ORDER_UPDATE: &str = "update";
 /// lend something else: {"change": OfferChange} (where the worker's owner lets the main machine)
 pub const ORDER_OFFER: &str = "offer.set";
+/// Someone looks at the worker's load: measure and report every two seconds for the next
+/// WATCH_SECS (asked again while the look lasts), instead of every ten.
+pub const ORDER_WATCH: &str = "watch";
+pub const WATCH_SECS: u64 = 30;
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet

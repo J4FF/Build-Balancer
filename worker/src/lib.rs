@@ -5,6 +5,7 @@
 //   join      pair with a main machine by a one-time code
 //   engine    Engine: the inbox, the scheduler, the limits, the status
 //   job       one job from sync to result
+//   load      the machine as a task manager shows it, and what it can lend by itself
 //   cleanup   remove a project's files, expire unused ones, forget everything
 #![no_std]
 #![deny(unsafe_code)]
@@ -16,5 +17,6 @@ pub mod config;
 pub mod engine;
 pub mod job;
 pub mod join;
+pub mod load;
 
 pub use engine::{Engine, Running, Sched, Worker};

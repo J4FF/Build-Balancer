@@ -229,6 +229,16 @@ pub fn set_offer(ctx: &Ctx, worker: &PairedWorker, change: &mut OfferChange) -> 
     Ok(change.id.clone())
 }
 
+/// Tell a worker that someone looks at its load: it measures and reports every two seconds
+/// for the next WATCH_SECS instead of every ten.  (A worker before 0.1.8 drops the order.)
+pub fn watch(ctx: &Ctx, worker: &PairedWorker) -> Result<(), String> {
+    let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
+    let inbox = proto::inbox(&worker.id);
+    let order = proto::order(proto::ORDER_WATCH, j::obj([("secs", j::n(proto::WATCH_SECS))]));
+    ctx.relay.ch_append(&inbox, &crypt::seal(&key, &crypt::aad(&ctx.main.id, &inbox), j::text(&order).as_bytes()))?;
+    Ok(())
+}
+
 /// ask a worker to remove a project's files (`slot` "": all of its copies, and its jobs' folders)
 pub fn clean(ctx: &Ctx, worker: &PairedWorker, project_id: &str, slot: &str) -> Result<(), String> {
     let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;

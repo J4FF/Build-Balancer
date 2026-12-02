@@ -5,7 +5,9 @@
 //   bb workers                    what every worker is, lends and does right now
 //   bb unpair WORKER
 //   bb limits WORKER [--cpu N] [--ram SIZE] [--disk SIZE] [--store DRIVE=SIZE] [--jobs N] [--priority P]
-//                                 what a worker lends, set from here (where its owner lets this machine)
+//                                 what a worker lends, set from here (where its owner lets this machine);
+//                                 --auto yes: it lends by itself what the machine has free
+//   bb top WORKER [-f]            the worker's machine as a task manager shows it
 //   bb init                       make the current folder a project (writes buildbalancer.ini)
 //   bb run [options] COMMAND..    send the project to a worker, run COMMAND there, bring the outputs back
 //   bb task NAME.. | --all        run tasks of buildbalancer.ini, several at once on different workers
@@ -71,6 +73,10 @@ fn usage() -> String {
          bb limits WORKER [options]            what a worker lends; change it from here (where its owner lets you):\n\
          \x20   --cpu N|P%  --ram SIZE|P%  --disk SIZE|P% (in its data folder)  --jobs N  --priority low|normal\n\
          \x20   --store DRIVE=SIZE|off    a drive of its own   --no-wait   --timeout 30s\n\
+         \x20   --auto yes|no             lend by itself what the machine has free of processors and memory,\n\
+         \x20                             without getting in the way of whoever sits at it\n\
+         bb top WORKER [-f]                    the worker's machine as a task manager shows it: how busy processors,\n\
+         \x20                                     memory and graphics are, and which programs take the most (-f: go on)\n\
          \n\
          bb init [--name NAME]                 make this folder a project\n\
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
@@ -132,6 +138,7 @@ fn main_cmd() -> i32 {
         "workers" | "ls" => workers(rest),
         "unpair" => unpair(rest),
         "limits" => limits(rest),
+        "top" => top(rest, json),
         "init" => init(rest),
         "relay" => relay_cmd(rest),
         "run" => run::run(rest, json),
@@ -319,20 +326,20 @@ fn workers(args: &[String]) -> CmdResult {
     Ok(Reply::ok(text, json))
 }
 
-const LIMITS_USAGE: &str = "bb limits WORKER [--cpu N|P%] [--ram SIZE|P%] [--disk SIZE|P%] [--store DRIVE=SIZE|off] [--jobs N] [--priority low|normal]";
+const LIMITS_USAGE: &str = "bb limits WORKER [--auto yes|no] [--cpu N|P%] [--ram SIZE|P%] [--disk SIZE|P%] [--store DRIVE=SIZE|off] [--jobs N] [--priority low|normal]";
 
 /// bb limits WORKER [options]: what a worker lends, and a change to it -- where its owner lets
 /// this machine.  The worker checks the values as `bb-worker config` there would; this waits
 /// until it says whether it took them.
 fn limits(args: &[String]) -> CmdResult {
-    let cli = parse(args, &["--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--timeout"], &["--no-wait"], &[], false)?;
+    let cli = parse(args, &["--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--auto", "--timeout"], &["--no-wait"], &[], false)?;
     let ctx = ctx(&cli)?;
     let name = cli.pos.first().ok_or(LIMITS_USAGE)?;
     let w = ctx.worker(name)?.clone();
     let view = |ctx: &Ctx| -> Result<fleet::WorkerView, String> { fleet::fleet(ctx)?.into_iter().find(|v| v.paired.id == w.id).ok_or_else(|| format!("\"{}\" is no longer paired", w.name)) };
     let v = view(&ctx)?;
     let value = |n: &str| String::from(cli.value(n).unwrap_or(""));
-    let mut change = OfferChange { cpu: value("--cpu"), ram: value("--ram"), disk: value("--disk"), stores: cli.values("--store"), jobs: value("--jobs"), priority: value("--priority"), ..OfferChange::default() };
+    let mut change = OfferChange { cpu: value("--cpu"), ram: value("--ram"), disk: value("--disk"), stores: cli.values("--store"), jobs: value("--jobs"), priority: value("--priority"), auto: value("--auto"), ..OfferChange::default() };
     if change.is_empty() {
         let Some(s) = &v.status else {
             return Err(format!("\"{}\" has not reported yet: what it lends shows once it runs there", w.name));
@@ -342,6 +349,10 @@ fn limits(args: &[String]) -> CmdResult {
     if let Some(s) = &v.status {
         if s.drives.is_empty() {
             return Err(format!("\"{}\" runs version {}, which cannot be told what to lend yet: `bb update -w {}` first", w.name, s.version, w.name));
+        }
+        // (what it can do, not whether it has measured yet: a worker that just started knows the order)
+        if !change.auto.is_empty() && !s.knows_load() {
+            return Err(format!("\"{}\" runs version {}, which cannot lend by itself yet: `bb update -w {}` first", w.name, s.version, w.name));
         }
         if s.offer_locked {
             return Err(format!("\"{}\" keeps what it lends to itself: its owner can let this machine set it (the switch in the app there, or  bb-worker config --main-may-set yes)", w.name));
@@ -377,6 +388,58 @@ fn limits(args: &[String]) -> CmdResult {
         if bb_core::util::tick_ms() >= end {
             return Err(format!("the change is sent, but \"{}\" did not answer within {}: it takes it over as soon as it reads its orders (bb limits {} shows what it lends)", w.name, bb_core::util::dur_text(secs * 1000), w.name));
         }
+    }
+}
+
+/// bb top WORKER [-f]: the worker's machine as a task manager shows it -- how busy its
+/// processors, memory and graphics processors are, and which programs take the most.  The
+/// worker is asked to look every two seconds while this runs.
+fn top(args: &[String], json: bool) -> CmdResult {
+    let cli = parse(args, &[], &["--follow"], &[("-f", "--follow")], false)?;
+    let ctx = ctx(&cli)?;
+    let name = cli.pos.first().ok_or("bb top WORKER [-f]")?;
+    let w = ctx.worker(name)?.clone();
+    let view = |ctx: &Ctx| -> Result<fleet::WorkerView, String> { fleet::fleet(ctx)?.into_iter().find(|v| v.paired.id == w.id).ok_or_else(|| format!("\"{}\" is no longer paired", w.name)) };
+    let mut v = view(&ctx)?;
+    if !v.online {
+        return Err(match fleet::hint(&v) {
+            Some(h) => format!("\"{}\" is not there: {}", w.name, h),
+            None => format!("\"{}\" is offline", w.name),
+        });
+    }
+    let follow = cli.flag("--follow") && !json;
+    let (mut seen, mut asked) = (v.status.as_ref().map_or(0, |s| s.load_time), 0u64);
+    loop {
+        // (the word lasts WATCH_SECS: said again before it runs out)
+        if bb_core::util::tick_ms() >= asked {
+            ops::watch(&ctx, &w)?;
+            asked = bb_core::util::tick_ms() + bb_core::proto::WATCH_SECS * 500;
+        }
+        // a look newer than the one at hand: it comes within two seconds
+        let end = bb_core::util::tick_ms() + 8000;
+        loop {
+            plat::sleep_ms(700);
+            v = view(&ctx)?;
+            if v.status.as_ref().is_some_and(|s| s.load_time > seen) || bb_core::util::tick_ms() >= end {
+                break;
+            }
+        }
+        let Some(s) = v.status.as_ref() else {
+            return Err(format!("\"{}\" has not reported yet", w.name));
+        };
+        if !s.knows_load() {
+            return Err(format!("\"{}\" runs version {}, which does not tell its load yet: `bb update -w {}` first", w.name, s.version, w.name));
+        }
+        if !s.has_load() {
+            return Err(format!("\"{}\" has not looked at its machine yet (it does a moment after it starts): try again", w.name));
+        }
+        seen = s.load_time;
+        let age = (bb_core::util::now() - s.load_time).max(0) as u64;
+        let text = format!("\"{}\" ({}/{}{}{}), {}:\n{}", w.name, s.os, s.arch, if s.cpu_model.is_empty() { "" } else { ", " }, s.cpu_model, if age < 5 { String::from("right now") } else { format!("{} ago", bb_core::util::dur_text(age * 1000)) }, s.load_text());
+        if !follow {
+            return Ok(Reply::ok(text, fleet::view_json(&v)));
+        }
+        out(&format!("{}\n", text));
     }
 }
 

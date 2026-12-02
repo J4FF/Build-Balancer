@@ -191,6 +191,29 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("limits_held_by", j::obj([("cpu", j::s(&s.enforce_cpu)), ("ram", j::s(&s.enforce_ram)), ("disk", j::s(&s.enforce_disk))]));
     o.insert("jobs_at_once", j::n(s.offer.jobs as u64));
     o.insert("priority", j::s(&s.priority));
+    // it lends by itself what the machine has free: cpu.lent and ram.lent are what that is right now
+    o.insert("auto", Value::Bool(s.auto));
+    // ... and these what is set there, which it goes back to when that is switched off
+    if s.set_cpu > 0 {
+        o.insert("set", j::obj([("cpu", j::n(s.set_cpu as u64)), ("ram", j::n(s.set_ram))]));
+    }
+    if s.has_load() {
+        // the machine as a task manager shows it (permille: tenths of a percent of all processors together)
+        o.insert(
+            "load",
+            j::obj([
+                ("age_seconds", Value::i64((bb_core::util::now() - s.load_time).max(0))),
+                ("cpu_busy_permille", j::n(s.load_cpu as u64)),
+                ("cpu_jobs_permille", j::n(s.jobs_cpu as u64)),
+                ("ram_used", j::n(s.ram_total.saturating_sub(s.ram_free))),
+                // (what the jobs' processes take, as measured; ram.held is what they hold of what is lent)
+                ("ram_jobs", j::n(s.jobs_ram)),
+                ("processes", j::n(s.procs as u64)),
+                ("programs", Value::Array(s.tasks.iter().map(|t| j::obj([("name", j::s(&t.name)), ("processes", j::n(t.count as u64)), ("cpu_permille", j::n(t.cpu as u64)), ("ram", j::n(t.ram)), ("gpu_percent", j::n(t.gpu as u64)), ("job", Value::Bool(t.job))])).collect())),
+                ("gpus", Value::Array(s.gpus.iter().map(|g| j::obj([("name", j::s(&g.name)), ("busy_percent", j::n(g.busy as u64)), ("memory_used", j::n(g.mem_used)), ("memory_total", j::n(g.mem_total))])).collect())),
+            ]),
+        );
+    }
     o.insert("drives", Value::Array(s.drives.iter().map(|d| d.to_json()).collect()));
     // whether `bb limits` can change what it lends (false: too old, or its owner keeps it to itself)
     o.insert("main_may_set", Value::Bool(s.offer_settable()));
@@ -222,12 +245,23 @@ pub fn offer_text(s: &WorkerStatus) -> String {
     } else {
         String::from("that machine and this one (bb limits)")
     };
+    // by itself: what it lends follows what other programs there take
+    let now = if s.auto { "   (right now)" } else { "" };
     format!(
-        "  processors   {} of {}\n  memory       {} of {}\n  disk         {}  jobs at once {}\n  priority     {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {} of {}{}\n  memory       {} of {}{}\n  disk         {}  jobs at once {}\n  priority     {}\n  set by       {}\n",
+        if !s.auto {
+            String::from("what is set (bb limits --auto yes: by itself what the machine has free)")
+        } else if s.set_cpu > 0 {
+            format!("by itself what the machine has free, without getting in its user's way (bb limits --auto no: what is set, {} processors and {})", s.set_cpu, size_text(s.set_ram))
+        } else {
+            String::from("by itself what the machine has free, without getting in its user's way (bb limits --auto no: what is set)")
+        },
         s.offer.cpu,
         s.cpu_total,
+        now,
         size_text(s.offer.ram),
         size_text(s.ram_total),
+        now,
         disk,
         s.offer.jobs,
         if s.priority.is_empty() { "?" } else { &s.priority },
@@ -254,7 +288,8 @@ pub fn table(views: &[WorkerView]) -> String {
                 v.paired.name.clone(),
                 state,
                 sys,
-                format!("{}/{} of {}, {}% busy", s.cpu_idle(), s.offer.cpu, s.cpu_total, s.cpu_busy),
+                // ("auto": it lends by itself what the machine has free, so the number moves)
+                format!("{}/{}{} of {}, {}% busy", s.cpu_idle(), s.offer.cpu, if s.auto { " auto" } else { "" }, s.cpu_total, s.cpu_busy),
                 format!("{}/{}", size_text(s.ram_idle()), size_text(s.offer.ram)),
                 format!("{}/{}", size_text(s.disk_used), size_text(s.offer.disk)),
                 format!("{} running, {} queued", s.running.len(), s.queued.len()),

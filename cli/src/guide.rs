@@ -106,6 +106,10 @@ the next job simply sends it again.  Workers also drop projects nobody used for 
 What a worker lends is its owner's call.  When your person asks for it, bb limits NAME
 --cpu N --ram SIZE --disk SIZE --jobs N changes it from here (where that machine's owner
 allows it: main_may_set in bb workers --json); never on your own to make a job fit.
+A worker with \"auto\": true lends by itself what its machine has free: cpu.lent and
+ram.lent move with what its owner does there, so read them right before you send work.
+bb top NAME (or \"load\" in bb workers --json) shows the machine as a task manager does:
+how busy processors, memory and graphics card are, and which programs take the most.
 
 Rules of thumb.
   - Look at bb workers before every batch: owners change what they lend, machines go offline.

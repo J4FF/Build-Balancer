@@ -33,7 +33,10 @@ what every worker lends and is doing.
   between jobs; only changed files travel, identical content is stored once.
 - **The owner of a worker decides what it lends:** how many processors (jobs are pinned to
   them), how much memory (jobs beyond it are ended), how much disk, and whether jobs run at
-  low priority so the machine stays usable.
+  low priority so the machine stays usable. Or the machine lends **by itself** whatever is
+  free, and gives it back before whoever sits at it misses it.
+- **A task manager for every machine**, on the main machine: how busy processors, memory
+  and graphics card are, and which programs take the most.
 - **Nothing to clean up after.** One click (or one command) removes everything a project
   left on a machine; projects nobody used for two weeks go by themselves.
 - **The relay only passes data on.** Sources, logs and results are encrypted between the
@@ -241,7 +244,7 @@ the next job sends the project again. **Unpair and remove everything** leaves th
 if Build Balancer had never run on it.
 
 **On the main machine** the app shows the workers with what they lend and do (**Machines**,
-also with a **Remove** per project and worker, and **Set what it lends** for each), the jobs with their output (**Jobs**), and
+also with a **Remove** per project and worker, and **Load** and **Set what it lends** for each), the jobs with their output (**Jobs**), and
 runs a project's tasks or a command (**Project**). It works on the same files as `bb`, so
 jobs an agent starts through `bb` show up in the window too.
 
@@ -351,6 +354,8 @@ bb-worker config --store /media/me/Extern=50%    # (Linux, macOS: where it is mo
 bb-worker config --store E:=off                  # given up: what lies there is removed
 bb-worker config --disk 0 --store E:=200G        # on that drive only
 bb-worker config --leave-running yes             # jobs may start programs that go on after them
+bb-worker config --auto yes                      # lend by itself what the machine has free (see below)
+bb-worker top                                    # how busy this machine is, and with what
 bb-worker config                # show
 bb-worker tools                 # the build tools jobs can use here
 ```
@@ -382,6 +387,58 @@ update first. The main machine sets the power that is lent, not what jobs may do
 (`--leave-running` stays with the machine). Whoever sits at that machine can keep it all to
 themselves: the switch "... may set from there what this machine lends" on its page
 **This machine**, or `bb-worker config --main-may-set no`.
+
+### The machine as a task manager shows it
+
+Before raising what a machine lends, look at what it does: **Load** in its card under
+**Machines** shows how busy its processors, its memory and its graphics card are, and the
+programs that take the most -- every process of one name together, the ones of your own
+jobs marked. While the view is open the machine measures every two seconds.
+
+![A machine's card with its load: processors, memory and graphics card as bars, below them the programs with their share of the processors, their memory and their share of the graphics card](docs/img/machine-load.png)
+
+```sh
+bb top tower            # the same in the terminal: one look
+bb top tower -f         # ... and again every two seconds, until Ctrl+C
+bb-worker top           # on the machine itself (also what it would lend by itself right now)
+```
+
+| | Processors and memory, per program | Graphics card |
+| --- | --- | --- |
+| Windows | every process | every card: how busy, its memory, and each program's share |
+| Linux | every process | NVIDIA (through `nvidia-smi`) and AMD: how busy, its memory |
+| macOS | the processes of the user the worker runs as | no reading |
+
+The list goes to the main machine only, sealed like everything a worker sends: the relay
+passes it on and cannot read it.
+
+### Lending by itself
+
+With **Automatic** a machine lends whatever is free and gives it back before anyone misses
+it -- for a PC that somebody also works or plays on. Switch it on in the app (on the machine:
+**This machine**; from the main machine: **Set what it lends**), or:
+
+```sh
+bb-worker config --auto yes         # on the machine
+bb limits tower --auto yes          # from the main machine
+```
+
+- It measures every two seconds what all other programs take of the processors and the
+  memory. A rise counts at once, a fall only when it lasted half a minute.
+- It lends the rest, less a margin that stays free: the better part of a processor, and an
+  eighth of the memory (1 to 4 GiB). So a program that is started finds room that is there.
+- Jobs always run at low priority: on the processors they hold, the system serves the
+  machine's own programs first.
+- A job starts only into memory that is free at that moment: what it asks for (256 MiB at
+  least), on top of what running jobs asked for and have not taken yet, above a twentieth
+  of the memory that always stays free. Until then it waits.
+- A job that runs is never ended because the machine's owner needs more -- only when the
+  machine itself runs out of memory (less than that twentieth free).
+- The disk stays as set: what lies on a drive does not get in anyone's way.
+
+The sliders for processors and memory rest while it is on, and show what the machine lends
+at the moment; what was set comes back when it is switched off. `bb workers` marks such a
+machine with `auto`: what it lends moves, so look before a batch of jobs.
 
 | Limit | How it is held |
 | --- | --- |
