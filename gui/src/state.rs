@@ -176,6 +176,12 @@ pub struct Gui {
     /// another worker holds this machine's data folder (the install line's window, bb-worker
     /// run, the service): the app takes over as soon as it is gone
     pub engine_busy: bool,
+    /// the worker that lends in the background, as its status file last said (engine_busy)
+    pub bg: Option<bb_worker::engine::LocalStatus>,
+    /// when this window last started one (it takes the data folder a moment later)
+    bg_launched: u64,
+    /// lending starts at login, in the background (plat::autostart)
+    pub autostart: i32,
     pub nav: NavState,
     pub page: Page,
     ticks: u32,
@@ -266,6 +272,9 @@ impl Gui {
             restart_failed: false,
             give_up_pending: false,
             engine_busy: false,
+            bg: None,
+            bg_launched: 0,
+            autostart: 0,
             upd_tries: 0,
             upd_retry_at: 0,
             nav: NavState::default(),
@@ -335,10 +344,12 @@ impl Gui {
             (None, Some(_)) => Page::Fleet,
             (None, None) => Page::Connect,
         };
-        if self.wcfg.is_some() {
-            self.set_lending(true);
-        }
         let prefs = base::Ini::load(&plat::fs::join(&self.main_dir, "app.ini"));
+        if self.wcfg.is_some() {
+            // (as the owner left it: a switch that was turned off stays off)
+            self.set_lending(prefs.get("worker", "lend") != Some("0"));
+            self.ensure_autostart(ui);
+        }
         if let Some(d) = prefs.get("project", "dir").filter(|d| plat::file_exists(d) == 2) {
             self.open_project(String::from(d));
         }
@@ -405,7 +416,10 @@ impl Gui {
     /// Start the program that is in this one's place now and close this window.  The new
     /// window waits until this one is gone, then lends again and reconnects by itself.
     fn restart_app(&mut self, ui: &mut Ui) {
-        self.shutdown();
+        // the jobs that run in their hosts run on: the window that starts takes them over
+        if let Some(e) = self.engine.take() {
+            e.hand_over();
+        }
         let mut args: Vec<String> = Vec::new();
         for (name, value) in [("--config", &self.arg_config), ("--data", &self.arg_data)] {
             if let Some(v) = value {
@@ -445,14 +459,134 @@ impl Gui {
 
     // ---------------------------------------------------------------- this machine lends
 
+    /// Start this program without a window, lending on this machine's data folder
+    /// (main.rs, --background) -> whether it started.  (It takes the data folder a moment later.)
+    fn launch_background(&mut self) -> bool {
+        let Some(exe) = plat::current_exe() else { return false };
+        let args = self.background_args();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let ok = bb_exec::launch(&exe, &refs).is_ok();
+        if ok {
+            self.bg_launched = bb_core::util::tick_ms();
+        }
+        ok
+    }
+
+    /// the arguments of this program lending in the background: the folders this window uses
+    fn background_args(&self) -> Vec<String> {
+        let mut args = alloc::vec![String::from("--background")];
+        for (name, value) in [("--config", &self.arg_config), ("--data", &self.arg_data)] {
+            if let Some(v) = value {
+                args.extend([String::from(name), v.clone()]);
+            }
+        }
+        args
+    }
+
+    /// A worker that lends in the background, as its status file says -- None while there is
+    /// none, or it has not written for half a minute (it ended without a word).
+    fn background(&self) -> Option<&bb_worker::engine::LocalStatus> {
+        self.bg.as_ref().filter(|b| (now() - b.time).abs() < 30)
+    }
+
+    /// whether the worker of this machine reaches the relay
+    pub fn worker_online(&self) -> bool {
+        match &self.engine {
+            Some(e) => e.online(),
+            None => self.background().is_some_and(|b| b.online),
+        }
+    }
+
+    /// whether the relay no longer admits the worker of this machine
+    pub fn worker_unpaired(&self) -> bool {
+        match &self.engine {
+            Some(e) => e.unpaired(),
+            None => self.background().is_some_and(|b| b.unpaired),
+        }
+    }
+
+    /// why the worker of this machine cannot reach the relay ("" while it can)
+    pub fn worker_relay_error(&self) -> String {
+        match &self.engine {
+            Some(e) => e.relay_error(),
+            None => self.background().map(|b| b.relay_error.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn save_pref(&self, section: &str, key: &str, value: &str) {
+        if self.demo {
+            return;
+        }
+        let path = plat::fs::join(&self.main_dir, "app.ini");
+        let mut prefs = base::Ini::load(&path);
+        prefs.set(section, key, value);
+        prefs.save(&path);
+    }
+
+    /// Start lending in the background when the user logs in -- without a window, so it gets
+    /// in nobody's way -- or not.  Not for a window started on other folders than this
+    /// machine's own (a test, a second pairing): the login has no such folders.
+    pub fn set_autostart(&mut self, ui: &mut Ui, on: bool) {
+        if self.demo {
+            self.autostart = on as i32;
+            return;
+        }
+        self.save_pref("worker", "autostart", if on { "1" } else { "0" });
+        if self.arg_config.is_some() || self.arg_data.is_some() {
+            self.autostart = 0;
+            return;
+        }
+        match plat::autostart::autostart_set(on, &["--background"]) {
+            Ok(()) => self.autostart = on as i32,
+            Err(e) => {
+                self.autostart = plat::autostart::autostart_get() as i32;
+                ui.toast(IB_WARNING, t("Autostart nicht geändert"), &alloc::format!("{}", e), 10_000);
+            }
+        }
+    }
+
+    /// A machine that lends starts lending at login, unless its owner switched that off: the
+    /// entry is made once, and again where it points to a program that moved.
+    fn ensure_autostart(&mut self, ui: &mut Ui) {
+        // (the demo shows what a machine that lends has; other folders than the machine's own
+        // never start at login)
+        if self.demo || self.arg_config.is_some() || self.arg_data.is_some() {
+            self.autostart = self.demo as i32;
+            return;
+        }
+        if self.wcfg.is_none() {
+            self.autostart = plat::autostart::autostart_get() as i32;
+            return;
+        }
+        let prefs = base::Ini::load(&plat::fs::join(&self.main_dir, "app.ini"));
+        if prefs.get("worker", "autostart") == Some("0") {
+            self.autostart = plat::autostart::autostart_get() as i32;
+            return;
+        }
+        let exe = plat::current_exe().unwrap_or_default();
+        let right = plat::autostart::autostart_get() && plat::autostart::autostart_entry().is_some_and(|e| e.contains(&exe) && e.contains("--background"));
+        if right {
+            self.autostart = 1;
+        } else {
+            self.set_autostart(ui, true);
+        }
+    }
+
     /// the switch "lend power": start or stop the engine
     pub fn set_lending(&mut self, on: bool) {
         if self.demo {
             self.lend = on as i32;
             return;
         }
+        // (remembered: a worker that starts in the background at login asks for it)
+        self.save_pref("worker", "lend", if on { "1" } else { "0" });
         if !on {
+            // a worker that lends in the background: asked to stop (it ends its jobs)
+            if self.engine.is_none() && bb_worker::engine::lends(&self.worker_dir) {
+                bb_core::util::put_file(&bb_worker::engine::stop_request(&self.worker_dir), b"1");
+            }
             self.engine_busy = false;
+            self.bg = None;
             if let Some(e) = self.engine.take() {
                 // it ends its jobs on its own threads; the window does not wait for that
                 self.winding = Some(e.w.clone());
@@ -463,6 +597,22 @@ impl Gui {
             return;
         }
         if self.engine.is_some() {
+            return;
+        }
+        // A worker lends here already -- this app's in the background, bb-worker run, the
+        // service: it lends, and what the page sets reaches it (worker.json).
+        if bb_worker::engine::lends(&self.worker_dir) {
+            self.engine_busy = true;
+            self.engine_error.clear();
+            self.lend = 1;
+            return;
+        }
+        // In the background: it goes on lending when this window closes, and starts at login
+        // without a window (autostart).  Only where that cannot start, in this window.
+        if self.launch_background() {
+            self.engine_busy = true;
+            self.engine_error.clear();
+            self.lend = 1;
             return;
         }
         if self.upd_install.is_some() {
@@ -565,6 +715,19 @@ impl Gui {
             // the running worker keeps jobs out of a workspace while it goes
             let remove = |p: &str, s: &str| match &worker {
                 Some(w) => w.remove_project(p, s),
+                // a worker in the background removes it: asked, and waited for
+                None if bb_worker::engine::lends(&dir) => {
+                    let before: u64 = cleanup::projects(&dir).iter().filter(|q| q.id == p).map(|q| q.bytes).sum();
+                    let asked = cleanup::request(&dir, p, s).ok_or("the request cannot be written")?;
+                    let end = bb_core::util::tick_ms() + 15_000;
+                    while bb_core::util::tick_ms() < end && plat::file_exists(&asked) != 0 {
+                        plat::sleep_ms(200);
+                    }
+                    if cleanup::projects(&dir).iter().any(|q| q.id == p) {
+                        return Err(String::from(t("Noch da: dort läuft gerade ein Auftrag.")));
+                    }
+                    Ok(before)
+                }
                 None => cleanup::remove_idle(&dir, p, s),
             };
             if id.is_empty() {
@@ -888,11 +1051,14 @@ impl Gui {
             self.upd_ordered = true;
             self.update_now(ui);
         }
-        // the worker that held the data folder is gone: the app lends from here on
-        if self.engine_busy && self.engine.is_none() && self.ticks % 3 == 0 {
-            self.set_lending(true);
-            if self.engine.is_some() {
-                ui.toast(IB_SUCCESS, t("Übernommen"), t("Der andere Worker ist beendet: die App verleiht jetzt selbst."), 0);
+        // the worker that lends in the background: what it does, and that it does -- one that
+        // ended (it was stopped, it crashed) is started again while the switch is on
+        if self.engine_busy && self.engine.is_none() {
+            self.bg = bb_core::j::load::<bb_worker::engine::LocalStatus>(&bb_worker::engine::status_file(&self.worker_dir));
+            self.wstatus = self.background().map(|b| b.status.clone());
+            if self.ticks % 3 == 0 && self.lend != 0 && bb_core::util::tick_ms() > self.bg_launched + 15_000 && !bb_worker::engine::lends(&self.worker_dir) {
+                self.engine_busy = false;
+                self.set_lending(true);
             }
         }
         // this machine: cheap, and the navigation shows its running jobs on every page
@@ -914,8 +1080,11 @@ impl Gui {
         }
         // the main machine changed what this machine lends: the sliders follow (above), and a
         // note says who moved them
-        if let Some(e) = &self.engine {
-            let reply = e.w.offer_reply.lock().clone();
+        let reply = match &self.engine {
+            Some(e) => Some(e.w.offer_reply.lock().clone()),
+            None => self.background().map(|b| (b.offer_change.clone(), b.offer_error.clone())),
+        };
+        if let Some(reply) = reply {
             // (an engine started anew has told of none)
             if reply != self.offer_told && !reply.0.is_empty() {
                 let main = self.wcfg.as_ref().map(|c| c.main_name.clone()).unwrap_or_default();
@@ -1045,6 +1214,7 @@ impl Gui {
                             self.set_lending(false);
                             self.set_lending(true);
                         }
+                        self.ensure_autostart(ui);
                         self.go(Page::Worker);
                     } else if self.main.is_some() {
                         self.go(Page::Fleet);

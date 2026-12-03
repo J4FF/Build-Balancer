@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use bb_core::client::Relay;
 use bb_core::crypt::{self, DataKey};
 use bb_core::j::{self, Json, Value};
+use agent_core::record;
 use bb_core::proto::{self, DriveOffer, Event, JobBrief, JobSpec, Offer, OfferChange, Tool, WorkerStatus};
 use bb_core::util::{now, size_text, tick_ms};
 use bb_exec::sys::Gpu;
@@ -51,6 +52,9 @@ pub struct Running {
     pub pids: Mutex<Vec<u32>>,
     /// set by the watchdog: why it has to end
     pub kill: Mutex<Option<String>>,
+    /// its command runs in its host and is only watched from here: the worker may start
+    /// again without waiting for it (Engine::hold)
+    pub hosted: AtomicBool,
 }
 
 pub struct Sched {
@@ -124,6 +128,9 @@ pub struct Worker {
     pub auto: Mutex<(u32, u64)>,
     /// someone looks at the load until then (tick_ms): measured and told every two seconds
     pub watch_until: AtomicU64,
+    /// the engine stops to start again with newer programs: running jobs are handed over
+    /// (they run on in their hosts), not ended
+    pub handover: AtomicBool,
     meter: Mutex<CpuMeter>,
 }
 
@@ -159,7 +166,9 @@ impl Worker {
 
     /// whether a job runs in a project's workspace right now (`slot` "": in any of its slots)
     pub fn busy(&self, project_id: &str, slot: &str) -> bool {
-        self.sched.lock().running.iter().any(|r| r.spec.project_id == project_id && (slot.is_empty() || r.spec.slot == slot))
+        // (the tool cache is every job's)
+        let cache = project_id == config::TOOL_CACHE;
+        self.sched.lock().running.iter().any(|r| cache || r.spec.project_id == project_id && (slot.is_empty() || r.spec.slot == slot))
     }
 
     /// tell the main machine soon that something changed
@@ -173,7 +182,8 @@ impl Worker {
     /// in it until release_removal.
     pub fn reserve_removal(&self, project_id: &str, slot: &str) -> bool {
         let mut s = self.sched.lock();
-        if s.running.iter().any(|r| r.spec.project_id == project_id && (slot.is_empty() || r.spec.slot == slot)) || s.going(project_id, slot) {
+        let cache = project_id == config::TOOL_CACHE;
+        if s.running.iter().any(|r| cache || r.spec.project_id == project_id && (slot.is_empty() || r.spec.slot == slot)) || s.going(project_id, slot) {
             return false;
         }
         s.removing.push((String::from(project_id), String::from(slot)));
@@ -302,7 +312,8 @@ impl Engine {
         let cores = Cores::new(cfg.cpu);
         let state = j::load::<State>(&plat::fs::join(dir, "state.json")).unwrap_or_default();
         // jobs that waited when the worker last stopped wait again
-        let queue: VecDeque<JobSpec> = job::recover(dir, &cfg.main_id).into();
+        let (queue, adopt) = job::recover(dir, &cfg.main_id);
+        let queue: VecDeque<JobSpec> = queue.into();
         if !queue.is_empty() {
             plat::log_info("worker", &format!("{} job(s) that waited before the restart are queued again", queue.len()));
         }
@@ -328,11 +339,28 @@ impl Engine {
             gpu: Mutex::new((Vec::new(), Vec::new())),
             auto: Mutex::new((0, 0)),
             watch_until: AtomicU64::new(0),
+            handover: AtomicBool::new(false),
             meter: Mutex::new(CpuMeter::default()),
         });
         if !w.sched.lock().cores.pinning() {
             plat::log_warn("worker", "jobs cannot be pinned to processors on this machine; they get the lent number as a hint only");
         }
+        // The jobs that ran on in their hosts while no worker was here hold their processors
+        // and their workspaces before the scheduler first looks: a job that waited would
+        // otherwise start beside them.
+        let adopted: Vec<(Arc<Running>, job::RunInfo)> = adopt
+            .into_iter()
+            .map(|(spec, info)| {
+                let mut s = w.sched.lock();
+                if !info.light {
+                    s.cores.claim(info.mask);
+                }
+                let r = Arc::new(Running { ram: info.ram, spec, state: Mutex::new(String::from(proto::ST_RUNNING)), cpu: info.cpu, mask: info.mask, started: info.started, cancel: AtomicBool::new(false), rss: AtomicU64::new(0), pids: Mutex::new(Vec::new()), kill: Mutex::new(None), hosted: AtomicBool::new(true) });
+                s.running.push(r.clone());
+                s.dirty = true;
+                (r, info)
+            })
+            .collect();
         let (w1, w2, w3) = (w.clone(), w.clone(), w.clone());
         // without the inbox no order would ever arrive, without the scheduler none would start:
         // a worker that looks alive and does nothing is worse than one that does not start
@@ -354,6 +382,13 @@ impl Engine {
         // the tools are a help for choosing a worker; jobs run without the list too
         if plat::thread_spawn(0, Box::new(move || tools_loop(&w2))).is_none() {
             plat::log_warn("worker", "the build tools of this machine could not be looked for (no thread)");
+        }
+        // ... and are followed from here on
+        for (r, info) in adopted {
+            let w5 = w.clone();
+            if plat::thread_spawn(0, Box::new(move || job::adopt(w5, r, info))).is_none() {
+                plat::log_error("worker", "a job that ran on could not be taken over (no thread)");
+            }
         }
         Ok(Engine { w, _lock: lock, thread: Some(thread) })
     }
@@ -383,13 +418,16 @@ impl Engine {
         s.running.is_empty() && s.queue.is_empty()
     }
 
-    /// Keep jobs from starting, for replacing the programs -> false (and nothing is held) while
-    /// a job runs.  Jobs that arrive meanwhile wait; release() lets them go, a restart takes
-    /// them along (they are on disk).
+    /// Keep jobs from starting, for replacing the programs -> false (and nothing is held)
+    /// while a job is at a point a restart would cut off: fetching its files, sending its
+    /// outputs back, or running where its host would not outlive this worker.  A job whose
+    /// command runs in its host is no reason to wait: the engine hands it over (hand_over),
+    /// and the next one takes it over.  Jobs that arrive meanwhile wait; release() lets
+    /// them go, a restart takes them along (they are on disk).
     pub fn hold(&self) -> bool {
         // under the scheduler's lock: it starts jobs under it, so none slips in between
         let s = self.w.sched.lock();
-        if !s.running.is_empty() {
+        if !s.running.is_empty() && !(bb_exec::svc::jobs_outlive_worker() && s.running.iter().all(|r| r.hosted.load(Relaxed))) {
             return false;
         }
         self.w.hold.store(true, Relaxed);
@@ -407,6 +445,14 @@ impl Engine {
         self.w.remove_project(project_id, slot)
     }
 
+    /// End the engine to start again with newer programs: the jobs that run in their hosts
+    /// run on, and the next engine on this data folder takes them over; a job that fetches
+    /// its files or sends its outputs is waited for.
+    pub fn hand_over(self) {
+        self.w.handover.store(true, Relaxed);
+        self.stop();
+    }
+
     /// End the engine: running jobs are stopped and reported as cancelled, the scheduler is
     /// waited for.  (The inbox thread may still wait at the relay for some seconds.  It is not
     /// waited for: from here on it takes no job and leaves the orders it reads to the next
@@ -414,6 +460,7 @@ impl Engine {
     pub fn stop(mut self) {
         self.w.end();
         plat::delete(&pid_file(&self.w.dir));
+        plat::delete(&status_file(&self.w.dir));
         if let Some(t) = self.thread.take() {
             t.join();
         }
@@ -427,10 +474,90 @@ impl Drop for Engine {
     }
 }
 
+record! {
+    /// What the worker that lends on a data folder does, for the app on the same machine
+    /// (status.json there): the app shows a worker that lends in the background as if it
+    /// lent itself.  Written with every status the worker sends, gone when it stops.
+    pub struct LocalStatus {
+        pub pid: u32,
+        pub time: i64,
+        pub online: bool,
+        pub unpaired: bool,
+        pub relay_error: String,
+        /// the last change of the main machine's to what is lent: (id, why not taken)
+        pub offer_change: String,
+        pub offer_error: String,
+        pub status: WorkerStatus,
+    }
+}
+
+pub fn status_file(dir: &str) -> String {
+    plat::fs::join(dir, "status.json")
+}
+
+/// The file whose coming ends the worker that lends on a data folder, as stopping it in a
+/// terminal would: the app's switch, for a worker that lends in the background.
+pub fn stop_request(dir: &str) -> String {
+    plat::fs::join(dir, "stop.request")
+}
+
+/// the app's settings file whose switch "lend power" this worker follows ("": none)
+static SWITCH: Mutex<String> = Mutex::new(String::new());
+
+/// The app without a window (--background): follow the switch in the app's settings, too.
+/// A window that switched lending off while this worker was starting found no worker to
+/// tell (stop.request) -- the setting says it all the same.
+pub fn follow_switch(app_ini: &str) {
+    *SWITCH.lock() = String::from(app_ini);
+}
+
+/// whether the app's switch says to lend no more (lend=0)
+fn switched_off() -> bool {
+    let path = SWITCH.lock().clone();
+    !path.is_empty() && base::Ini::load(&path).get("worker", "lend") == Some("0")
+}
+
 /// The file that names the process that lends on a data folder (while worker.lock is held:
 /// one left behind by a worker that was ended hard names nobody).
 pub fn pid_file(dir: &str) -> String {
     plat::fs::join(dir, "engine.pid")
+}
+
+/// `bb-worker run`, and the app without a window (--background): run(), and after an update
+/// the new version in this one's place -- `args` are this program's arguments for that.
+pub fn run_again(dir: &str, args: &[String]) -> i32 {
+    loop {
+        let code = run(dir);
+        if code != EXIT_RESTART {
+            return code;
+        }
+        if bb_update::restart(args) && taken_over(dir) {
+            return 0;
+        }
+        // (said where it is seen: the log file is closed between two runs)
+        bb_core::util::err("bb-worker: the new version did not start (or ended at once): this one works on and tries again in ten minutes\n");
+        defer_restarts(600_000);
+    }
+}
+
+/// whether another program took the data folder over within a while
+fn taken_over(dir: &str) -> bool {
+    let lock = plat::fs::join(dir, "worker.lock");
+    let end = tick_ms() + 15_000;
+    while tick_ms() < end {
+        plat::sleep_ms(250);
+        // (a look takes the lock for an instant; the new worker tries more than once -- run)
+        if plat::FileLock::acquire(&lock).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// whether a worker lends on this data folder right now (bb-worker run, the service, the
+/// app in the background or in its window)
+pub fn lends(dir: &str) -> bool {
+    config::load(dir).is_some() && plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none()
 }
 
 /// `bb-worker run`: work until the system asks the program to stop -> the exit code
@@ -470,8 +597,22 @@ pub fn run(dir: &str) -> i32 {
     plat::log_info("worker", &format!("version {} started", bb_core::VERSION));
     // an update that did not work is tried again a few times: a download can fail
     let (mut tries, mut not_before) = (0u32, RESTARTS_NOT_BEFORE.load(Relaxed));
+    // (one left from a stop that came while no worker ran is no word to this one)
+    plat::delete(&stop_request(dir));
+    let mut next_switch = 0u64;
     while !plat::service::stop_requested() {
         plat::sleep_ms(300);
+        // the app's switch: lend no more (a file from the window, or the app's setting --
+        // looked at every two seconds, the first time right after the data folder was taken)
+        let off = tick_ms() >= next_switch && {
+            next_switch = tick_ms() + 2000;
+            switched_off()
+        };
+        if off || plat::file_exists(&stop_request(dir)) == 1 {
+            plat::delete(&stop_request(dir));
+            plat::log_info("worker", "asked to stop (the app's switch)");
+            break;
+        }
         // A newer version: when no job runs here, fetch it (if that is still to do) and start
         // again.  From the moment that is decided no job starts any more: one that arrives
         // waits, and runs after the restart.
@@ -509,7 +650,7 @@ pub fn run(dir: &str) -> i32 {
             continue;
         }
         plat::log_info("worker", "starting again with the new programs");
-        e.stop();
+        e.hand_over();
         // The log file goes to whoever runs next.  While this program still holds it, the
         // new one cannot open it and would run without a log for as long as it lives.
         plat::log_file(None, 0, 0);
@@ -579,6 +720,10 @@ fn scheduler(w: &Arc<Worker>) {
         if dirty || t >= next_status {
             next_status = t + 10_000;
             let ok = send_status(w);
+            // (the app on this machine reads it: a worker in the background shows there)
+            let (offer_change, offer_error) = w.offer_reply.lock().clone();
+            let local = LocalStatus { pid: bb_exec::sys::own_pid(), time: now(), online: ok, unpaired: w.unpaired.load(Relaxed), relay_error: w.relay_error.lock().clone(), offer_change, offer_error, status: status(w) };
+            bb_core::util::put_file(&status_file(&w.dir), j::text(&local.to_json()).as_bytes());
             w.online.store(ok, Relaxed);
             if online != Some(ok) {
                 // (one that no longer admits this worker said so in send_status)
@@ -595,8 +740,10 @@ fn scheduler(w: &Arc<Worker>) {
             let _ = w.wake.wait_timeout(g, Some(500));
         }
     }
-    // the job threads see the stop, end their processes and report
-    for _ in 0..150 {
+    // the job threads see the stop, end their processes and report -- or, handing over, let
+    // go of them (what still fetches its files or sends its outputs is waited for)
+    let rounds = if w.handover.load(Relaxed) { 6000 } else { 150 };
+    for _ in 0..rounds {
         if w.sched.lock().running.is_empty() {
             break;
         }
@@ -666,7 +813,8 @@ fn start_jobs(w: &Arc<Worker>) {
         let fit = s.queue.iter().position(|q| {
             let in_ws = s.running.iter().any(|r| r.spec.project_id == q.project_id && r.spec.slot == q.slot);
             // none in a workspace that is being removed
-            if s.going(&q.project_id, &q.slot) {
+            // (nor while the tool cache goes: every job uses it)
+            if s.going(&q.project_id, &q.slot) || s.going(config::TOOL_CACHE, "") {
                 return false;
             }
             if q.light {
@@ -689,7 +837,7 @@ fn start_jobs(w: &Arc<Worker>) {
             let cpu = job_cpus(&spec, lent_cpu);
             (cpu, s.cores.take(pinned(cpu)), spec.ram)
         };
-        let r = Arc::new(Running { ram, spec, state: Mutex::new(String::from(proto::ST_SYNCING)), cpu, mask, started: now(), cancel: AtomicBool::new(false), rss: AtomicU64::new(0), pids: Mutex::new(Vec::new()), kill: Mutex::new(None) });
+        let r = Arc::new(Running { ram, spec, state: Mutex::new(String::from(proto::ST_SYNCING)), cpu, mask, started: now(), cancel: AtomicBool::new(false), rss: AtomicU64::new(0), pids: Mutex::new(Vec::new()), kill: Mutex::new(None), hosted: AtomicBool::new(false) });
         s.running.push(r.clone());
         s.dirty = true;
         drop(s);
@@ -819,7 +967,11 @@ fn status(w: &Worker) -> WorkerStatus {
         disk_used: workspaces.iter().map(|x| x.bytes).sum(),
         enforce_cpu: String::from(if s.cores.pinning() { "affinity" } else { "hint" }),
         enforce_ram: String::from("watchdog"),
-        enforce_disk: String::from("quota"),
+        // (how a job is held to its folders, where it is: the quota then covers all it writes)
+        enforce_disk: String::from(match bb_exec::confine::kind() {
+            how if !how.is_empty() && !c.write_anywhere => how,
+            _ => "quota",
+        }),
         running: s.running.iter().map(|r| brief(&r.spec, &r.state.lock(), r.cpu, r.ram, r.started)).collect(),
         queued: s.queue.iter().map(|q| brief(q, proto::ST_QUEUED, job_cpus(q, lent.cpu), q.ram, 0)).collect(),
         workspaces,

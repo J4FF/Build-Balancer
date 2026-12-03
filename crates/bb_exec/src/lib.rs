@@ -2,6 +2,7 @@
 //
 //   sys     processors a process may use, priority, free memory, processor load, the process
 //           list (the one file with `unsafe`: system calls JFLib's platform layer has no use for)
+//   confine a job may write only into its own folders (Linux: Landlock, macOS: the sandbox)
 //   load    what the programs of the machine take right now: a task manager's list
 //   run     find a program, write a script, start it on its processors, read its output,
 //           measure its memory, end it
@@ -13,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod confine;
 pub mod load;
 pub mod run;
 pub mod svc;
@@ -20,7 +22,7 @@ pub mod sys;
 pub mod tools;
 
 pub use load::{Load, LoadMeter, TaskLoad};
-pub use run::{launch, resolve, script, spawn, Proc, Spec};
+pub use run::{launch, resolve, script, spawn, Proc, ProcTree, Spec};
 
 use alloc::format;
 use alloc::string::String;
@@ -84,6 +86,11 @@ impl Cores {
         }
         self.free &= !mask;
         mask
+    }
+
+    /// take processors a job holds already (one that ran on while the worker started again)
+    pub fn claim(&mut self, mask: u64) {
+        self.free &= !mask;
     }
 
     pub fn give_back(&mut self, mask: u64) {

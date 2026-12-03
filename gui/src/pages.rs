@@ -267,22 +267,24 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
         return;
     };
     let status = g.wstatus.clone();
-    let online = g.demo || g.engine.as_ref().is_some_and(|e| e.online());
+    let online = g.demo || g.worker_online();
 
     ui.box_begin(0, BOX_H | BOX_XCENTER, 12);
     ui.next_size(-1, 0);
     ui.box_begin(0, BOX_V, 0);
     ui.page_header(&cfg.name, &tf("verleiht Leistung an „{}“", &[&cfg.main_name]));
     ui.box_end();
-    let unpaired = !g.demo && g.engine.as_ref().is_some_and(|e| e.unpaired());
-    let (kind, label) = if g.engine_busy {
-        (BADGE_INFO, t("verleiht in einem anderen Fenster"))
-    } else if g.lend == 0 {
+    let unpaired = !g.demo && g.worker_unpaired();
+    // (a worker in the background that has not written its status yet: it is starting)
+    let starting = g.engine_busy && g.bg.is_none() && !g.demo;
+    let (kind, label) = if g.lend == 0 {
         (BADGE_NEUTRAL, t("angehalten"))
     } else if unpaired {
         (BADGE_CRIT, t("nicht mehr gekoppelt"))
     } else if online {
         (BADGE_OK, t("verbunden"))
+    } else if starting {
+        (BADGE_INFO, t("startet …"))
     } else {
         (BADGE_WARN, t("Relay nicht erreichbar"))
     };
@@ -296,13 +298,13 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     if !g.engine_error.is_empty() && ui.infobar(id::WORKER + 2, IB_ERROR, t("Der Worker läuft nicht"), &g.engine_error.clone()) & EV_ACT != 0 {
         g.engine_error.clear();
     }
-    if g.engine_busy {
-        ui.infobar(
-            id::WORKER + 3,
-            IB_INFO,
-            t("Ein anderer Worker verleiht schon"),
-            t("Auf diesem Gerät läuft bereits ein Worker – im Fenster der Installationszeile, mit bb-worker run oder als Dienst. Er verleiht, und was hier eingestellt wird, gilt auch für ihn. Sobald er beendet ist, übernimmt die App von selbst."),
-        );
+    // lending in the background (this app's, bb-worker run, the service): the window is only a look at it
+    if g.engine_busy && g.lend != 0 {
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Verleiht im Hintergrund – auch wenn dieses Fenster geschlossen ist."));
+    }
+    let mut auto = g.autostart;
+    if ui.switch(id::WORKER + 6, t("Beim Anmelden im Hintergrund starten (ohne Fenster)"), &mut auto) & EV_ACT != 0 {
+        g.set_autostart(ui, auto != 0);
     }
     if unpaired {
         ui.infobar(
@@ -320,7 +322,7 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
         ui.box_end();
     } else if g.lend != 0 && !online && !g.demo {
         // why the relay is not there, as the worker sees it
-        let why = g.engine.as_ref().map(|e| e.relay_error()).unwrap_or_default();
+        let why = g.worker_relay_error();
         if !why.is_empty() {
             ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &why);
         }
@@ -1337,6 +1339,7 @@ pub fn demo(g: &mut Gui) {
     // a newer version, so the settings show what they are for
     g.upd_found = Some(bb_update::Check { current: String::from(bb_core::VERSION), latest: String::from("0.2.0"), newer: true });
     g.lend = 1;
+    g.autostart = 1;
     g.wcfg = Some(Config {
         name: String::from("laptop"),
         id: String::from("w-demo000001"),

@@ -15,8 +15,14 @@ MINGW* | MSYS* | CYGWIN*) os=windows arch=x86_64 ext=.exe win=1 ;;
 Darwin) os=macos arch=$(uname -m | sed 's/arm64/aarch64/') ext="" win=0 ;;
 *) os=linux arch=$(uname -m) ext="" win=0 ;;
 esac
+# (one that runs: on Windows "python3" can be the store's stand-in, which only says where to get it)
 py=python3
-command -v python3 >/dev/null 2>&1 || py=python
+for p in python3 python; do
+    if "$p" -c "" >/dev/null 2>&1; then
+        py=$p
+        break
+    fi
+done
 port=${BB_INSTALL_PORT:-7793}
 work=$(mktemp -d) || exit 1
 [ -n "$work" ] && [ -d "$work" ] || {

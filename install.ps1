@@ -87,7 +87,7 @@ if ($Action -ne 'relay' -and (Test-ServiceRuns 'bb-relay')) {
 if (Test-ServiceRuns 'bb-worker') {
     Write-Host "Note: a worker runs here as a service, with the version from before. In a terminal started with"
     Write-Host "      `"Run as administrator`", this hands it the new program:  bb-worker service install"
-    Write-Host "      (it then starts again by itself as soon as no job runs; a worker from before 0.1.2 does not,"
+    Write-Host "      (it then starts again by itself, and its running jobs run on; a worker from before 0.1.2 does not,"
     Write-Host "      and needs, once -- it ends a job that runs:  bb-worker service stop  and  bb-worker service start)"
 }
 
@@ -99,19 +99,21 @@ switch ($Action) {
     }
     'worker' {
         if (-not $First -or -not $Second) { throw "worker needs the relay's address and the code: both are shown by 'bb pair' (or `"Add a machine`") on the main machine" }
-        # Pair only: the app lends, where this machine's owner sees and sets what it lends.  A
-        # worker left running in this window would hold the data folder, and the app could
-        # not lend beside it.  (A machine without a screen: bb-worker run, or the service.)
+        # Pair only, then lend in the background: the app without a window, which also starts at
+        # every login from now on (it sets that up itself) and gets in nobody's way.  A worker
+        # left running in this window would hold the data folder instead.  (A machine without a
+        # screen: bb-worker run, or the service.)
         & (Join-Path $dir 'bb-worker.exe') join $First $Second --no-run
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if ($admin) {
-            # an app started from here would run as administrator, too
-            Write-Host "Paired.  Start `"Build Balancer`" from the start menu (not as administrator): it lends this machine's power while it runs."
+            # a worker started from here would run as administrator, too
+            Write-Host "Paired.  Start `"Build Balancer`" from the start menu (not as administrator): from then on it lends this machine's power in the background, also after every login."
         }
         else {
-            Write-Host "Paired.  Build Balancer starts now and lends this machine's power while it runs; its page `"This machine`" sets how much."
-            Start-Process (Join-Path $dir 'BuildBalancer.exe')
+            Write-Host "Paired.  This machine lends its power from now on -- in the background, without a window, and again after every login."
+            Write-Host "`"Build Balancer`" in the start menu shows what it does and sets how much it lends."
+            Start-Process (Join-Path $dir 'BuildBalancer.exe') -ArgumentList '--background'
         }
     }
     'main' {

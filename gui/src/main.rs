@@ -134,8 +134,40 @@ fn nav(g: &mut Gui, ui: &mut Ui) {
 }
 
 fn run() -> i32 {
+    // a job's own process (bb_worker::host): started by the worker in this window, never by hand
+    let all = plat::args();
+    if all.get(1).is_some_and(|a| a == "--job-host") {
+        return bb_worker::host::run(all.get(2).map_or("", |d| d.as_str()));
+    }
     tr::install();
     let args = base::Args(plat::args());
+    // Lending without a window: at login (autostart), or started by a window -- the worker of
+    // this machine, which goes on when the window closes.  After an update it starts itself
+    // again with the new version and takes its running jobs over.
+    if args.flag("--background") {
+        bb_update::at_start();
+        let dir = bb_core::util::abs_path(&args.value("--data").map(alloc::string::String::from).unwrap_or_else(bb_worker::config::default_dir));
+        let main_dir = bb_main::conf::config_dir(args.value("--config"));
+        // (the window's switch was turned off, or this machine lends nothing: nothing to do)
+        if base::Ini::load(&plat::fs::join(&main_dir, "app.ini")).get("worker", "lend") == Some("0") || bb_worker::config::load(&dir).is_none() {
+            return 0;
+        }
+        plat::log_levels(plat::LOG_INFO, plat::LOG_INFO);
+        // Lending starts at login from now on -- unless the owner switched that off in the
+        // window (or this runs on other folders than the machine's own: a test).
+        let own_folders = args.value("--data").is_none() && args.value("--config").is_none();
+        let wanted = base::Ini::load(&plat::fs::join(&main_dir, "app.ini")).get("worker", "autostart") != Some("0");
+        let exe = plat::current_exe().unwrap_or_default();
+        let entry_right = plat::autostart::autostart_get() && plat::autostart::autostart_entry().is_some_and(|e| e.contains(&exe) && e.contains("--background"));
+        if own_folders && wanted && !entry_right
+            && let Err(e) = plat::autostart::autostart_set(true, &["--background"])
+        {
+            plat::log_warn("worker", &alloc::format!("lending at login could not be set up: {}", e));
+        }
+        let again: alloc::vec::Vec<alloc::string::String> = plat::args().iter().skip(1).cloned().collect();
+        bb_worker::engine::follow_switch(&plat::fs::join(&main_dir, "app.ini"));
+        return bb_worker::engine::run_again(&dir, &again);
+    }
     // Started by the app itself after an update: the window that started this one is closing.
     // It holds the worker's data folder (and the claim to be the only window) until it is gone.
     let updated = args.value("--after-update").and_then(|p| p.parse::<u32>().ok());

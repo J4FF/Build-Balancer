@@ -45,6 +45,13 @@ Commands and scripts.
   The command runs in the same folder below the project's root that bb was started in.
   Windows and Linux workers differ: paths, shells, tool names.  Check \"os\" before you write
   the command.
+  A job writes into its own folders only: the project's copy ($BB_WORKSPACE), its temporary
+  folder ($TMPDIR, gone after the job) and the worker's tool cache (CARGO_HOME, pip's, npm's
+  ... point there, shared by all jobs on that worker).  On Linux and macOS a write anywhere
+  else is refused (\"limits_held_by\" -> \"disk\" in bb workers --json says how): no
+  CARGO_TARGET_DIR in the home folder, no fixed path in /tmp -- leave CARGO_TARGET_DIR unset,
+  or point it inside the workspace.  The workspace stays between jobs, so its target/ folder
+  is the build cache.
 
 Outputs.
   --out \"target/release/app\" --out \"build/**/*.exe\" --out reports/
@@ -95,7 +102,9 @@ Jobs.  bb jobs --json | bb status JOB --json | bb logs JOB [-f] | bb cancel JOB
     failed     the command ended with another exit code (see exit_code and the log)
     killed     a limit ended it: time (--timeout), the worker's memory or disk limit (see error)
     error      it never ran or its result is incomplete: no such program on that worker, the
-               sync failed, the worker restarted (see error; usually: fix and run again)
+               sync failed, its process was ended from outside (see error; usually: fix and
+               run again).  A worker that starts again (an update) takes a running job over:
+               the job runs on.
   Exit code of bb run / bb wait: the command's own, 130 cancelled, 137 killed, 1 error,
   124 not finished within --timeout.
 

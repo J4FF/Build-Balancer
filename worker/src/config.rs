@@ -3,7 +3,10 @@
 //   worker.json            the pairing (relay, ids, keys) and what this machine lends
 //   state.json             how far the inbox was read, the jobs already taken
 //   ws/<project>/<slot>/   a project's files between jobs: tree/ (the files), known (what the
-//                          sync wrote), meta.json (name, size, last use)
+//                          sync wrote), meta.json (name, size, last use), tmp/<job>/ (the
+//                          temporary files of a job that runs)
+//   ws/c-tools/shared/     the tools' caches of the jobs in this place (CARGO_HOME, npm's, pip's
+//                          ...): counted like a project, and removed like one
 //
 // Projects can be kept on other drives as well (Config::stores): on each drive the owner
 // names, the worker has a folder of its own, DRIVE/BuildBalancer/<worker id>/, with the same
@@ -78,8 +81,17 @@ record! {
         /// all the time, at low priority (load::auto_offer).  `cpu` and `ram` are kept for
         /// when it is switched off again.
         pub auto: bool,
+        /// Jobs may write anywhere this machine's user may -- not only into their workspace,
+        /// the tool cache and their job folder.  Off by default: what a job writes elsewhere
+        /// is counted nowhere and can fill the disk (bb-worker config --write-anywhere).
+        pub write_anywhere: bool,
     }
 }
+
+/// the tool caches of a place, kept as a project of its own (job.rs, tool_cache)
+pub const TOOL_CACHE: &str = "c-tools";
+pub const TOOL_CACHE_SLOT: &str = "shared";
+pub const TOOL_CACHE_NAME: &str = "tool caches (cargo, npm, pip ...)";
 
 record! {
     pub struct State {
@@ -215,6 +227,9 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
     if let Some(v) = cli.value("--leave-running") {
         c.leave_running = yes_no(v).ok_or("--leave-running takes yes or no")?;
     }
+    if let Some(v) = cli.value("--write-anywhere") {
+        c.write_anywhere = yes_no(v).ok_or("--write-anywhere takes yes or no")?;
+    }
     if let Some(v) = cli.value("--auto") {
         c.auto = yes_no(v).ok_or("--auto takes yes or no")?;
     }
@@ -295,7 +310,7 @@ pub fn offer_text(c: &Config) -> String {
     let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
     let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  set by       {}\n",
         lends,
         set(format!("{} of {}", c.cpu, plat::cpu_count())),
         set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
@@ -305,6 +320,11 @@ pub fn offer_text(c: &Config) -> String {
         if c.keep_days == 0 { String::from("never by itself") } else { format!("projects unused for {} days are removed", c.keep_days) },
         if c.tags.is_empty() { String::from("-") } else { c.tags.join(", ") },
         if c.leave_running { "jobs may start programs that go on after them (bb run --leave-running)" } else { "no: what a job starts ends with it (--leave-running yes allows it)" },
+        match (c.write_anywhere, bb_exec::confine::kind()) {
+            (true, _) => String::from("jobs may write anywhere this user may -- nothing counts what they put outside their folders (--write-anywhere no)"),
+            (false, "") => String::from("into their own folders, where their temporary files and tools' caches are put -- but this machine cannot hold them to that: the free-space reserve guards its disk"),
+            (false, how) => format!("into their own folders only: workspace, tool cache, job folder ({})", how),
+        },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )
 }

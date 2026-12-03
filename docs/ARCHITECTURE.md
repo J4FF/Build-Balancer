@@ -10,11 +10,24 @@ The source files say the same in their head comments; this is the map.
 | `bb` | the main machine | decides and submits: scans the project, uploads what is missing, seals a job for a worker, reads its events, fetches its outputs |
 | `bb-worker` | every machine that lends power | asks the relay for orders, syncs the project into a workspace, runs the command under the owner's limits, sends output and results |
 | `bb-relay` | one address all of them reach | admits devices, passes sealed messages on (channels), stores encrypted file content (blobs) |
-| `BuildBalancer` | any of the machines with a screen | the desktop app: a window around the same code. The worker's engine (`bb_worker::Engine`) runs inside it; the main machine's pages call what `bb` calls (`bb_main`) and work on the same files |
+| `BuildBalancer` | any of the machines with a screen | the desktop app: a window around the same code. The worker's engine (`bb_worker::Engine`) runs in a process of the app without a window (`--background`, below); the main machine's pages call what `bb` calls (`bb_main`) and work on the same files |
 
 `bb-worker` and `bb` are thin command lines over two libraries, `bb_worker` and `bb_main`;
 the app links both. Whatever holds a worker's data folder -- `bb-worker run`, its service or
 the app -- holds `worker.lock`, so there is one engine per folder.
+
+The app lends in a process of its own without a window, `BuildBalancer --background`: the
+window starts it when lending is switched on, and the login starts it (JFLib's
+`plat::autostart`: the Run key on Windows, an XDG autostart entry, a LaunchAgent), unless
+`app.ini` says `[worker] lend=0` (the switch off) or `autostart=0`. The window is a view
+onto that worker: the worker writes `status.json` into its data folder with every status it
+sends (`engine::LocalStatus`: online, the relay's answer, the change of what is lent, the
+status itself) and deletes it when it stops; the window reads it every second and starts the
+worker again when it is gone while lending is on. Settings go through `worker.json`, which
+the worker reads before every job, removing a project through a request file
+(`cleanup::request`), and the switch off is the file `stop.request`. A window started with
+`--config` or `--data` (a test, a second pairing) starts its worker with the same folders and
+makes no login entry.
 
 Every program only makes outgoing HTTPS connections to the relay. Nothing listens on a
 worker or on the main machine, so NAT, laptops on the road and firewalls are no obstacle.
@@ -77,10 +90,15 @@ who set the machine up:
 | Windows | LocalSystem | the folder of the user who installs |
 | macOS | root | `/Library/Application Support/BuildBalancer` |
 
-On Linux the unit is JFLib's (`plat::service::unit_text`) with three lines added
+On Linux the unit is JFLib's (`plat::service::unit_text`) with lines added
 (`bb_exec::svc`): `User=`, `WorkingDirectory=` and, for the worker, `Environment=PATH=` with
 the PATH of that user's login shell (`su - USER -c 'printenv PATH'`) plus `~/.cargo/bin` and
-`~/.local/bin`, so a job finds what its owner installed for themselves. A relay or a pairing
+`~/.local/bin`, so a job finds what its owner installed for themselves, and
+`KillMode=process`: when the program ends, systemd ends only it, not the jobs' host processes
+(below) -- the program that starts after an update takes them over, and a stopped service
+ends its jobs itself first. The worker reads its own unit (`svc::jobs_outlive_worker`);
+under a unit from before 0.1.9 it updates only while no job runs, and `service install` once
+more adds the line (`svc::keep_jobs`, without stopping the service). A relay or a pairing
 that exists under the other identity (made with sudo and asked for without, or the other way
 round) is named in the error instead of being treated as missing.
 
@@ -90,7 +108,7 @@ service is stopped and started again with the program that is there now (a relay
 job; the machines reconnect), keeps the settings it was installed with, and says what it
 runs -- a relay notes its version beside its address, so a service that starts another file
 than the one that was just replaced is seen. The worker's service is not stopped: a worker
-sees that its program was replaced and starts again once no job runs (Updating, below).
+sees that its program was replaced and starts again by itself (Updating, below).
 
 On Windows the service does not start the program in the folder it was installed from but a
 copy in `%ProgramFiles%\<service>\` (JFLib: a program in a folder of the user's could be
@@ -143,11 +161,15 @@ sends a worker:
    service it ends with an error code, and the service manager starts it again (systemd's
    `Restart=on-failure`).
 
-A worker updates only while no job runs, and from the moment it decides to, no job starts:
-`Engine::hold` reserves that under the scheduler's lock. Jobs that arrive meanwhile are
-taken and wait -- on disk, too -- and run after the restart, or at once when the update
-did not happen. An update that fails (a download can) is tried again a few times, a minute
-apart.
+A worker starts again while jobs run, as long as each of them runs in its host process
+(A job, below) and those outlive the worker (always, but under a Linux service unit from
+before 0.1.9): `Engine::hold` decides that under the scheduler's lock, and from that moment
+no job starts. A job that is still fetching its files or sending its outputs is waited for.
+The engine hands over (`Engine::hand_over`): each job's thread saves where it stands
+(`running.json`) and leaves the job running, and the next worker takes it over. Jobs that
+arrive meanwhile are taken and wait -- on disk, too -- and run after the restart, or at once
+when the update did not happen. An update that fails (a download can) is tried again a few
+times, a minute apart.
 
 A worker learns that it should update or start again in three ways. The order `update` in
 its inbox (sealed by the main machine like every order) has it fetch the release. The file
@@ -159,7 +181,7 @@ made from anywhere else -- `bb update`, the app, the install line, another user 
 write to this worker's data folder -- needs no way to ask it, and a service is never
 stopped for an update, which would cut its jobs off. Each of the three sets
 `Worker::restart`, and whoever runs the engine -- the app or `bb-worker run` -- acts on it
-once no job runs. Versions before 0.1.2 know none of this: the main machine does not send
+once `Engine::hold` lets it. Versions before 0.1.2 know none of this: the main machine does not send
 them the order and says that those machines need the install line once more.
 
 The main machine cannot choose what a worker installs: the worker fetches the release of
@@ -236,8 +258,21 @@ waits for its workspace like any job; one that does not shares it with the job t
 there. The main machine sends a light job with `cpu` 1, so a worker before 0.1.4, which does
 not know the field, runs it as a job of one processor.
 
+The command runs in a process of its own between it and the worker, the job's host
+(`bb-worker --job-host DIR`, in the app `BuildBalancer --job-host DIR`; `host.rs`). The
+worker writes `host.json` (program, arguments, environment, processors, priority, the
+folders it may write to) into the job's folder and starts the host with `bb_exec::launch`,
+outside its own process tree. The host holds itself to the job's folders (`confine.rs`,
+below), starts the command, and writes its output as records into `stream.bin`, then the
+exit code into `exit`; the file `stop` from the worker has it end the command.
+`host.pid` and `child.pid` name both processes by id and start time, so an id the system
+gave to someone else since is not taken for them. The worker follows `stream.bin` (to the
+main machine and `out.log`), measures the command's process tree from outside, and judges
+the limits as before. So a worker can end -- an update, a crash -- and the job runs on.
+
 What a job starts ends with it: its process runs in a process group of its own (Linux, macOS)
-or job object (Windows), which the worker ends with the job. `JobSpec::leave_running` (`bb
+or job object (Windows), which ends with the job; a host that does not end the command is
+helped after 15 seconds (the group is ended from outside). `JobSpec::leave_running` (`bb
 run --leave-running`, always light) is the one way past that: the worker writes a small
 script into the job's folder that goes to the job's folder in the workspace, sets the job's
 environment and starts the program with its output appended to `left-running.log`, and
@@ -259,13 +294,17 @@ A job's folder on the worker (`<worker data>/jobs/<job id>/`) says where the job
 | `spec.json` | when the worker accepts the job, before it is queued | the job is this worker's; an order delivered twice is recognised by it |
 | `started` | when the job gets its processors | from here on it cannot simply be run again |
 | `out.log` | while it runs | all of its output (the relay gets it in pieces, 32 MiB at most) |
+| `host.json`, `host.pid`, `child.pid`, `stream.bin`, `exit` | by the worker and the job's host | the command in its host (above) |
+| `running.json` | while the command runs, every few seconds | where the worker stands with it: processors, memory, time limit, how far the output was read and sent, a stop it asked for (`job::RunInfo`) |
 | `done.json` | at its end | the result |
 | `sent` | when the relay took the result | the main machine can read it |
 
 When a worker starts, jobs with only `spec.json` are queued again in their old order; a job
-with `started` and no `done.json` was interrupted and ends as `error`; a result without
-`sent` is sent again, then and every half minute, until the relay takes it. Folders of jobs
-that ended a week ago are removed.
+with `started` and no `done.json` is taken over when its host still runs or wrote its
+`exit` (`job::adopt`: its processors are claimed again, the output is read on from where
+`running.json` says, a stop asked for is still made); otherwise it was interrupted and ends
+as `error`. A result without `sent` is sent again, then and every half minute, until the
+relay takes it. Folders of jobs that ended a week ago are removed.
 
 An engine looks at those folders once, when it starts. So an engine that is stopped takes
 no job any more: the stop is set under the scheduler's lock, and `spec.json` is written and
@@ -290,7 +329,7 @@ it gets its welcome.
 
 `failed` is a command that ended with a non-zero exit code; `killed` a limit (time, memory,
 disk); `error` a job that never ran or whose result is incomplete (no such program, sync
-failed, worker restarted).
+failed, its host process ended from outside).
 
 ### Workspaces
 
@@ -300,6 +339,12 @@ project and slot never run at the same time. Only files a sync wrote are ever re
 sync; a file a build changed is fetched again when the next Tree still has the old content.
 A sync never writes through a link: whatever lies on the way to a file and is not a real
 folder is removed first, and output patterns are not followed through links either.
+
+Two more folders of a place belong to all jobs there: `ws/c-tools/shared` is the tools'
+cache (`CARGO_HOME`, pip's, npm's, Go's ... caches point there, and `~/.cargo`'s settings are
+copied in), and a job's temporary folder is `ws/<project>/<slot>/tmp/<job id>`, gone when the
+job ends. Both count in what is lent; the tools' cache is listed like a project ("tool
+caches") and is never busy while no job runs.
 
 A workspace is a cache, so it may go at any time except while a job runs in it. Every way
 of removing one -- the app's button, `bb-worker clean` (a request file in `requests/` when a
@@ -353,7 +398,25 @@ dropped fails with a message that says so, and sending the project again repairs
   passes what is lent.
 - **Disk.** Workspace sizes are recorded after every job. A sync first makes room by removing
   workspaces unused the longest; while a job runs, the volume's free space is watched and the
-  workspace measured when it shrank enough to matter.
+  workspace and the tools' cache measured when it shrank enough to matter. Whatever is lent,
+  a job is ended when the volume's free space falls below a fiftieth of it (1 to 20 GiB,
+  `job::reserve`).
+- **Where a job writes** (`bb_exec::confine`, applied by the job's host to itself right
+  before it starts the command, unless `Config::write_anywhere`): the workspace with its
+  temporary folders, the tools' cache and the job's folder. Linux: Landlock (version 2 on;
+  version 1 forbids every move of a file into another folder and would break builds) --
+  the host gives up writing anywhere else, `no_new_privs` included, and what it starts
+  inherits it; `/dev` and `/proc` stay writable. macOS: the command is started through
+  `sandbox-exec` with a rule that denies writing elsewhere (paths under `/var`, `/tmp`, `/etc`
+  also as `/private/...`). Windows: not held -- low integrity, the one way without
+  privileges, stops the runtime of Git Bash, MSYS2 and Cygwin (it cannot make its objects in
+  `\BaseNamedObjects`), and with it `bash`, `sh`, `make`, `perl`. There the temporary folder
+  and the caches pointing into the counted folders, and the reserve, are what there is. The
+  status says how (`limits_held_by.disk`: `landlock`, `sandbox` or `quota`). A held job that
+  fails and whose output tells of a refused write gets a last line that says where it may
+  write. Not held: a program left running (`leave_running` starts it through
+  `plat::process::launch`, not through a host -- its owner allowed it), and truncation before
+  Landlock 3 (Linux 6.2), which can cut a file short but takes no room.
 - **Drives.** Besides the data folder (`Config::disk`) a worker can keep projects on other
   drives (`Config::stores`: a drive or folder and what is lent there), each in a folder of
   its own, `DRIVE/BuildBalancer/<worker id>/ws/`, and each with its own limit -- the limits

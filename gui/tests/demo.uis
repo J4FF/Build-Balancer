@@ -5,7 +5,7 @@
 #
 #   mkdir -p target/shots
 #   target/debug/BuildBalancer --demo --script gui/tests/demo.uis
-size 1040 760
+size 1040 820
 theme light
 
 # this machine: what it lends, what runs, the projects kept here

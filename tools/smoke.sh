@@ -77,7 +77,8 @@ pair_code() { grep "bb-worker join" "$work/pair.out" 2>/dev/null | awk '{print $
 online() { "$bb" workers --json | grep '"online": true'; }
 state_of() { "$bb" status "$1" --json | grep '"state"' | sed 's/.*: "\(.*\)".*/\1/'; }
 in_state() { [ "$(state_of "$1")" = "$2" ] && echo yes; }
-kept() { ls "$work/worker/ws" 2>/dev/null | wc -l | tr -d ' '; }
+# (the projects kept in a place: not the tools' cache, c-tools, which every job there uses)
+kept() { ls "$work/worker/ws" 2>/dev/null | grep -vx c-tools | wc -l | tr -d ' '; }
 nothing_kept() { [ "$(kept)" = 0 ] && echo yes; }
 start_worker() {
     if [ "$win" = 1 ]; then
@@ -158,6 +159,25 @@ check "changed file arrives" "changed" "$(tr -d '\r' <out.txt 2>/dev/null)"
 "$bb" run -q -- no-such-program-here 2>/dev/null
 check "missing program is an error" 1 $?
 
+# a job writes into its own folders only -- its workspace, its temporary folder, the tools' cache
+# -- and not into the home folder or anywhere else (Linux: Landlock, macOS: the sandbox).  A
+# machine that cannot hold a job to its folders says "quota" (Windows: Git Bash's programs do not
+# run at the one level that could); its jobs' temporary folder is in the workspace all the same.
+held=$("$bb" workers --json | grep -A3 '"limits_held_by"' | grep '"disk"' | sed 's/.*: "\(.*\)".*/\1/')
+if [ "$win" = 1 ]; then
+    check "a job's temporary folder lies in its worker's folders" 1 "$("$bb" run -q --no-sync --sh 'echo %TEMP%' 2>/dev/null | grep -c "tmp.j-")"
+elif [ -n "$held" ] && [ "$held" != quota ]; then
+    outside="$HOME/bb-smoke-outside-$$"
+    "$bb" run -q --no-sync --sh "echo x > '$outside'" >"$work/outside.out" 2>&1
+    check "a job cannot write outside its folders ($held): it fails" 1 "$([ $? -ne 0 ] && echo 1 || echo 0)"
+    check "... and the file is not there" no "$([ -e "$outside" ] && echo yes || echo no)"
+    rm -f "$outside" 2>/dev/null
+    check "... and the job is told where it may write" 1 "$(grep -c "may write only into its own folders" "$work/outside.out")"
+    check "... but it writes into its workspace and its temporary folder" x "$("$bb" run -q --no-sync --sh 'echo x > inside.txt && echo y > "$TMPDIR/t" && cat inside.txt' 2>/dev/null | tr -d '\r ')"
+else
+    echo "(skipped: this machine cannot hold a job to its folders: \"$held\")"
+fi
+
 job=$("$bb" run -d --json --sh "$script" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
 "$bb" wait "$job" >/dev/null
 check "detached job, wait" 0 $?
@@ -184,7 +204,8 @@ check "the project comes back with a job" 1 "$(kept)"
 check "bb-worker clean (through the running worker)" 0 $?
 check "removed on the worker" 0 "$(kept)"
 
-# a worker that dies: the job that ran is reported, the one that waited runs after the restart
+# a worker that dies: the job that ran runs on in its host and the next worker takes it over,
+# the one that waited runs after the restart
 ran=$("$bb" run -d --json --sh "$slow" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
 wait_for 30 in_state "$ran" running >/dev/null
 waited=$("$bb" run -d --json --sh "$script" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
@@ -196,17 +217,24 @@ exec 2>&3 3>&-
 start_worker
 "$bb" wait "$waited" >/dev/null
 check "the job that waited runs after a restart" 0 $?
-check "the job that ran is reported as interrupted" error "$(state_of "$ran")"
+check "the job that ran when the worker died ran on, and its end is told" done "$(state_of "$ran")"
+check "... by the worker that took it over" 1 "$(grep -c "$ran taken over" "$work/worker/logs/worker.log")"
 if [ "$win" != 1 ] && command -v python3 >/dev/null 2>&1; then
     term=$("$bb" run -q --no-sync -- python3 -c "import signal; print(int(signal.getsignal(signal.SIGTERM)))" 2>/dev/null | tr -d '\r ')
     check "a job's SIGTERM is at its default, though the worker ignores it" 0 "$term"
 fi
 
 # what a job takes of the lent memory shows, also when it asked for none (python: a program that
-# takes 600 MB and holds it; the check is passed over where there is no python)
-py=python3
-command -v python3 >/dev/null 2>&1 || py=python
-if command -v "$py" >/dev/null 2>&1; then
+# takes 600 MB and holds it; the check is passed over where there is no python -- one that
+# runs: on Windows "python3" can be the store's stand-in, which only tells where to get it)
+py=""
+for p in python3 python; do
+    if "$p" -c "" >/dev/null 2>&1; then
+        py=$p
+        break
+    fi
+done
+if [ -n "$py" ]; then
     held() { "$bb" workers --json | grep '"held"' | head -1 | sed 's/[^0-9]//g'; }
     holds() { [ "$(held)" -ge 400000000 ] 2>/dev/null && echo yes; }
     hog=$("$bb" run -d --json --no-sync -- "$py" -c "import time; b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(60)" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
@@ -221,7 +249,7 @@ fi
 drive="$work/extern"
 mkdir -p "$drive"
 wid=$(grep '"id"' "$work/worker/worker.json" | head -1 | sed 's/.*: "\(.*\)".*/\1/')
-on_drive() { ls "$drive/BuildBalancer/$wid/ws" 2>/dev/null | wc -l | tr -d ' '; }
+on_drive() { ls "$drive/BuildBalancer/$wid/ws" 2>/dev/null | grep -vx c-tools | wc -l | tr -d ' '; }
 taken() { grep -c "settings taken over: .*$1" "$work/worker/logs/worker.log" 2>/dev/null; }
 taken_over() { [ "$(taken "$1")" -gt "$2" ] && echo yes; }
 "$bin/bb-worker$ext" drives --data "$work/worker" >"$work/drives.out" 2>&1
