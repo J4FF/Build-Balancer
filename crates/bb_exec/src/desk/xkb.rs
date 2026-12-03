@@ -42,8 +42,11 @@ pub struct Keymap {
     keys: Vec<(u32, Vec<Group>)>,
     /// xkb_types: each type's name, the modifiers it looks at, and which of them choose which
     /// level (the others: the first level)
-    types: Vec<(String, u8, Vec<(u8, usize)>)>,
+    types: Vec<Kind>,
 }
+
+/// a key type: its name, the modifiers it looks at, and which of them choose which level
+type Kind = (String, u8, Vec<(u8, usize)>);
 
 struct Group {
     syms: Vec<u32>,
@@ -235,7 +238,7 @@ impl Keymap {
 
     /// the type of a key's layout: its own, or the one XKB picks by its keysyms (libxkbcommon's
     /// FindAutomaticType) -- None when the keymap has no such type
-    fn kind(&self, g: &Group) -> Option<&(String, u8, Vec<(u8, usize)>)> {
+    fn kind(&self, g: &Group) -> Option<&Kind> {
         let name = match &g.kind {
             Some(k) => k.as_str(),
             None => {
@@ -271,7 +274,7 @@ impl Keymap {
 
 /// the level a type chooses while the modifiers `on` are (a map entry that is exactly those
 /// of them it looks at; none: the first level)
-fn chosen(kind: &(String, u8, Vec<(u8, usize)>), on: u8) -> usize {
+fn chosen(kind: &Kind, on: u8) -> usize {
     let looked = on & kind.1;
     kind.2.iter().find(|e| e.0 == looked).map_or(0, |e| e.1)
 }

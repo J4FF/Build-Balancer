@@ -191,9 +191,12 @@ impl Gnome {
                         r?;
                     } else {
                         let r = self.notify("NotifyPointerButton", &[V::I(code), V::B(false)]);
-                        // (a press Mutter may not have taken: its answer that the button is not
-                        // pressed is no error -- one that did not come, or never went, is)
-                        let refused = self.unsure & bit != 0 && r.as_ref().is_err_and(|e| Bus::answered(e));
+                        // (a press Mutter may not have taken: an error Mutter itself sent is its
+                        // answer that the button is not pressed -- it refuses a release only of
+                        // a session that pressed nothing, or that is not started or not this
+                        // program's; one that did not come, came from the bus, or never went,
+                        // is an error)
+                        let refused = self.unsure & bit != 0 && r.as_ref().is_err_and(|e| self.bus.answered_by(e, &self.mutter));
                         if r.is_ok() || refused {
                             self.held &= !bit;
                             self.unsure &= !bit;

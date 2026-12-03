@@ -365,6 +365,9 @@ pub struct Bus {
     signals: Vec<Msg>,
     fds_ok: bool,
     pub unique: String,
+    /// who sent the error the last call() got (its unique name; the bus itself for one of the
+    /// way there, such as NoReply)
+    error_from: String,
 }
 
 /// the bus's sockets an address names, in its order ("unix:path=/run/user/1000/bus,guid=..;...")
@@ -423,7 +426,7 @@ impl Bus {
             }
         }
         let fd = fd.ok_or_else(|| format!("the session bus is not there: {}", last))?;
-        let mut bus = Bus { fd, serial: 0, inbuf: Vec::new(), infds: Vec::new(), signals: Vec::new(), fds_ok: false, unique: String::new() };
+        let mut bus = Bus { fd, serial: 0, inbuf: Vec::new(), infds: Vec::new(), signals: Vec::new(), fds_ok: false, unique: String::new(), error_from: String::new() };
         bus.auth()?;
         let hello = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", &[], &[])?;
         bus.unique = hello.body.first().and_then(|v| v.str()).unwrap_or("").into();
@@ -555,6 +558,7 @@ impl Bus {
     /// Call `member` of `iface` at `path` of `dest` -> the answer (an error answer is Err).
     pub fn call(&mut self, dest: &str, path: &str, iface: &str, member: &str, args: &[V], fds: &[i32]) -> Result<Msg, String> {
         let fields = alloc::vec![(1, V::O(path.into())), (2, V::S(iface.into())), (3, V::S(member.into())), (6, V::S(dest.into()))];
+        self.error_from.clear();
         let serial = self.send(CALL, fields, args, fds)?;
         let end = bb_core::util::tick_ms() + CALL_MS;
         loop {
@@ -562,6 +566,7 @@ impl Bus {
             match m.kind {
                 RETURN if m.reply_to == serial => return Ok(m),
                 ERROR if m.reply_to == serial => {
+                    self.error_from = m.sender.clone();
                     let text = m.body.first().and_then(|v| v.str()).unwrap_or("");
                     return Err(format!("{}{}{}", m.error, if text.is_empty() { "" } else { ": " }, text));
                 }
@@ -605,6 +610,13 @@ impl Bus {
     /// The signals that came meanwhile (a few hundred at most), read without waiting.
     pub fn drain(&mut self) -> Result<Vec<Msg>, String> {
         let mut out = core::mem::take(&mut self.signals);
+        // (signals read before the connection failed are said first: the failure again at the
+        // next read)
+        let r = self.drain_into(&mut out);
+        if out.is_empty() { r.map(|_| out) } else { Ok(out) }
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<Msg>) -> Result<(), String> {
         loop {
             // (what was read already first: a signal may have come with the last answer)
             while let Some(m) = self.parse()? {
@@ -622,7 +634,7 @@ impl Bus {
                 None => break,
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn add_match(&mut self, rule: &str) -> Result<(), String> {
@@ -635,6 +647,12 @@ impl Bus {
     pub fn answered(e: &str) -> bool {
         let name = e.split(": ").next().unwrap_or("");
         name.contains('.') && !name.contains(' ')
+    }
+
+    /// Whether the error `e` of the last call() is the answer of the program `sender` (its
+    /// unique name) itself -- not one the bus sent for it (NoReply, ServiceUnknown ...).
+    pub fn answered_by(&self, e: &str, sender: &str) -> bool {
+        Self::answered(e) && !sender.is_empty() && self.error_from == sender
     }
 
     /// whether a program owns the bus name `name` (a question the bus did not answer: Err)
