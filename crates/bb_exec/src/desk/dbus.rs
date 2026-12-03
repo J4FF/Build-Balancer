@@ -629,6 +629,14 @@ impl Bus {
         self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", &[V::S(rule.into())], &[]).map(|_| ())
     }
 
+    /// Whether an error of call() is the other end's answer -- an error name such as
+    /// "org.freedesktop.DBus.Error.Failed" -- and not one of the way there (no answer in time, a
+    /// connection that closed).
+    pub fn answered(e: &str) -> bool {
+        let name = e.split(": ").next().unwrap_or("");
+        name.contains('.') && !name.contains(' ')
+    }
+
     /// whether a program owns the bus name `name` (a question the bus did not answer: Err)
     pub fn has_owner(&mut self, name: &str) -> Result<bool, String> {
         let m = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", &[V::S(name.into())], &[])?;

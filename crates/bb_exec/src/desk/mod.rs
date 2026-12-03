@@ -17,7 +17,8 @@
 //
 // One session at a time, kept between the calls of a live view (making one takes a moment and
 // shows GNOME's sharing sign anew).  A picture that fails drops it (the buttons it pressed let
-// go), and the next call makes a new one -- unless whoever sits at the machine ended it
+// go; those whose release is not confirmed the next session takes over and lets go of), and
+// the next call makes a new one -- unless whoever sits at the machine ended it
 // (GNOME's "Stop", also while it starts): then none until release(), the end of the view, and
 // no tool either.  A failed step of the mouse and keyboard keeps it, unless the desktop's
 // session is gone with it.  A desktop that gave no session, or whose session failed, is asked
@@ -51,12 +52,22 @@ enum Desk {
 }
 
 impl Desk {
-    fn let_go(&mut self) {
+    /// Let go of the buttons the session holds -> those whose release was not confirmed
+    fn let_go(&mut self) -> u8 {
         match self {
             // (Mutter lets go of what a session held when it ends)
-            Desk::Gnome(_) => {}
+            Desk::Gnome(_) => 0,
             Desk::Kde(k) => k.let_go(),
             Desk::X11(x) => x.let_go(),
+        }
+    }
+
+    /// take over buttons a session before could not let go of (their release goes out then)
+    fn adopt(&mut self, held: u8) {
+        match self {
+            Desk::Gnome(_) => {}
+            Desk::Kde(k) => k.adopt(held),
+            Desk::X11(x) => x.adopt(held),
         }
     }
 
@@ -73,9 +84,11 @@ struct State {
     stopped: Option<String>,
     /// when the last one failed, and why (it is said again until RETRY_MS later)
     failed: Option<(u64, String)>,
+    /// buttons a session that ended could not let go of: the next one takes them over
+    pending: u8,
 }
 
-static DESK: Mutex<State> = Mutex::new(State { desk: None, stopped: None, failed: None });
+static DESK: Mutex<State> = Mutex::new(State { desk: None, stopped: None, failed: None, pending: 0 });
 
 /// how long a desktop whose session failed is left alone
 const RETRY_MS: u64 = 5_000;
@@ -119,7 +132,10 @@ fn with<T>(f: impl FnOnce(&mut Desk) -> Option<Result<T, String>>, drop_on_error
             }
         }
         match open() {
-            Ok(desk) => {
+            Ok(mut desk) => {
+                if let Some(d) = desk.as_mut() {
+                    d.adopt(core::mem::take(&mut s.pending));
+                }
                 s.desk = Some(desk);
                 s.failed = None;
             }
@@ -139,8 +155,9 @@ fn with<T>(f: impl FnOnce(&mut Desk) -> Option<Result<T, String>>, drop_on_error
     if let Err(e) = &r {
         let stopped = desk.stopped();
         if drop_on_error || stopped {
-            desk.let_go();
+            let left = desk.let_go();
             s.desk = None;
+            s.pending |= left;
             s.failed = Some((bb_core::util::tick_ms(), e.clone()));
         }
         if stopped {
@@ -184,9 +201,11 @@ pub fn input(acts: &[Act]) -> Option<Result<(), String>> {
 /// be made again at once.
 pub fn release() {
     let mut s = DESK.lock();
-    if let Some(Some(desk)) = s.desk.as_mut() {
-        desk.let_go();
-    }
+    let left = match s.desk.as_mut() {
+        Some(Some(desk)) => desk.let_go(),
+        _ => 0,
+    };
+    s.pending |= left;
     s.desk = None;
     s.stopped = None;
     s.failed = None;
@@ -196,9 +215,11 @@ pub fn release() {
 /// failed is still left alone until RETRY_MS are over.
 pub fn close() {
     let mut s = DESK.lock();
-    if let Some(Some(desk)) = s.desk.as_mut() {
-        desk.let_go();
-    }
+    let left = match s.desk.as_mut() {
+        Some(Some(desk)) => desk.let_go(),
+        _ => 0,
+    };
+    s.pending |= left;
     s.desk = None;
     s.stopped = None;
 }

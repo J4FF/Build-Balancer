@@ -72,7 +72,12 @@ impl Gnome {
         let stream = first(bus.call(SC, &cast, "org.gnome.Mutter.ScreenCast.Session", "RecordMonitor", &[V::S(String::new()), dict(&[("cursor-mode", V::U(1))])], &[])?)?;
         bus.add_match(&format!("type='signal',sender='{}',interface='org.gnome.Mutter.ScreenCast.Stream',member='PipeWireStreamAdded',path='{}'", caster, stream))?;
         bus.add_match(&format!("type='signal',sender='{}',interface='{}',member='Closed',path='{}'", mutter, RD_SESSION, session))?;
-        bus.call(RD, &session, RD_SESSION, "Start", &[], &[]).map_err(|e| format!("GNOME's remote desktop did not start: {}", e))?;
+        // (a Stop at the machine that came before an error of the start is the stop, not the
+        // error: no new session until the view is over)
+        let stop_said = |bus: &mut Bus| bus.drain().is_ok_and(|s| s.iter().any(|m| m.member == "Closed" && m.path == session && m.sender == mutter));
+        if let Err(e) = bus.call(RD, &session, RD_SESSION, "Start", &[], &[]) {
+            return Err(if stop_said(&mut bus) { String::from(STOPPED) } else { format!("GNOME's remote desktop did not start: {}", e) });
+        }
         let end = bb_core::util::tick_ms() + 5_000;
         let node = loop {
             let left = end.saturating_sub(bb_core::util::tick_ms());
@@ -85,7 +90,10 @@ impl Gnome {
                 break m.body.first().and_then(|v| v.u32()).ok_or("GNOME named no stream of the screen")?;
             }
         };
-        let capture = pw::start(node)?;
+        let capture = match pw::start(node) {
+            Ok(c) => c,
+            Err(e) => return Err(if stop_said(&mut bus) { String::from(STOPPED) } else { e }),
+        };
         Ok(Gnome { bus, mutter, session, stream, capture, held: 0, unsure: 0, closed: false })
     }
 
@@ -163,12 +171,14 @@ impl Gnome {
                         r?;
                     } else {
                         let r = self.notify("NotifyPointerButton", &[V::I(code), V::B(false)]);
-                        let unsure = self.unsure & bit != 0;
-                        if r.is_ok() || unsure {
+                        // (a press Mutter may not have taken: its answer that the button is not
+                        // pressed is no error -- one that did not come, or never went, is)
+                        let refused = self.unsure & bit != 0 && r.as_ref().is_err_and(|e| Bus::answered(e));
+                        if r.is_ok() || refused {
                             self.held &= !bit;
                             self.unsure &= !bit;
                         }
-                        if !unsure {
+                        if !refused {
                             r?;
                         }
                     }

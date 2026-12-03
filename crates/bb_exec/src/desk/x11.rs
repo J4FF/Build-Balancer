@@ -17,7 +17,8 @@
 //                      spare keycode for a moment, as xdotool does it
 //
 // Requests that want no answer (the fake input) are checked at the next one that does: an
-// error of any of them is that one's.  The keyboard map is read again after the server said it
+// error of any of them is that one's.  A button counts as let go once that check came back
+// after its release; one that is not when the session ends, the next one takes over.  The keyboard map is read again after the server said it
 // changed (MappingNotify).  Modifiers pressed are let go of whatever fails after them.
 
 use alloc::format;
@@ -543,21 +544,38 @@ impl X11 {
         r.and(back)
     }
 
-    /// Let go of the buttons this pressed and did not let go of (the session ends).
-    pub fn let_go(&mut self) {
+    /// Let go of the buttons this pressed and did not let go of (the session ends) -> those
+    /// whose release was not confirmed (the next session takes them over).
+    pub fn let_go(&mut self) -> u8 {
+        let mut sent = true;
         for n in 0..3usize {
             if self.held & (1 << n) != 0 {
-                let _ = self.fake(5, [1, 3, 2][n], 0, 0);
+                sent &= self.fake(5, [1, 3, 2][n], 0, 0).is_ok();
             }
         }
-        if self.held != 0 {
-            let _ = self.sync();
+        if self.held != 0 && sent && self.sync().is_ok() {
+            self.held = 0;
         }
-        self.held = 0;
+        core::mem::take(&mut self.held)
+    }
+
+    /// Take over buttons a session before could not let go of.
+    pub fn adopt(&mut self, held: u8) {
+        self.held |= held;
     }
 
     pub fn input(&mut self, acts: &[Act]) -> Result<(), String> {
         self.size()?;
+        let mut released = 0u8;
+        let r = self.steps(acts, &mut released).and_then(|_| self.sync());
+        // (the releases count once the server read them)
+        if r.is_ok() {
+            self.held &= !released;
+        }
+        r
+    }
+
+    fn steps(&mut self, acts: &[Act], released: &mut u8) -> Result<(), String> {
         for a in acts {
             match a {
                 Act::Move { x, y } => self.to(*x, *y)?,
@@ -569,11 +587,14 @@ impl X11 {
                     }
                     // X's buttons: 1 left, 2 middle, 3 right
                     let b = [1, 3, 2][(*button).min(2) as usize];
-                    self.fake(if *down { 4 } else { 5 }, b, 0, 0)?;
                     if *down {
+                        // (held before it goes out: a press that went is let go of)
                         self.held |= bit;
-                    } else {
-                        self.held &= !bit;
+                        *released &= !bit;
+                    }
+                    self.fake(if *down { 4 } else { 5 }, b, 0, 0)?;
+                    if !*down {
+                        *released |= bit;
                     }
                 }
                 Act::Wheel { x, y, dx, dy } => {
@@ -608,6 +629,6 @@ impl X11 {
                 }
             }
         }
-        self.sync()
+        Ok(())
     }
 }

@@ -22,7 +22,9 @@
 //
 // What cannot be done (a key or character the layout has not) is said before any step goes,
 // and the connection stays.  One that breaks is made anew -- the buttons it held stay noted,
-// and let_go() lets go of them through the new one (KWin keeps what a gone device pressed).
+// and let_go() lets go of them through the new one (KWin 5.27 keeps what a gone device
+// pressed).  A button counts as let go once a roundtrip after its release came back; one that
+// is not when the session ends, the next session takes over (desk/ adopt()).
 
 use alloc::format;
 use alloc::string::String;
@@ -243,33 +245,45 @@ impl Kde {
                 return Err(e);
             }
         };
-        let r = self.send(&ops);
+        let mut released = 0u8;
+        let r = self.send(&ops, &mut released);
         // (an error the compositor sent comes with the next roundtrip; the device is made anew
-        // then)
+        // then -- and the buttons let go of count as such only when it came back)
         let done = match self.input.as_mut() {
             Some((wl, _, _)) => wl.roundtrip(),
             None => Ok(()),
         };
         if r.is_err() || done.is_err() {
             self.input = None;
+        } else {
+            self.held &= !released;
         }
         r.and(done)
     }
 
+    /// Take over buttons a session before could not let go of.
+    pub fn adopt(&mut self, held: u8) {
+        self.held |= held;
+    }
+
     /// Let go of the buttons this pressed and did not let go of (the session ends) -- through a
-    /// new connection when the one that pressed them broke.
-    pub fn let_go(&mut self) {
+    /// new connection when the one that pressed them broke -> those whose release was not
+    /// confirmed (the next session takes them over).
+    pub fn let_go(&mut self) -> u8 {
         if self.held != 0 && self.device().is_ok() {
             if let Some((wl, obj, _)) = self.input.as_mut() {
+                let mut sent = true;
                 for n in 0..3u32 {
                     if self.held & (1 << n) != 0 {
-                        let _ = wl.request(*obj, 2, &[Arg::U(0x110 + n), Arg::U(0)]);
+                        sent &= wl.request(*obj, 2, &[Arg::U(0x110 + n), Arg::U(0)]).is_ok();
                     }
                 }
-                let _ = wl.roundtrip();
+                if sent && wl.roundtrip().is_ok() {
+                    self.held = 0;
+                }
             }
         }
-        self.held = 0;
+        core::mem::take(&mut self.held)
     }
 
     /// the layout KWin types with now (read anew for each batch of keys: it may have changed),
@@ -351,8 +365,8 @@ impl Kde {
     }
 
     /// Send `ops` (an error is the connection's).  A button is noted as held before its press
-    /// goes out, and as let go once its release did.
-    fn send(&mut self, ops: &[Op]) -> Result<(), String> {
+    /// goes out; one whose release went out is added to `released` (let go of once confirmed).
+    fn send(&mut self, ops: &[Op], released: &mut u8) -> Result<(), String> {
         let (input, held) = (&mut self.input, &mut self.held);
         let Some((wl, obj, _)) = input.as_mut() else { return Err(String::from("no input device")) };
         let obj = *obj;
@@ -366,10 +380,11 @@ impl Kde {
                     }
                     if down {
                         *held |= bit;
+                        *released &= !bit;
                     }
                     wl.request(obj, 2, &[Arg::U(0x110 + n as u32), Arg::U(down as u32)])?;
                     if !down {
-                        *held &= !bit;
+                        *released |= bit;
                     }
                 }
                 Op::Axis(axis, value) => wl.request(obj, 3, &[Arg::U(axis), Arg::F(value)])?,
