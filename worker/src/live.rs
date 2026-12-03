@@ -47,6 +47,8 @@ const IDLE_AFTER: u64 = 3000;
 const SETTLE_MS: u32 = 120;
 /// blobs sent to the relay in one request at most (bytes)
 const PACK_MAX: usize = 16 << 20;
+/// how long the thread stays after its view to let go of a button whose release did not go out
+const STUCK_MS: u64 = 60_000;
 
 /// the live view the main machine has open: what its orders said
 #[derive(Default)]
@@ -172,25 +174,44 @@ fn run(w: &Arc<Worker>) {
     plat::mkdir(&shots);
     let scratch = plat::fs::join(&shots, "live.png");
     let mut s = Sent::default();
+    // a button whose release did not go out keeps this thread until then (tick_ms; 0: none)
+    let mut retry_until = 0u64;
     loop {
         // what the view asks for now
         let (session, events, seen, run) = {
             let mut v = w.live.lock();
+            // (releases that did not go out before: tried again first)
+            retry_stuck(&mut v);
             if v.stop || tick_ms() > v.until || w.stopping() || v.session.is_empty() {
                 // (let go while the view is held: a thread for the next view starts only
                 // after it, so this release never meets that view's own buttons)
                 release(&mut s, &mut v);
-                v.running = false;
                 if !v.session.is_empty() {
                     v.ended = core::mem::take(&mut v.session);
                 }
                 v.events.clear();
                 v.stop = false;
+                if !s.session.is_empty() {
+                    ended(&s);
+                    s = Sent::default();
+                }
+                // (a button still held down: this thread stays and tries again, STUCK_MS at
+                // most -- and serves a view that starts meanwhile)
+                if v.stuck.mask != 0 && !w.stopping() {
+                    if retry_until == 0 {
+                        retry_until = tick_ms() + STUCK_MS;
+                    }
+                    if tick_ms() < retry_until {
+                        drop(v);
+                        wait(w, 1000);
+                        continue;
+                    }
+                    plat::log_warn("worker", "a mouse button the main machine pressed here is still held down: it is let go when the next live view starts");
+                }
+                v.running = false;
                 break;
             }
-            if v.stuck.mask != 0 && tick_ms() >= v.stuck.next {
-                release(&mut s, &mut v);
-            }
+            retry_until = 0;
             (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run)
         };
         if session != s.session {
@@ -289,9 +310,6 @@ fn run(w: &Arc<Worker>) {
         }
         wait(w, pace);
     }
-    if !s.session.is_empty() {
-        ended(&s);
-    }
 }
 
 /// Do the steps of the mouse and keyboard one by one, each while the view is held: once the
@@ -299,11 +317,16 @@ fn run(w: &Arc<Worker>) {
 /// buttons pressed are noted, so that they are let go at its end.
 fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     for a in acts {
-        let v = w.live.lock();
+        let mut v = w.live.lock();
         if v.stop || v.session != session {
             break;
         }
         bb_exec::input::deliver(core::slice::from_ref(a), pic)?;
+        if let Act::Button { button, .. } = a {
+            // (this view pressed or let go of the button itself: an earlier view's release
+            // that did not go out is not tried again over it)
+            v.stuck.mask &= !(1u8 << (*button).min(2));
+        }
         drop(v);
         s.pic = pic;
         match a {
@@ -324,15 +347,10 @@ fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32
 }
 
 /// Let go of the mouse buttons the view holds down: at its end (also when the main machine
-/// went quiet in the middle of a drag), or when its owner switched the mouse and keyboard off
-/// -- and of those an earlier release left (View::stuck).  A release that does not go out
-/// stays in View::stuck and is tried again (a button left down would make the next view's
-/// first move a drag).  Called with the view held.
+/// went quiet in the middle of a drag), or when its owner switched the mouse and keyboard off.
+/// A release that does not go out goes to View::stuck and is tried again (a button left down
+/// would make the next view's first move a drag).  Called with the view held.
 fn release(s: &mut Sent, v: &mut View) {
-    if v.stuck.mask != 0 && tick_ms() >= v.stuck.next {
-        v.stuck.mask = let_go(v.stuck);
-        v.stuck.next = tick_ms() + 1000;
-    }
     if s.held != 0 {
         let left = let_go(Stuck { mask: s.held, at: s.at, pic: s.pic, next: 0 });
         s.held = 0;
@@ -340,6 +358,16 @@ fn release(s: &mut Sent, v: &mut View) {
             plat::log_warn("worker", "a mouse button the main machine pressed here could not be let go yet: it is tried again");
             v.stuck = Stuck { mask: v.stuck.mask | left, at: s.at, pic: s.pic, next: tick_ms() + 1000 };
         }
+    }
+}
+
+/// Try again to let go of the buttons whose release did not go out (View::stuck), once a
+/// second at most -- never those the view holds now: one it pressed itself is its own again
+/// (deliver).  Called with the view held.
+fn retry_stuck(v: &mut View) {
+    if v.stuck.mask != 0 && tick_ms() >= v.stuck.next {
+        v.stuck.mask = let_go(v.stuck);
+        v.stuck.next = tick_ms() + 1000;
     }
 }
 
