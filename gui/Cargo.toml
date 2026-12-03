@@ -26,6 +26,8 @@ bb_exec.workspace = true
 bb_update.workspace = true
 bb_worker.workspace = true
 bb_main.workspace = true
+img_core.workspace = true
+gfx.workspace = true
 
 [build-dependencies]
 jflib-build.workspace = true

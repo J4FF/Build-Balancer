@@ -50,8 +50,8 @@ const SERVICE: &str = if cfg!(windows) {
 } else {
     "buildbalancer-worker"
 };
-const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
 fn fail(s: &str) -> i32 {
     plat::log_error("worker", s);
@@ -70,6 +70,7 @@ fn usage() -> i32 {
          \x20                [--leave-running yes|no]  may jobs start programs that go on after them\n\
          \x20                [--main-may-set yes|no]   may the main machine set what is lent (bb limits; yes)\n\
          \x20                [--write-anywhere yes|no] may jobs write outside their folders (no: on Linux and macOS they cannot)\n\
+         \x20                [--screenshots yes|no] may the main machine take a picture of this screen\n\
          bb-worker status\n\
          bb-worker drives                   the drives projects can be kept on, with their free space\n\
          bb-worker top                      this machine as a task manager shows it: how busy it is and\n\

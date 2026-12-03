@@ -48,6 +48,8 @@ pub mod id {
     pub const DIALOG: u32 = 7000;
     pub const SETTINGS: u32 = 8000;
     pub const FILEDLG: u32 = 0x10000;
+    /// "Speichern unter …" of a picture of a worker's screen
+    pub const SHOT_FILEDLG: u32 = 0x14000;
     /// the tick that refreshes what the pages show
     pub const TIMER: u32 = 1;
 }

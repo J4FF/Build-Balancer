@@ -16,6 +16,12 @@ click #1162
 click #1122
 shot docs/img/machine-load.png
 click #1122
+# ... and a picture of its screen (the demo's, drawn by the app)
+size 1040 900
+click #1127
+shot docs/img/machine-screen.png
+click #1127
+size 1040 760
 click #1002
 shot docs/img/pairing.png
 click #1012

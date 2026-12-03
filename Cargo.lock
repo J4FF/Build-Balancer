@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bb"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb_core",
  "bb_exec",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "bb-gui"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb",
  "bb-worker",
@@ -31,6 +31,8 @@ dependencies = [
  "bb_update",
  "jflib-base",
  "jflib-build",
+ "jflib-gfx",
+ "jflib-img-core",
  "jflib-plat",
  "jflib-rt",
  "jflib-style-netlab",
@@ -39,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "bb-relay"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb_core",
  "bb_exec",
@@ -55,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "bb-worker"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb_core",
  "bb_exec",
@@ -72,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "bb_core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "jflib-agent-core",
  "jflib-base",
@@ -85,17 +87,18 @@ dependencies = [
 
 [[package]]
 name = "bb_exec"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb_core",
  "jflib-agent-core",
+ "jflib-img-core",
  "jflib-plat",
  "jflib-rt",
 ]
 
 [[package]]
 name = "bb_sync"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb_core",
  "jflib-agent-core",
@@ -108,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "bb_update"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bb_core",
  "jflib-archive",

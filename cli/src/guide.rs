@@ -119,6 +119,9 @@ A worker with \"auto\": true lends by itself what its machine has free: cpu.lent
 ram.lent move with what its owner does there, so read them right before you send work.
 bb top NAME (or \"load\" in bb workers --json) shows the machine as a task manager does:
 how busy processors, memory and graphics card are, and which programs take the most.
+bb screenshot NAME [-o FILE.png] brings a picture of its screen here (a dialog a job waits
+for, an app it started): read the PNG file.  Where its owner switched that off (\"screenshots\":
+false in bb workers --json) there is none; the worker notes every picture in its log.
 
 Rules of thumb.
   - Look at bb workers before every batch: owners change what they lend, machines go offline.

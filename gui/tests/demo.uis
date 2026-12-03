@@ -49,6 +49,9 @@ expect #212 disabled
 expect_nowarn
 click #219
 expect #211 enabled
+# whether the main machine may fetch pictures of this screen (200 + 22): it may, until switched off
+expect #222 enabled
+expect "„werkbank“ darf Bilder von diesem Bildschirm holen (das Protokoll vermerkt jedes)" exists
 
 # the main machine's workers
 click #21
@@ -94,6 +97,23 @@ expect #1225 enabled
 expect_nowarn
 click #1226
 expect "Übernehmen" missing
+# a picture of another machine's screen, in its card (+27 in the first card, "laptop"): a new
+# one, saved (the library's own file dialog here; the demo writes nothing), and away again
+click #1127
+expect "Bildschirm ausblenden" exists
+expect "Speichern unter …" exists
+expect text:"1600 × 900 Pixel, aufgenommen gerade eben" exists
+expect_nowarn
+shot target/shots/machine-screen.png
+click "Neu aufnehmen"
+expect "Speichern unter …" exists
+click "Speichern unter …"
+click "Speichern"
+expect text:"In der Demo wird nichts gespeichert." exists
+wait 7000
+click #1127
+expect "Speichern unter …" missing
+expect "Bildschirm ausblenden" missing
 size 1040 760
 
 # jobs and one job's result

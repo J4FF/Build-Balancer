@@ -1,0 +1,145 @@
+// screen -- a picture of the machine's screen, as a PNG file
+//
+//   capture(path) -> (width, height)   take it, write it to `path`
+//   png_size(bytes) -> (width, height) what a PNG file says of itself
+//
+//   Windows  GDI (sys::screen): all screens together, in their own pixels whatever the
+//            scaling; written here as PNG (RGB, the "sub" filter, zlib).  A worker that runs as
+//            a system service has no screen.
+//   macOS    screencapture.  The program needs the right "Screen Recording" (System Settings,
+//            Privacy & Security): without it the system shows the desktop's background only,
+//            and asks whoever sits there once.
+//   Linux    the first of grim (Wayland, wlroots), gnome-screenshot, spectacle (KDE),
+//            xfce4-screenshooter, import (ImageMagick), scrot that is there and answers -- on
+//            the display this program was started in (DISPLAY, WAYLAND_DISPLAY: the app in
+//            the background has it, a service or a session over ssh has none).
+
+use alloc::format;
+use alloc::string::String;
+#[cfg(windows)]
+use alloc::vec::Vec;
+
+/// the first bytes of every PNG file
+const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Take a picture of the screen and write it to `path` (PNG) -> its width and height.
+pub fn capture(path: &str) -> Result<(u32, u32), String> {
+    plat::delete(path);
+    take(path)?;
+    let bytes = plat::read_file(path).ok_or("the picture was not written")?;
+    png_size(&bytes).ok_or_else(|| {
+        plat::delete(path);
+        String::from("what was written is no PNG picture")
+    })
+}
+
+/// the width and height a PNG file gives in its header
+pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || bytes[..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let be = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some((be(16), be(20)))
+}
+
+#[cfg(windows)]
+fn take(path: &str) -> Result<(), String> {
+    let (w, h, px) = crate::sys::screen()?;
+    if bb_core::util::put_file(path, &png(w, h, &px)) { Ok(()) } else { Err(format!("{} cannot be written", path)) }
+}
+
+/// B, G, R, x pixels (top row first) as a PNG file: RGB, every row with the filter "sub"
+/// (a screen's flat areas then compress to almost nothing)
+#[cfg(windows)]
+fn png(w: u32, h: u32, bgrx: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for row in bgrx.chunks_exact(w as usize * 4).take(h as usize) {
+        raw.push(1);
+        let mut left = [0u8; 3];
+        for p in row.chunks_exact(4) {
+            let rgb = [p[2], p[1], p[0]];
+            raw.extend_from_slice(&[rgb[0].wrapping_sub(left[0]), rgb[1].wrapping_sub(left[1]), rgb[2].wrapping_sub(left[2])]);
+            left = rgb;
+        }
+    }
+    let mut out = Vec::from(SIGNATURE);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    // 8 bits per channel, RGB, deflate, the adaptive filters, not interlaced
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &img_core::deflate::zlib_deflate(&raw, 6));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// a chunk: its length, type, data, and the CRC-32 of type and data
+#[cfg(windows)]
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = img_core::checksum::crc32(0, &out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+#[cfg(target_os = "macos")]
+fn take(path: &str) -> Result<(), String> {
+    // -x: no sound; the whole screen (all of them: the main one is enough to see what goes on)
+    match crate::tools::run_brief("/usr/sbin/screencapture", &["-x", "-t", "png", path], 30_000) {
+        Some((0, _)) if plat::file_exists(path) == 1 => Ok(()),
+        Some((_, out)) => Err(format!(
+            "screencapture took no picture{}{} -- the worker needs the right \"Screen Recording\" (System Settings, Privacy & Security)",
+            if out.trim().is_empty() { "" } else { ": " },
+            out.trim()
+        )),
+        None => Err(String::from("screencapture did not answer")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn take(path: &str) -> Result<(), String> {
+    let wayland = plat::env("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
+    let x11 = plat::env("DISPLAY").is_some_and(|d| !d.is_empty());
+    if !wayland && !x11 {
+        return Err(String::from("this worker has no display (DISPLAY, WAYLAND_DISPLAY): it runs as a service or was started over ssh -- the app in the background has the screen of whoever is logged in"));
+    }
+    let tools: [(&str, &[&str], bool); 7] = [
+        ("grim", &[], true),
+        ("gnome-screenshot", &["-f"], true),
+        ("spectacle", &["-b", "-n", "-f", "-o"], true),
+        ("xfce4-screenshooter", &["-f", "-s"], true),
+        ("import", &["-window", "root"], false),
+        ("scrot", &["-o"], false),
+        ("scrot", &[], false),
+    ];
+    let mut tried = alloc::vec::Vec::new();
+    for (tool, args, on_wayland) in tools {
+        if (wayland && !on_wayland) || plat::process::find(tool).is_none() {
+            continue;
+        }
+        let mut all: alloc::vec::Vec<&str> = args.to_vec();
+        all.push(path);
+        match crate::tools::run_brief(tool, &all, 30_000) {
+            Some((0, _)) if plat::file_exists(path) == 1 => return Ok(()),
+            Some((code, out)) => tried.push(format!("{} ({}{}{})", tool, code, if out.trim().is_empty() { "" } else { ": " }, out.trim().lines().next().unwrap_or(""))),
+            None => tried.push(format!("{} (no answer)", tool)),
+        }
+        plat::delete(path);
+    }
+    if tried.is_empty() {
+        return Err(String::from(if wayland {
+            "no program for pictures of the screen is installed: grim (sway, Hyprland), gnome-screenshot (GNOME) or spectacle (KDE)"
+        } else {
+            "no program for pictures of the screen is installed: for example scrot, or ImageMagick's import"
+        }));
+    }
+    Err(format!("no picture of the screen could be taken: {}", tried.join(", ")))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn take(_path: &str) -> Result<(), String> {
+    Err(String::from("pictures of the screen are not made on this system"))
+}

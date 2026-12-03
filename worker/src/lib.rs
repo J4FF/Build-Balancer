@@ -20,5 +20,6 @@ pub mod host;
 pub mod job;
 pub mod join;
 pub mod load;
+pub mod shot;
 
 pub use engine::{Engine, Running, Sched, Worker};

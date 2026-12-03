@@ -37,6 +37,43 @@ fn busy_row(ui: &mut Ui, id: u32, text: &str) {
     ui.box_end();
 }
 
+/// The picture of a worker's screen in its card: the wheel scrolls it, Ctrl + wheel zooms, a
+/// double click switches between 100 % and the whole picture.
+fn shot_section(g: &mut Gui, ui: &mut Ui, base: u32) {
+    let busy = g.shot_busy();
+    if let Some(s) = &g.shot {
+        // as wide as the card, as high as the picture is then -- at most what the window has
+        let (_, ch) = ui.client_size();
+        ui.next_size(-1, 0);
+        let w = ui.px2dip(ui.avail_width(1 << 20).0);
+        let h = if w > 0 && s.surface.w > 0 { w * s.surface.h / s.surface.w } else { 420 };
+        ui.next_size(-1, h.clamp(160, (ch - 260).max(240)));
+        ui.image_view(base + 28, &mut g.shot_view, ViewImage::Bitmap(&s.surface, s.ver), IV_WHEEL_SCROLL);
+        let what = tf("{} × {} Pixel, aufgenommen {}", &[&format!("{}", s.surface.w), &format!("{}", s.surface.h), &ago(s.time)]);
+        ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
+        ui.next_size(-1, 0);
+        ui.text(TS_CAPTION | TX_SECONDARY, &what);
+        ui.next_flags(ST_COMPACT | if busy { ST_DISABLED } else { 0 });
+        if ui.button(base + 29, t("Neu aufnehmen")) & EV_ACT != 0 && !busy {
+            if let Some(w) = g.shot_worker.clone() {
+                g.take_shot(ui, &w);
+            }
+        }
+        ui.next_flags(ST_COMPACT);
+        ui.next_icon(IC_SAVE);
+        if ui.button(base + 31, t("Speichern unter …")) & EV_ACT != 0 {
+            g.ask_save_shot();
+        }
+        ui.box_end();
+    }
+    if busy {
+        busy_row(ui, base + 32, if g.shot.is_some() { t("Ein neues Bild kommt …") } else { t("Das Gerät nimmt seinen Bildschirm auf …") });
+    }
+    if !g.shot_error.is_empty() {
+        ui.infobar(base + 33, IB_ERROR, t("Kein Bild"), &g.shot_error.clone());
+    }
+}
+
 /// "vor 3 Tagen" for a time in the past
 fn ago(time: i64) -> String {
     if time <= 0 {
@@ -388,6 +425,10 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     let main0 = (!c.offer_locked) as i32;
     let mut main_sets = main0;
     changed |= ui.switch(id::WORKER + 18, &tf("„{}“ darf von dort aus einstellen, was dieses Gerät verleiht", &[&c.main_name]), &mut main_sets) << 1;
+    // whether it may take a picture of this screen (bb screenshot, its machines page)
+    let shots0 = (!c.no_screenshots) as i32;
+    let mut shots = shots0;
+    changed |= ui.switch(id::WORKER + 22, &tf("„{}“ darf Bilder von diesem Bildschirm holen (das Protokoll vermerkt jedes)", &[&c.main_name]), &mut shots) << 1;
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
     let (mut jobs, mut keep) = (c.jobs.max(1) as i32, c.keep_days as i32);
     let (jobs0, keep0) = (jobs, keep);
@@ -416,6 +457,9 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     }
     if main_sets != main0 {
         c.offer_locked = main_sets == 0;
+    }
+    if shots != shots0 {
+        c.no_screenshots = shots == 0;
     }
     if jobs != jobs0 {
         c.jobs = jobs as u32;
@@ -731,6 +775,11 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
             None => ui.text(TS_BODY | TX_SECONDARY, t("Dieses Gerät meldet gerade keine Auslastung.")),
         }
     }
+    // a picture of its screen, taken when asked for
+    let shot_open = g.shot_worker.as_ref().is_some_and(|w| w.id == v.paired.id);
+    if shot_open {
+        shot_section(g, ui, base);
+    }
     // what it lends, set from here
     let editing = g.offer_edit.as_ref().is_some_and(|e| e.worker == v.paired.id);
     if let (true, Some(s)) = (editing, &v.status) {
@@ -751,6 +800,32 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
             ui.tooltip(t("Erst ab Version 0.1.8: vorher dort das Update einspielen."));
         } else if !can {
             ui.tooltip(t("Das Gerät misst gerade zum ersten Mal – gleich ist die Auslastung da."));
+        }
+    }
+    // a picture of its screen, where its owner lets it take one -- and always to put away again
+    if let Some(s) = told.filter(|_| !shot_open) {
+        let can = v.online && s.knows_shots() && s.shots && !g.shot_busy();
+        ui.next_flags(ST_COMPACT | if can { 0 } else { ST_DISABLED });
+        ui.next_icon(IC_PHOTO);
+        if ui.button(base + 27, t("Bildschirm …")) & EV_ACT != 0 && can {
+            g.toggle_shot(ui, &v.paired);
+        }
+        ui.tooltip(if !v.online {
+            t("Das Gerät ist gerade nicht erreichbar.")
+        } else if !s.knows_shots() {
+            t("Erst ab Version 0.1.10: vorher dort das Update einspielen.")
+        } else if !s.shots {
+            t("Wer an diesem Gerät sitzt, hat Bilder vom Bildschirm ausgeschaltet.")
+        } else if g.shot_busy() {
+            t("Ein Bild ist gerade unterwegs.")
+        } else {
+            t("Ein Bild von dem, was dort gerade auf dem Bildschirm ist. Das Gerät vermerkt es in seinem Protokoll.")
+        });
+    } else if shot_open {
+        ui.next_flags(ST_COMPACT);
+        ui.next_icon(IC_PHOTO);
+        if ui.button(base + 27, t("Bildschirm ausblenden")) & EV_ACT != 0 {
+            g.toggle_shot(ui, &v.paired);
         }
     }
     if g.offer_waits(&v.paired.id) {
@@ -1289,6 +1364,12 @@ pub fn dialogs(g: &mut Gui, ui: &mut Ui) {
         }
         ui.dialog_end();
     }
+    // "Speichern unter …" of the picture of a worker's screen (its card: shot_section)
+    let open = g.shot_save.clone();
+    let mut path = g.shot_path.clone();
+    if ui.filedlg(id::SHOT_FILEDLG, FD_SAVE, &open, &mut path, 1024, &[t("png=PNG-Bild")]) & EV_ACT != 0 && !path.is_empty() {
+        g.save_shot(ui, &path);
+    }
 }
 
 // ------------------------------------------------------------------------- demo
@@ -1326,6 +1407,7 @@ fn demo_status(name: &str, os: &str, cpu: (u32, u32, u32), ram_gib: (u64, u64), 
         set_ram: ram_gib.1 << 30,
         // (the data folder only; a drive of its own is added where it has one)
         drives: alloc::vec![proto::DriveOffer { path: String::new(), lent: disk_gib.1 << 30, used: disk_gib.0 << 30, free: 182 << 30, total: 476 << 30, there: true }],
+        shots: true,
         ..WorkerStatus::default()
     };
     s.ram_used = (ram_gib.1 - ram_gib.0) << 30;

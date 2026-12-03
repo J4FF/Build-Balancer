@@ -5,6 +5,7 @@
 // (poll_tasks).  A tick every second refreshes what the open page shows.
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -144,6 +145,25 @@ pub struct OfferSent {
     pub until: u64,
 }
 
+/// a picture of a worker's screen as it came (shot_task): whose (the worker's id), the PNG
+/// file's bytes, its pixels, when it was taken
+pub struct ShotTaken {
+    pub worker: String,
+    pub png: Vec<u8>,
+    pub surface: gfx::Surface,
+    pub time: i64,
+}
+
+/// the picture the screen dialog shows
+pub struct ShotShown {
+    pub png: Vec<u8>,
+    pub surface: Rc<gfx::Surface>,
+    pub time: i64,
+    /// when it came here (for the name "Speichern unter …" suggests)
+    pub date: plat::Date,
+    pub ver: u32,
+}
+
 pub struct Gui {
     pub demo: bool,
     pub main_dir: String,
@@ -234,6 +254,16 @@ pub struct Gui {
     /// the worker whose load shows in its card: it is asked to look at its machine often
     pub load_worker: Option<PairedWorker>,
     watch_task: Outcome<String>,
+    /// the worker whose screen shows in its card: the picture, the view of it
+    pub shot_worker: Option<PairedWorker>,
+    shot_task: Outcome<ShotTaken>,
+    pub shot: Option<ShotShown>,
+    pub shot_error: String,
+    pub shot_view: ImageViewState,
+    shot_ver: u32,
+    /// its "Speichern unter …": the dialog, the file
+    pub shot_save: Shared<i32>,
+    pub shot_path: String,
 
     pub jobs: Vec<JobRec>,
     jobs_task: Outcome<(Vec<JobRec>, String)>,
@@ -316,6 +346,14 @@ impl Gui {
             offer_told: (String::new(), String::new()),
             load_worker: None,
             watch_task: None,
+            shot_worker: None,
+            shot_task: None,
+            shot: None,
+            shot_error: String::new(),
+            shot_view: ImageViewState::default(),
+            shot_ver: 0,
+            shot_save: Shared::new(0),
+            shot_path: String::new(),
             jobs: Vec::new(),
             jobs_task: None,
             job_sel: String::new(),
@@ -883,6 +921,86 @@ impl Gui {
         })));
     }
 
+    /// Show a picture of a worker's screen in its card (a new one), or put it away again.
+    pub fn toggle_shot(&mut self, ui: &mut Ui, worker: &PairedWorker) {
+        if self.shot_worker.as_ref().is_some_and(|w| w.id == worker.id) {
+            // (one on its way is dropped when it comes: show_shot)
+            (self.shot_worker, self.shot) = (None, None);
+            self.shot_error.clear();
+            return;
+        }
+        self.take_shot(ui, worker);
+    }
+
+    /// Ask a worker for a picture of its screen; its card shows it once it came.  One at a
+    /// time: the buttons wait while a picture is on its way (shot_busy).
+    pub fn take_shot(&mut self, ui: &mut Ui, worker: &PairedWorker) {
+        if self.shot_task.is_some() {
+            return;
+        }
+        if self.shot_worker.as_ref().is_none_or(|w| w.id != worker.id) {
+            self.shot = None;
+        }
+        self.shot_worker = Some(worker.clone());
+        self.shot_error.clear();
+        if self.demo {
+            self.show_shot(ShotTaken { worker: worker.id.clone(), png: Vec::new(), surface: demo_screen(), time: now() });
+            return;
+        }
+        let (dir, worker) = (self.main_dir.clone(), worker.clone());
+        self.shot_task = Some(ui.spawn(spawn_blocking(move || {
+            let ctx = Ctx::load(&dir)?;
+            let shot = ops::take_shot(&ctx, &worker, 90)?;
+            // (through a file in the main machine's folder, which goes again at once)
+            let file = plat::fs::join(&ctx.dir, &format!("shots/{}.png", shot.id));
+            let fetched = ops::fetch_shot(&ctx, &shot, &file);
+            let png = plat::read_file(&file);
+            plat::delete(&file);
+            fetched?;
+            let png = png.ok_or("the picture did not arrive")?;
+            let surface = img_core::io::decode(&png).map_err(|e| format!("the picture cannot be read (error {})", e))?;
+            Ok(ShotTaken { worker: worker.id.clone(), png, surface, time: shot.time })
+        })));
+    }
+
+    /// whether a picture of a screen is on its way
+    pub fn shot_busy(&self) -> bool {
+        self.shot_task.is_some()
+    }
+
+    fn show_shot(&mut self, s: ShotTaken) {
+        let Some(w) = self.shot_worker.as_ref().filter(|w| w.id == s.worker) else { return };
+        // (a new picture is a new Rc: the view fits it)
+        self.shot_view.label = tf("Bildschirm von „{}“", &[&w.name]);
+        self.shot_ver = self.shot_ver.wrapping_add(1);
+        self.shot = Some(ShotShown { png: s.png, surface: Rc::new(s.surface), time: s.time, date: plat::date().0, ver: self.shot_ver });
+    }
+
+    /// "Speichern unter …": the dialog starts at NAME-screen-DATE.png in the pictures folder
+    pub fn ask_save_shot(&mut self) {
+        let (Some(s), Some(w)) = (&self.shot, &self.shot_worker) else { return };
+        let safe: String = w.name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+        let d = &s.date;
+        let name = format!("{}-screen-{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png", safe, d.year, d.month, d.day, d.hour, d.min, d.sec);
+        let home = plat::home().unwrap_or_default();
+        let pictures = plat::fs::join(&home, "Pictures");
+        let dir = if plat::file_exists(&pictures) == 2 { pictures } else { home };
+        self.shot_path = if dir.is_empty() { name } else { plat::fs::join(&dir, &name) };
+        self.shot_save.set(1);
+    }
+
+    /// Write the picture the dialog shows into the PNG file `path`.
+    pub fn save_shot(&mut self, ui: &mut Ui, path: &str) {
+        let Some(s) = &self.shot else { return };
+        if self.demo {
+            ui.toast(IB_INFO, t("Demo"), t("In der Demo wird nichts gespeichert."), 0);
+        } else if bb_core::util::put_file(path, &s.png) {
+            ui.toast(IB_SUCCESS, t("Gespeichert"), path, 0);
+        } else {
+            ui.toast(IB_ERROR, t("Nicht gespeichert"), &tf("{} lässt sich nicht schreiben.", &[path]), 12_000);
+        }
+    }
+
     /// Show a worker's load in its card, or put it away again.  While it shows, the worker
     /// is asked to look at its machine every two seconds (tick).
     pub fn toggle_load(&mut self, ui: &mut Ui, worker: &PairedWorker) {
@@ -1250,6 +1368,13 @@ impl Gui {
         }
         // (a worker that does not hear it goes on looking every ten seconds: nothing to say)
         let _ = done(&mut self.watch_task);
+        if let Some(r) = done(&mut self.shot_task) {
+            match r {
+                Ok(s) => self.show_shot(s),
+                Err(e) if self.shot_worker.is_some() => self.shot_error = e,
+                Err(_) => {}
+            }
+        }
         if let Some(r) = done(&mut self.offer_task) {
             match r {
                 Ok(sent) => {
@@ -1356,6 +1481,56 @@ impl Gui {
 }
 
 /// the result of a task that finished (the slot is free again)
+/// the demo's picture of a worker's screen: a desktop with a terminal and a window, drawn
+/// here (nothing of the machine the README's pictures are taken on)
+pub fn demo_screen() -> gfx::Surface {
+    let (w, h) = (1600, 900);
+    let mut sf = gfx::Surface::new(w, h, gfx::FMT_PARGB);
+    for y in 0..h {
+        let k = (y * 64 / h) as u32;
+        fill(&mut sf, [0, y, w, y + 1], (0x1d + k / 2) << 16 | (0x3b + k / 2) << 8 | (0x5e + k));
+    }
+    // a terminal with a build in it
+    fill(&mut sf, [110, 100, 900, 640], 0x0c0c0c);
+    fill(&mut sf, [110, 100, 900, 134], 0x2b2b2b);
+    let lines: [(i32, u32); 14] = [
+        (420, 0xcccccc), (300, 0x6a9955), (340, 0x6a9955), (280, 0x6a9955), (360, 0x6a9955), (310, 0x6a9955), (390, 0x6a9955),
+        (260, 0x6a9955), (330, 0x6a9955), (300, 0x6a9955), (520, 0x4ec9b0), (0, 0), (200, 0xcccccc), (16, 0xcccccc),
+    ];
+    for (i, (len, rgb)) in lines.iter().enumerate() {
+        let y = 156 + i as i32 * 24;
+        fill(&mut sf, [132, y, 132 + len, y + 9], *rgb);
+    }
+    // a window over it
+    fill(&mut sf, [760, 250, 1470, 770], 0xf6f6f6);
+    fill(&mut sf, [760, 250, 1470, 286], 0xe3e3e3);
+    fill(&mut sf, [790, 316, 1080, 336], 0x3a3a3a);
+    for i in 0..6 {
+        let y = 366 + i * 40;
+        fill(&mut sf, [790, y, 1440 - i * 60, y + 10], 0xb8b8b8);
+    }
+    fill(&mut sf, [1290, 700, 1440, 740], 0x2f6fd0);
+    // the task bar
+    fill(&mut sf, [0, h - 48, w, h], 0x1f1f1f);
+    for i in 0..5 {
+        let x = 700 + i * 44;
+        fill(&mut sf, [x, h - 38, x + 30, h - 10], if i == 2 { 0x4d8ee6 } else { 0x6b6b6b });
+    }
+    sf
+}
+
+/// an opaque rectangle (x0, y0, x1, y1) of 0xRRGGBB into a FMT_PARGB surface
+fn fill(sf: &mut gfx::Surface, r: [i32; 4], rgb: u32) {
+    let px = (0xFF00_0000 | rgb).to_le_bytes();
+    for y in r[1].max(0)..r[3].min(sf.h) {
+        let row = y as usize * sf.stride as usize;
+        for x in r[0].max(0)..r[2].min(sf.w) {
+            let at = row + x as usize * 4;
+            sf.px[at..at + 4].copy_from_slice(&px);
+        }
+    }
+}
+
 fn done<T>(slot: &mut Outcome<T>) -> Option<Result<T, String>> {
     if !slot.as_ref().is_some_and(|t| t.is_done()) {
         return None;

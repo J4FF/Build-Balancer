@@ -247,3 +247,67 @@ pub fn clean(ctx: &Ctx, worker: &PairedWorker, project_id: &str, slot: &str) -> 
     ctx.relay.ch_append(&inbox, &crypt::seal(&key, &crypt::aad(&ctx.main.id, &inbox), j::text(&order).as_bytes()))?;
     Ok(())
 }
+
+/// Ask a worker for a picture of its screen -> the order's id, which the worker's status names
+/// once the picture is at the relay, or why there is none (WorkerStatus::shot).  A worker
+/// before 0.1.10 drops the order (WorkerStatus::knows_shots).
+pub fn ask_shot(ctx: &Ctx, worker: &PairedWorker) -> Result<String, String> {
+    let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
+    let id = bb_core::util::new_id("s");
+    let inbox = proto::inbox(&worker.id);
+    let order = proto::order(proto::ORDER_SHOT, j::obj([("id", j::s(&id))]));
+    ctx.relay.ch_append(&inbox, &crypt::seal(&key, &crypt::aad(&ctx.main.id, &inbox), j::text(&order).as_bytes()))?;
+    Ok(id)
+}
+
+/// Have a worker take a picture of its screen, and wait for it (`secs` at most) -> the
+/// picture's record, which fetch_shot brings here.
+pub fn take_shot(ctx: &Ctx, worker: &PairedWorker, secs: u64) -> Result<proto::Shot, String> {
+    let view = |ctx: &Ctx| -> Result<crate::fleet::WorkerView, String> { crate::fleet::fleet(ctx)?.into_iter().find(|v| v.paired.id == worker.id).ok_or_else(|| format!("\"{}\" is no longer paired", worker.name)) };
+    let v = view(ctx)?;
+    let Some(s) = v.status.as_ref().filter(|_| v.online) else {
+        return Err(match crate::fleet::hint(&v) {
+            Some(h) => format!("\"{}\" is not there: {}", worker.name, h),
+            None => format!("\"{}\" is offline", worker.name),
+        });
+    };
+    if !s.knows_shots() {
+        return Err(format!("\"{}\" runs version {}, which takes no pictures of its screen yet: `bb update -w {}` first", worker.name, s.version, worker.name));
+    }
+    if !s.shots {
+        return Err(format!("the owner of \"{}\" switched pictures of its screen off (there: bb-worker config --screenshots yes)", worker.name));
+    }
+    let id = ask_shot(ctx, worker)?;
+    let end = tick_ms() + secs * 1000;
+    loop {
+        plat::sleep_ms(700);
+        let v = view(ctx)?;
+        if let Some(shot) = v.status.map(|s| s.shot).filter(|s| s.id == id) {
+            if !shot.error.is_empty() {
+                return Err(format!("\"{}\" took no picture: {}", worker.name, shot.error));
+            }
+            return Ok(shot);
+        }
+        if tick_ms() >= end {
+            return Err(format!("\"{}\" sent no picture within {} seconds", worker.name, secs));
+        }
+    }
+}
+
+/// Bring a picture a worker took into the file `to` (PNG).
+pub fn fetch_shot(ctx: &Ctx, shot: &proto::Shot, to: &str) -> Result<(), String> {
+    if !shot.error.is_empty() {
+        return Err(shot.error.clone());
+    }
+    let tmp = plat::fs::join(&ctx.dir, &format!("shots/{}", shot.id));
+    let tree = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &shot.picture)?;
+    let r = bb_sync::apply(&ctx.relay, &ctx.data, &tmp, &tree, &mut bb_sync::Known::default(), &bb_sync::Apply { delete: false, compare: false, budget: u64::MAX }, &mut |_, _| {});
+    let bytes = plat::read_file(&plat::fs::join(&tmp, proto::SHOT_FILE));
+    bb_core::util::remove_tree(&tmp);
+    r?;
+    let bytes = bytes.ok_or("the picture did not arrive")?;
+    if !bb_core::util::put_file(to, &bytes) {
+        return Err(format!("{} cannot be written", to));
+    }
+    Ok(())
+}
