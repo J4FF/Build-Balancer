@@ -67,6 +67,19 @@ pub struct View {
     /// this run of the view (LiveFrame::run): new when the worker starts it, so an order
     /// read again after a restart names another and uses no mouse and keyboard
     pub run: u64,
+    /// buttons an earlier view left held whose release did not go out: tried again before
+    /// anything else (kept from view to view and thread to thread)
+    pub stuck: Stuck,
+}
+
+/// mouse buttons (bit 0 left, 1 right, 2 middle) at a place, in pixels of a picture of `pic`
+#[derive(Clone, Copy, Default)]
+pub struct Stuck {
+    pub mask: u8,
+    pub at: (f64, f64),
+    pub pic: (u32, u32),
+    /// not tried again before then (tick_ms): a tool that fails is not started ten times a second
+    pub next: u64,
 }
 
 /// a new LiveFrame::run: random, not 0 (none), and exact in any JSON reader
@@ -98,7 +111,7 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
     }
     if view.session != session {
         let ended = core::mem::take(&mut view.ended);
-        *view = View { session: String::from(session), running: view.running, ended, run: new_run(), ..View::default() };
+        *view = View { session: String::from(session), running: view.running, ended, run: new_run(), stuck: view.stuck, ..View::default() };
     }
     view.seen = view.seen.max(j::u64_of(v, "seen"));
     view.until = tick_ms() + LIVE_SECS * 1000;
@@ -164,6 +177,9 @@ fn run(w: &Arc<Worker>) {
         let (session, events, seen, run) = {
             let mut v = w.live.lock();
             if v.stop || tick_ms() > v.until || w.stopping() || v.session.is_empty() {
+                // (let go while the view is held: a thread for the next view starts only
+                // after it, so this release never meets that view's own buttons)
+                release(&mut s, &mut v);
                 v.running = false;
                 if !v.session.is_empty() {
                     v.ended = core::mem::take(&mut v.session);
@@ -172,11 +188,14 @@ fn run(w: &Arc<Worker>) {
                 v.stop = false;
                 break;
             }
+            if v.stuck.mask != 0 && tick_ms() >= v.stuck.next {
+                release(&mut s, &mut v);
+            }
             (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run)
         };
         if session != s.session {
             if !s.session.is_empty() {
-                release(&mut s);
+                release(&mut s, &mut w.live.lock());
                 ended(&s);
             }
             s = Sent { session: session.clone(), owed: true, busy_at: tick_ms(), ..Sent::default() };
@@ -187,9 +206,9 @@ fn run(w: &Arc<Worker>) {
             let c = w.cfg.lock();
             (c.no_screenshots, c.no_control)
         };
-        if no_control {
+        if no_control && s.held != 0 {
             // (switched off while a button was held: it is let go)
-            release(&mut s);
+            release(&mut s, &mut w.live.lock());
         }
         if no_shots {
             let error = "pictures of the screen are switched off on this machine (there: bb-worker config --screenshots yes, or the switch in the app)";
@@ -271,7 +290,6 @@ fn run(w: &Arc<Worker>) {
         wait(w, pace);
     }
     if !s.session.is_empty() {
-        release(&mut s);
         ended(&s);
     }
 }
@@ -306,16 +324,34 @@ fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32
 }
 
 /// Let go of the mouse buttons the view holds down: at its end (also when the main machine
-/// went quiet in the middle of a drag), or when its owner switched the mouse and keyboard off.
-fn release(s: &mut Sent) {
-    if s.held == 0 {
-        return;
+/// went quiet in the middle of a drag), or when its owner switched the mouse and keyboard off
+/// -- and of those an earlier release left (View::stuck).  A release that does not go out
+/// stays in View::stuck and is tried again (a button left down would make the next view's
+/// first move a drag).  Called with the view held.
+fn release(s: &mut Sent, v: &mut View) {
+    if v.stuck.mask != 0 && tick_ms() >= v.stuck.next {
+        v.stuck.mask = let_go(v.stuck);
+        v.stuck.next = tick_ms() + 1000;
     }
-    let acts: Vec<Act> = (0..3u8).filter(|b| s.held & (1 << b) != 0).map(|b| Act::Button { x: s.at.0, y: s.at.1, button: b, down: false, count: 1 }).collect();
-    if let Err(e) = bb_exec::input::deliver(&acts, s.pic) {
-        plat::log_warn("worker", &format!("a mouse button the main machine pressed here could not be let go: {}", e));
+    if s.held != 0 {
+        let left = let_go(Stuck { mask: s.held, at: s.at, pic: s.pic, next: 0 });
+        s.held = 0;
+        if left != 0 {
+            plat::log_warn("worker", "a mouse button the main machine pressed here could not be let go yet: it is tried again");
+            v.stuck = Stuck { mask: v.stuck.mask | left, at: s.at, pic: s.pic, next: tick_ms() + 1000 };
+        }
     }
-    s.held = 0;
+}
+
+/// let go of the buttons `b.mask` -> those whose release did not go out
+fn let_go(b: Stuck) -> u8 {
+    let mut left = 0;
+    for n in 0..3u8 {
+        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic).is_err() {
+            left |= 1 << n;
+        }
+    }
+    left
 }
 
 /// wait up to `ms` for an order of the view

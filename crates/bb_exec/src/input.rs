@@ -219,19 +219,22 @@ mod linux {
     /// Whether ydotool's command `cmd` knows `option` (its help lists it) -- asked once.
     /// ydotool 1.0.0 and 1.0.1 turn no wheel and read every backslash in text as it is; 1.0.4
     /// has `mousemove --wheel` and `type --escape`, which is on unless switched off.
-    fn ydotool_has(known: &core::sync::atomic::AtomicU8, cmd: &str, option: &str) -> bool {
+    /// A help that did not come is no answer: the step is not taken then (text without
+    /// `--escape=0` would turn a backslash and an n in it into Enter on 1.0.4), and it is
+    /// asked again next time.
+    fn ydotool_has(known: &core::sync::atomic::AtomicU8, cmd: &str, option: &str) -> Result<bool, String> {
         use core::sync::atomic::Ordering::Relaxed;
         match known.load(Relaxed) {
-            1 => true,
-            2 => false,
-            // (kept only when the help came: one that did not is asked for again next time)
+            1 => Ok(true),
+            2 => Ok(false),
             _ => match run_brief("ydotool", &[cmd, "--help"], TOOL_MS) {
                 Some((0, out)) => {
                     let has = out.contains(option);
                     known.store(if has { 1 } else { 2 }, Relaxed);
-                    has
+                    Ok(has)
                 }
-                _ => false,
+                Some((code, out)) => Err(format!("ydotool did not say what it can ({}{}{}): is its service ydotoold running?", code, if out.trim().is_empty() { "" } else { ": " }, out.trim().lines().next().unwrap_or(""))),
+                None => Err(String::from("ydotool did not answer: is its service ydotoold running?")),
             },
         }
     }
@@ -250,7 +253,7 @@ mod linux {
                 alloc::vec![to(*x, *y), alloc::vec![s("click"), format!("0x{:02X}", code)]]
             }
             Act::Wheel { x, y, dx, dy } => {
-                if !ydotool_has(&WHEEL, "mousemove", "--wheel") {
+                if !ydotool_has(&WHEEL, "mousemove", "--wheel")? {
                     return Err(String::from("this ydotool turns no wheel: version 1.0.4 or later can (and its service ydotoold has to run)"));
                 }
                 let step = |d: i32| if d == 0 { 0 } else { d.signum() * notches(d) as i32 };
@@ -269,7 +272,7 @@ mod linux {
                 // (1.0.4: 12 ms a key instead of 40, and "C:\new" typed as it is, not with a
                 // new line; before: 24 ms a key, and no escapes)
                 let mut v = alloc::vec![s("type")];
-                if ydotool_has(&ESCAPE, "type", "--escape") {
+                if ydotool_has(&ESCAPE, "type", "--escape")? {
                     v.extend([s("--key-delay=6"), s("--key-hold=6"), s("--escape=0")]);
                 }
                 v.extend([s("--"), t.clone()]);
