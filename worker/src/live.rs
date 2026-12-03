@@ -314,19 +314,23 @@ fn run(w: &Arc<Worker>) {
 
 /// Do the steps of the mouse and keyboard one by one, each while the view is held: once the
 /// worker took the view's stop (order), not one more of its steps reaches the screen.  The
-/// buttons pressed are noted, so that they are let go at its end.
+/// buttons pressed are noted, so that they are let go at its end.  While a button an earlier
+/// view held is not let go (View::stuck), no step goes: a move would be a drag of it, and its
+/// release, tried again, would take the pointer away from what this view does.
 fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     for a in acts {
         let mut v = w.live.lock();
         if v.stop || v.session != session {
             break;
         }
-        bb_exec::input::deliver(core::slice::from_ref(a), pic)?;
-        if let Act::Button { button, .. } = a {
-            // (this view pressed or let go of the button itself: an earlier view's release
-            // that did not go out is not tried again over it)
-            v.stuck.mask &= !(1u8 << (*button).min(2));
+        if v.stuck.mask != 0 {
+            v.stuck.next = 0;
+            retry_stuck(&mut v);
+            if v.stuck.mask != 0 {
+                return Err(String::from("a mouse button an earlier view held down could not be let go yet: the mouse and keyboard wait until it is"));
+            }
         }
+        bb_exec::input::deliver(core::slice::from_ref(a), pic)?;
         drop(v);
         s.pic = pic;
         match a {
@@ -362,8 +366,8 @@ fn release(s: &mut Sent, v: &mut View) {
 }
 
 /// Try again to let go of the buttons whose release did not go out (View::stuck), once a
-/// second at most -- never those the view holds now: one it pressed itself is its own again
-/// (deliver).  Called with the view held.
+/// second at most.  The view that runs meanwhile holds none (deliver takes no step of it
+/// before).  Called with the view held.
 fn retry_stuck(v: &mut View) {
     if v.stuck.mask != 0 && tick_ms() >= v.stuck.next {
         v.stuck.mask = let_go(v.stuck);
