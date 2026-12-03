@@ -89,6 +89,10 @@ record! {
         /// the app's button).  Only its owner here says so: the main machine cannot change it
         /// (bb-worker config --screenshots no).
         pub no_screenshots: bool,
+        /// The main machine may not use this machine's mouse and keyboard in the live view of
+        /// its screen (the app's "Fernsteuern").  Only its owner here says so (bb-worker config
+        /// --control no); pictures of the screen switched off end the live view as well.
+        pub no_control: bool,
     }
 }
 
@@ -234,6 +238,9 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
     if let Some(v) = cli.value("--screenshots") {
         c.no_screenshots = !yes_no(v).ok_or("--screenshots takes yes or no")?;
     }
+    if let Some(v) = cli.value("--control") {
+        c.no_control = !yes_no(v).ok_or("--control takes yes or no")?;
+    }
     if let Some(v) = cli.value("--write-anywhere") {
         c.write_anywhere = yes_no(v).ok_or("--write-anywhere takes yes or no")?;
     }
@@ -317,7 +324,7 @@ pub fn offer_text(c: &Config) -> String {
     let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
     let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  set by       {}\n",
         lends,
         set(format!("{} of {}", c.cpu, plat::cpu_count())),
         set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
@@ -333,6 +340,11 @@ pub fn offer_text(c: &Config) -> String {
             (false, how) => format!("into their own folders only: workspace, tool cache, job folder ({})", how),
         },
         if c.no_screenshots { "no: the main machine takes no pictures of this screen (--screenshots yes allows it)" } else { "the main machine may take a picture of this screen (bb screenshot; --screenshots no)" },
+        match (c.no_screenshots, c.no_control) {
+            (true, _) => "no: the main machine sees no picture of this screen",
+            (false, true) => "no: the main machine may watch this screen live, but not use its mouse and keyboard (--control yes allows it)",
+            (false, false) => "the main machine may use this screen's mouse and keyboard in its live view (bb input; --control no)",
+        },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )
 }

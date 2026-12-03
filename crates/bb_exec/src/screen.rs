@@ -1,7 +1,10 @@
-// screen -- a picture of the machine's screen, as a PNG file
+// screen -- a picture of the machine's screen, as a PNG file or in memory
 //
 //   capture(path) -> (width, height)   take it, write it to `path`
 //   png_size(bytes) -> (width, height) what a PNG file says of itself
+//   grab(scratch) -> Grab              take it into memory (the live view)
+//   png(w, h, pixels)                  pixels as a PNG file
+//   tile_encode / tile_decode          a tile of the live view (proto::LiveFrame) and back
 //
 //   Windows  GDI (sys::screen): all screens together, in their own pixels whatever the
 //            scaling; written here as PNG (RGB, the "sub" filter, zlib).  A worker that runs as
@@ -16,8 +19,9 @@
 
 use alloc::format;
 use alloc::string::String;
-#[cfg(windows)]
 use alloc::vec::Vec;
+
+use bb_core::proto::LIVE_TILE;
 
 /// the first bytes of every PNG file
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -50,8 +54,7 @@ fn take(path: &str) -> Result<(), String> {
 
 /// B, G, R, x pixels (top row first) as a PNG file: RGB, every row with the filter "sub"
 /// (a screen's flat areas then compress to almost nothing)
-#[cfg(windows)]
-fn png(w: u32, h: u32, bgrx: &[u8]) -> Vec<u8> {
+pub fn png(w: u32, h: u32, bgrx: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for row in bgrx.chunks_exact(w as usize * 4).take(h as usize) {
         raw.push(1);
@@ -75,7 +78,6 @@ fn png(w: u32, h: u32, bgrx: &[u8]) -> Vec<u8> {
 }
 
 /// a chunk: its length, type, data, and the CRC-32 of type and data
-#[cfg(windows)]
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     let start = out.len();
@@ -142,4 +144,94 @@ fn take(path: &str) -> Result<(), String> {
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn take(_path: &str) -> Result<(), String> {
     Err(String::from("pictures of the screen are not made on this system"))
+}
+
+/// a picture of the screen in memory: B, G, R, x for each pixel, the top row first, rows
+/// without gaps
+#[derive(Clone, Default)]
+pub struct Grab {
+    pub width: u32,
+    pub height: u32,
+    pub px: Vec<u8>,
+}
+
+/// Take a picture of the screen into memory.  `scratch`: a file the system's tool writes
+/// first (macOS, Linux), gone again afterwards.
+pub fn grab(scratch: &str) -> Result<Grab, String> {
+    #[cfg(windows)]
+    {
+        let _ = scratch;
+        let (width, height, px) = crate::sys::screen()?;
+        Ok(Grab { width, height, px })
+    }
+    #[cfg(not(windows))]
+    {
+        take(scratch)?;
+        let bytes = plat::read_file(scratch);
+        plat::delete(scratch);
+        let bytes = bytes.ok_or("the picture was not written")?;
+        let sf: gfx::Surface = img_png::decode_pargb(&bytes).filter(|s| s.w > 0 && s.h > 0).ok_or("the picture of the screen cannot be read")?;
+        let (w, h, stride) = (sf.w as usize, sf.h as usize, sf.stride as usize);
+        let mut px = Vec::with_capacity(w * h * 4);
+        for row in sf.px.chunks(stride).take(h) {
+            px.extend_from_slice(&row[..w * 4]);
+        }
+        Ok(Grab { width: w as u32, height: h as u32, px })
+    }
+}
+
+/// where the tile (tx, ty) of a picture of `width` x `height` lies: x, y, width, height
+pub fn tile_rect(width: u32, height: u32, tx: u32, ty: u32) -> (u32, u32, u32, u32) {
+    let (x, y) = (tx * LIVE_TILE, ty * LIVE_TILE);
+    (x, y, LIVE_TILE.min(width.saturating_sub(x)), LIVE_TILE.min(height.saturating_sub(y)))
+}
+
+/// whether two pictures of one size have the same pixels in the tile (tx, ty)
+pub fn tile_same(a: &Grab, b: &Grab, tx: u32, ty: u32) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return false;
+    }
+    let (x, y, w, h) = tile_rect(a.width, a.height, tx, ty);
+    (y..y + h).all(|r| {
+        let at = ((r * a.width + x) * 4) as usize;
+        let n = (w * 4) as usize;
+        a.px.get(at..at + n) == b.px.get(at..at + n)
+    })
+}
+
+/// The tile (tx, ty) of a picture as it travels: its rows of B, G, R, each with PNG's
+/// filter "sub", deflated (zlib, the fast level: a live view waits for it).
+pub fn tile_encode(g: &Grab, tx: u32, ty: u32) -> Vec<u8> {
+    let (x, y, w, h) = tile_rect(g.width, g.height, tx, ty);
+    let mut raw = Vec::with_capacity((w * h * 3) as usize);
+    for r in y..y + h {
+        let at = ((r * g.width + x) * 4) as usize;
+        let mut left = [0u8; 3];
+        for p in g.px[at..at + (w * 4) as usize].chunks_exact(4) {
+            let c = [p[0], p[1], p[2]];
+            raw.extend_from_slice(&[c[0].wrapping_sub(left[0]), c[1].wrapping_sub(left[1]), c[2].wrapping_sub(left[2])]);
+            left = c;
+        }
+    }
+    img_core::deflate::zlib_deflate(&raw, 1)
+}
+
+/// A tile as tile_encode made it, `w` x `h` pixels -> its pixels as B, G, R, 255 (None: it
+/// is damaged).
+pub fn tile_decode(enc: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    let n = (w * h * 3) as usize;
+    let mut raw = alloc::vec![0u8; n];
+    if img_core::inflate::zlib_inflate(enc, &mut raw).ok()? != n {
+        return None;
+    }
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for row in raw.chunks_exact((w * 3) as usize) {
+        let mut left = [0u8; 3];
+        for p in row.chunks_exact(3) {
+            let c = [p[0].wrapping_add(left[0]), p[1].wrapping_add(left[1]), p[2].wrapping_add(left[2])];
+            out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            left = c;
+        }
+    }
+    Some(out)
 }

@@ -5,7 +5,7 @@
 #
 #   mkdir -p target/shots
 #   target/debug/BuildBalancer --demo --script gui/tests/demo.uis
-size 1040 820
+size 1040 880
 theme light
 
 # this machine: what it lends, what runs, the projects kept here
@@ -52,6 +52,13 @@ expect #211 enabled
 # whether the main machine may fetch pictures of this screen (200 + 22): it may, until switched off
 expect #222 enabled
 expect "„werkbank“ darf Bilder von diesem Bildschirm holen (das Protokoll vermerkt jedes)" exists
+# ... and use its mouse and keyboard (200 + 23), which goes with the pictures
+expect #223 enabled
+expect "„werkbank“ darf diesen Bildschirm fernsteuern: Maus und Tastatur benutzen" exists
+click #222
+expect #223 disabled
+click #222
+expect #223 enabled
 
 # the main machine's workers
 click #21
@@ -114,6 +121,49 @@ wait 7000
 click #1127
 expect "Speichern unter …" missing
 expect "Bildschirm ausblenden" missing
+# its screen live in a window of its own (+34): a click, the wheel, text and a key go there and
+# show as the last step; Ctrl + wheel and the two buttons only change the view here
+click #1134
+expect window 9000 open
+window 9000
+expect text:"Live · Klicks, Mausrad und Tastatur gehen an „laptop“" exists
+expect text:"1600 × 900 Pixel" exists
+expect #9006 disabled
+click #9011
+expect text:"Zuletzt: Klick bei 800, 450" exists
+wait 600
+dblclick #9011
+expect text:"Zuletzt: Doppelklick bei 800, 450" exists
+rclick #9011
+expect text:"Zuletzt: Rechtsklick bei 800, 450" exists
+wait 600
+wheel #9011 -240
+expect text:"Zuletzt: Mausrad bei 800, 450" exists
+type "hallo"
+expect text:"Zuletzt: Text „hallo“" exists
+key ctrl+s
+expect text:"Zuletzt: Strg+S" exists
+key enter
+expect text:"Zuletzt: Enter" exists
+wheel #9011 360 ctrl
+expect #9006 enabled
+expect text:"Zuletzt: Enter" exists
+shot target/shots/machine-remote.png window 9000
+click #9006
+expect #9006 disabled
+click #9007
+expect #9006 enabled
+expect_nowarn
+close window 9000
+window main
+expect window 9000 closed
+# opened again: the same window, nothing of before
+click #1134
+expect window 9000 open
+window 9000
+expect text:"Zuletzt" missing
+close window 9000
+window main
 size 1040 760
 
 # jobs and one job's result

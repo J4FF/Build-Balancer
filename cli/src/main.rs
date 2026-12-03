@@ -80,6 +80,10 @@ fn usage() -> String {
          \x20                                     memory and graphics are, and which programs take the most (-f: go on)\n\
          bb screenshot WORKER [-o FILE.png]    a picture of the worker's screen, as a PNG file here (where its owner\n\
          \x20                                     lets it: bb-worker config --screenshots)\n\
+         bb input WORKER STEP [-o FILE.png]    use the worker's mouse or keyboard once (where its owner lets it:\n\
+         \x20                                     bb-worker config --control); -o: a picture of the screen afterwards\n\
+         \x20   click X Y [right|middle] [double]   down|up|move X Y   scroll X Y [NOTCHES, up positive; -3]\n\
+         \x20   key KEY (enter, ctrl+s, alt+f4 ...)   type TEXT      X, Y: pixels of bb screenshot's picture\n\
          \n\
          bb init [--name NAME]                 make this folder a project\n\
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
@@ -143,6 +147,7 @@ fn main_cmd() -> i32 {
         "limits" => limits(rest),
         "top" => top(rest, json),
         "screenshot" | "screen" => screenshot(rest),
+        "input" => input(rest),
         "init" => init(rest),
         "relay" => relay_cmd(rest),
         "run" => run::run(rest, json),
@@ -465,6 +470,83 @@ fn screenshot(args: &[String]) -> CmdResult {
     ops::fetch_shot(&ctx, &shot, &file)?;
     let doc = j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("file", j::s(&file)), ("width", j::n(shot.width as u64)), ("height", j::n(shot.height as u64)), ("time", j::n(shot.time.max(0) as u64))]);
     Ok(Reply::ok(format!("\"{}\"'s screen ({} x {}): {}\n", w.name, shot.width, shot.height, file), doc))
+}
+
+fn input(args: &[String]) -> CmdResult {
+    let usage = "bb input WORKER STEP [-o FILE.png] -- STEP: click X Y [right|middle] [double], down|up|move X Y, scroll X Y [NOTCHES], key KEY, type TEXT";
+    // (by hand: a step may hold words like -3 that are no options)
+    let (mut pos, mut out_file, mut config): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
+    let mut it = args.iter();
+    let mut words_only = false;
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            _ if words_only => pos.push(a.clone()),
+            "--" => words_only = true,
+            "-o" | "--out" => out_file = Some(it.next().ok_or("-o takes a file")?.clone()),
+            "--config" => config = Some(it.next().ok_or("--config takes a folder")?.clone()),
+            "--json" => {}
+            _ => pos.push(a.clone()),
+        }
+    }
+    let ctx = Ctx::load(&conf::config_dir(config.as_deref()))?;
+    let name = pos.first().ok_or(usage)?;
+    let w = ctx.worker(name)?.clone();
+    let mut step = bb_main::live::parse_input(&pos[1..]).map_err(|e| format!("{}\n{}", e, usage))?;
+    let mut live = bb_main::live::Live::open(&ctx, &w, true)?;
+    let r = input_on(&mut live, &mut step, out_file.as_deref());
+    live.stop();
+    let (frame, file) = r?;
+    let mut doc = j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("input", step.to_json()), ("width", j::n(frame.width as u64)), ("height", j::n(frame.height as u64))]);
+    let mut text = format!("done on \"{}\": {}\n", w.name, pos[1..].join(" "));
+    if let Some(f) = file {
+        doc.insert("file", j::s(&f));
+        text.push_str(&format!("the screen afterwards ({} x {}): {}\n", frame.width, frame.height, f));
+    }
+    Ok(Reply::ok(text, doc))
+}
+
+/// one step in a live view: its first frame, the step, the frame after it (and its picture
+/// in `out_file`) -> that frame and the file
+fn input_on(live: &mut bb_main::live::Live, step: &mut bb_core::proto::Input, out_file: Option<&str>) -> Result<(bb_core::proto::LiveFrame, Option<String>), String> {
+    let name = live.worker.name.clone();
+    if !live.control {
+        return Err(format!("the owner of \"{}\" switched its mouse and keyboard off (there: bb-worker config --control yes)", name));
+    }
+    let frame = |live: &mut bb_main::live::Live, after: u64| -> Result<bb_core::proto::LiveFrame, String> {
+        let end = bb_core::util::tick_ms() + 60_000;
+        loop {
+            if let Some(f) = live.next(5)? {
+                if !f.error.is_empty() {
+                    return Err(format!("\"{}\" shows no picture of its screen: {}", name, f.error));
+                }
+                if f.inputs >= after {
+                    return Ok(f);
+                }
+            }
+            if bb_core::util::tick_ms() > end {
+                return Err(format!("\"{}\" sent no picture of its screen within a minute", name));
+            }
+        }
+    };
+    // the places are pixels of the picture the worker sends
+    let first = frame(live, 0)?;
+    (step.w, step.h) = (first.width, first.height);
+    live.orders().send(core::slice::from_ref(step))?;
+    let after = frame(live, first.inputs + 1)?;
+    if !after.input_error.is_empty() {
+        return Err(format!("the mouse and keyboard of \"{}\" did nothing: {}", name, after.input_error));
+    }
+    let file = match out_file {
+        Some(f) => {
+            let f = bb_core::util::abs_path(f);
+            if !bb_core::util::put_file(&f, &live.png()) {
+                return Err(format!("{} cannot be written", f));
+            }
+            Some(f)
+        }
+        None => None,
+    };
+    Ok((after, file))
 }
 
 fn unpair(args: &[String]) -> CmdResult {

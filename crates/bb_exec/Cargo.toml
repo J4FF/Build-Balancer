@@ -17,3 +17,8 @@ plat.workspace = true
 agent_core.workspace = true
 bb_core.workspace = true
 img_core.workspace = true
+
+# the system's picture of the screen, read for the live view
+[target.'cfg(not(windows))'.dependencies]
+img_png.workspace = true
+gfx.workspace = true

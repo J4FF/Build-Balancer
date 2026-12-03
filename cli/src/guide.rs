@@ -122,6 +122,11 @@ how busy processors, memory and graphics card are, and which programs take the m
 bb screenshot NAME [-o FILE.png] brings a picture of its screen here (a dialog a job waits
 for, an app it started): read the PNG file.  Where its owner switched that off (\"screenshots\":
 false in bb workers --json) there is none; the worker notes every picture in its log.
+bb input NAME STEP [-o FILE.png] uses its mouse or keyboard once -- to answer a dialog a
+job waits for, when your person asks for it: click X Y (pixels of the screenshot), scroll
+X Y -3, key enter, key ctrl+s, type TEXT; -o brings the screen afterwards.  Look before
+every click (bb screenshot), and click nothing your person did not ask for.  Where its
+owner switched that off (\"control\": false in bb workers --json) it is refused.
 
 Rules of thumb.
   - Look at bb workers before every batch: owners change what they lend, machines go offline.

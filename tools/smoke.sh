@@ -342,6 +342,58 @@ wait_for 30 no_shots >/dev/null || die "the worker did not say that it takes no 
 check "... none where its owner said no" 1 "$(grep -c "switched pictures of its screen off" "$work/shot.out")"
 check "... and no file then" no "$([ -f "$work/none.png" ] && echo yes || echo no)"
 "$bin/bb-worker$ext" config --data "$work/worker" --screenshots yes >/dev/null
+shots_again() { "$bb" workers --json | grep -q '"screenshots": true' && echo yes; }
+wait_for 30 shots_again >/dev/null || die "the worker did not say that it takes pictures of its screen again" "$work/worker.out"
+
+# The live view with the mouse and keyboard: one step and the screen after it -- or why not (a
+# test machine may have no screen; a Mac lets no program use them before its owner allowed
+# it).  The pointer goes to where it is already: whoever sits at this machine sees nothing move.
+here_pointer() {
+    if [ "$win" = 1 ]; then
+        cat >"$work/pointer.ps1" <<'PS'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class SmokePointer {
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+  public struct POINT { public int X; public int Y; }
+}
+"@
+[SmokePointer]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
+$p = New-Object SmokePointer+POINT
+[SmokePointer]::GetCursorPos([ref]$p) | Out-Null
+"{0} {1}" -f ($p.X - [SmokePointer]::GetSystemMetrics(76)), ($p.Y - [SmokePointer]::GetSystemMetrics(77))
+PS
+        powershell -NoProfile -ExecutionPolicy Bypass -File "$work/pointer.ps1" | tr -d '\r'
+    else
+        echo "10 10"
+    fi
+}
+pointer=$(here_pointer)
+# shellcheck disable=SC2086 # (x and y: two words)
+"$bb" input smoke-worker move $pointer -o "$work/after.png" >"$work/input.out" 2>&1
+if [ $? = 0 ]; then
+    check "bb input brings the screen after the step" PNG "$(head -c 4 "$work/after.png" | tail -c 3)"
+    # (only on a CI machine: at a desk someone may move the mouse meanwhile)
+    if [ "$win" = 1 ] && [ -n "${CI:-}" ]; then
+        check "... with the pointer where it was" "$pointer" "$(here_pointer)"
+    fi
+else
+    check "bb input says why the mouse and keyboard did nothing" 1 "$(grep -cE "did nothing|shows no picture" "$work/input.out")"
+fi
+rm -f "$work/after.png"
+check "... leaves no picture on the worker" 0 "$(ls "$work/worker/shots" 2>/dev/null | wc -l | tr -d ' ')"
+live_noted() { grep -q "watches this screen live" "$work/worker.out" && echo yes; }
+check "... and the worker notes the live view in its log" yes "$(wait_for 10 live_noted)"
+"$bin/bb-worker$ext" config --data "$work/worker" --control no >/dev/null
+no_control() { "$bb" workers --json | grep -q '"control": false' && echo yes; }
+wait_for 30 no_control >/dev/null || die "the worker did not say that its mouse and keyboard are off" "$work/worker.out"
+# shellcheck disable=SC2086
+"$bb" input smoke-worker move $pointer >"$work/input.out" 2>&1
+check "bb input is refused where the owner said no" 1 "$(grep -c "switched its mouse and keyboard off" "$work/input.out")"
+"$bin/bb-worker$ext" config --data "$work/worker" --control yes >/dev/null
 
 # the worker's machine as a task manager shows it: its load and the programs that take the
 # most -- a job's among them, told apart from everything else that runs there

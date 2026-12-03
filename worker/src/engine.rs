@@ -120,6 +120,10 @@ pub struct Worker {
     pub offer_reply: Mutex<(String, String)>,
     /// the last picture of the screen the main machine asked for (shot.rs)
     pub shot: Mutex<Shot>,
+    /// the live view of the screen the main machine has open (live.rs), and what wakes its
+    /// thread
+    pub live: Mutex<crate::live::View>,
+    pub live_wake: Condvar,
     /// the machine as a task manager shows it, as the load thread last saw it
     pub load: Mutex<Snapshot>,
     /// the graphics processors, and what each process takes of them (process id, percent),
@@ -338,6 +342,8 @@ impl Engine {
             relay_error: Mutex::new(String::new()),
             offer_reply: Mutex::new((String::new(), String::new())),
             shot: Mutex::new(Shot::default()),
+            live: Mutex::new(crate::live::View::default()),
+            live_wake: Condvar::new(),
             load: Mutex::new(Snapshot::default()),
             gpu: Mutex::new((Vec::new(), Vec::new())),
             auto: Mutex::new((0, 0)),
@@ -969,6 +975,7 @@ fn status(w: &Worker) -> WorkerStatus {
         offer_error,
         shots: !c.no_screenshots,
         shot: w.shot.lock().clone(),
+        control: !c.no_screenshots && !c.no_control,
         disk_used: workspaces.iter().map(|x| x.bytes).sum(),
         enforce_cpu: String::from(if s.cores.pinning() { "affinity" } else { "hint" }),
         enforce_ram: String::from("watchdog"),
@@ -1199,6 +1206,7 @@ fn order(w: &Arc<Worker>, v: &Value) {
                 plat::log_warn("worker", "no picture of the screen: no thread for it");
             }
         }
+        proto::ORDER_LIVE => crate::live::order(w, v),
         other => plat::log_warn("worker", &format!("an order of unknown kind \"{}\" was dropped (a newer main machine?)", other)),
     }
 }

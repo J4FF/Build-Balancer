@@ -13,6 +13,8 @@
 //   volumes()                         the drives files can be kept on, with their free space
 //   signals_default() / signals_restore(set)   Linux, macOS: the ending signals this process
 //                                     ignores, at their default for the moment a child starts
+//   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: input.rs
+//                                     runs xdotool or ydotool)
 //
 // The only file of Build Balancer with `unsafe`: Windows calls through raw-dylib imports (no
 // import libraries), Linux through the system calls of rt::os and the files of /proc, macOS
@@ -22,6 +24,27 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// One step of the mouse or the keyboard.  Places are pixels of the screen's picture as
+/// screen.rs takes it; input() maps them onto the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    /// the pointer to a place
+    Move { x: f64, y: f64 },
+    /// a button (0 left, 1 right, 2 middle) down or up at a place; `count`: its click in a row
+    Button { x: f64, y: f64, button: u8, down: bool, count: u32 },
+    /// the wheel at a place: 120 a notch, upwards and to the right positive
+    Wheel { x: f64, y: f64, dx: i32, dy: i32 },
+    /// a key (proto::KEYS, a letter, a digit) with modifiers held (MOD_* bits)
+    Key { key: String, mods: u8 },
+    /// text typed as it is
+    Text(String),
+}
+
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_SHIFT: u8 = 2;
+pub const MOD_ALT: u8 = 4;
+pub const MOD_SUPER: u8 = 8;
 
 /// a drive of this machine that files can be kept on
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -181,15 +204,16 @@ mod imp {
     /// A picture of all screens together (the virtual desktop), in its own pixels whatever
     /// the scaling -> width, height, the pixels as B, G, R, x from the top row down.
     pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
-        const SM_XVIRTUALSCREEN: i32 = 76;
-        const SRCCOPY_CAPTUREBLT: u32 = 0x00CC_0020 | 0x4000_0000;
-        let mut session = 0u32;
-        // SAFETY: values and a live u32.
-        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } != 0 && session == 0 {
+        if in_service_session() {
             return Err(String::from("it runs as a system service, which has no screen (the app, or bb-worker run in a terminal, has the one of whoever is logged in)"));
         }
-        // the screen's own pixels, not what a program unaware of the scaling is shown: for this
-        // thread while it takes the picture (Windows 10 1607 on; before it, as it is)
+        per_monitor(grab_screen)
+    }
+
+    /// the screen in its own pixels, not what a program unaware of the scaling is shown: `f`
+    /// runs on this thread aware of each screen's scaling (Windows 10 1607 on; before it, as
+    /// it is)
+    fn per_monitor<T>(f: impl FnOnce() -> T) -> T {
         type SetAwareness = unsafe extern "system" fn(isize) -> isize;
         let user32 = system_library("user32.dll", &USER32);
         // SAFETY: the name ends with NUL; a function of that name has this signature.
@@ -200,9 +224,27 @@ mod imp {
         // (-4: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         // SAFETY: a value the function knows.
         let before = set.map(|f| unsafe { f(-4) });
+        let r = f();
+        if let (Some(f), Some(b)) = (set, before) {
+            // SAFETY: the context this thread had.
+            unsafe { f(b) };
+        }
+        r
+    }
+
+    /// whether this process runs in session 0, the system services' (it has no screen)
+    fn in_service_session() -> bool {
+        let mut session = 0u32;
+        // SAFETY: values and a live u32.
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) != 0 && session == 0 }
+    }
+
+    fn grab_screen() -> Result<(u32, u32, Vec<u8>), String> {
+        const SM_XVIRTUALSCREEN: i32 = 76;
+        const SRCCOPY_CAPTUREBLT: u32 = 0x00CC_0020 | 0x4000_0000;
         // SAFETY: GDI handles made here are given back below, each once; the buffer is as long
         // as the rows GetDIBits is asked for.
-        let r = unsafe {
+        unsafe {
             let (x, y, w, h) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_XVIRTUALSCREEN + 1), GetSystemMetrics(SM_XVIRTUALSCREEN + 2), GetSystemMetrics(SM_XVIRTUALSCREEN + 3));
             if w <= 0 || h <= 0 {
                 Err(String::from("there is no screen"))
@@ -245,12 +287,210 @@ mod imp {
                 }
                 r
             }
-        };
-        if let (Some(f), Some(b)) = (set, before) {
-            // SAFETY: the context this thread had.
-            unsafe { f(b) };
         }
-        r
+    }
+
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn SendInput(count: u32, inputs: *const RawInput, size: i32) -> u32;
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+        fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
+    }
+
+    /// MOUSEINPUT
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        data: u32,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
+
+    /// KEYBDINPUT
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeyInput {
+        vk: u16,
+        scan: u16,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputData {
+        mi: MouseInput,
+        ki: KeyInput,
+    }
+
+    /// INPUT: the kind (0 mouse, 1 keyboard) and its record
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RawInput {
+        kind: u32,
+        u: InputData,
+    }
+
+    const MOUSE_WHEEL: u32 = 0x0800;
+    const MOUSE_HWHEEL: u32 = 0x1000;
+    const KEY_EXTENDED: u32 = 1;
+    const KEY_UP: u32 = 2;
+    const KEY_UNICODE: u32 = 4;
+
+    fn mouse(flags: u32, data: i32) -> RawInput {
+        RawInput { kind: 0, u: InputData { mi: MouseInput { dx: 0, dy: 0, data: data as u32, flags, time: 0, extra: 0 } } }
+    }
+
+    fn key(vk: u16, flags: u32) -> RawInput {
+        // (the scan code too: some programs look at it and not at the virtual key)
+        // SAFETY: values only.
+        let scan = if vk == 0 { 0 } else { (unsafe { MapVirtualKeyW(vk as u32, 0) }) as u16 };
+        RawInput { kind: 1, u: InputData { ki: KeyInput { vk, scan, flags, time: 0, extra: 0 } } }
+    }
+
+    fn unicode(unit: u16, up: bool) -> RawInput {
+        RawInput { kind: 1, u: InputData { ki: KeyInput { vk: 0, scan: unit, flags: KEY_UNICODE | if up { KEY_UP } else { 0 }, time: 0, extra: 0 } } }
+    }
+
+    /// a key's virtual key code, and whether it is one of the extended keys
+    fn vk(name: &str) -> Option<(u16, bool)> {
+        let b = name.as_bytes();
+        if b.len() == 1 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
+            return Some((b[0].to_ascii_uppercase() as u16, false));
+        }
+        if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=12).contains(n)) {
+            return Some((0x6F + n, false));
+        }
+        Some(match name {
+            "enter" => (0x0D, false),
+            "tab" => (0x09, false),
+            "escape" => (0x1B, false),
+            "backspace" => (0x08, false),
+            "space" => (0x20, false),
+            "delete" => (0x2E, true),
+            "insert" => (0x2D, true),
+            "up" => (0x26, true),
+            "down" => (0x28, true),
+            "left" => (0x25, true),
+            "right" => (0x27, true),
+            "home" => (0x24, true),
+            "end" => (0x23, true),
+            "pageup" => (0x21, true),
+            "pagedown" => (0x22, true),
+            "menu" => (0x5D, true),
+            _ => return None,
+        })
+    }
+
+    fn send(inputs: &[RawInput]) -> Result<(), String> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the records are INPUTs, as many as said.
+        let n = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), core::mem::size_of::<RawInput>() as i32) };
+        if n as usize == inputs.len() {
+            return Ok(());
+        }
+        // SAFETY: no arguments.
+        let err = unsafe { GetLastError() };
+        Err(format!("Windows took the mouse and keyboard only in part (system error {}): the lock screen, the prompt of the user account control and the windows of programs run as administrator take none from a program that is not", err))
+    }
+
+    /// Do what `acts` say with the mouse and the keyboard, places in the pixels of a picture
+    /// of `pic` (width, height) of all screens together (screen()).
+    pub fn input(acts: &[super::Act], pic: (u32, u32)) -> Result<(), String> {
+        use super::Act;
+        if in_service_session() {
+            return Err(String::from("it runs as a system service, which has no screen, mouse or keyboard (the app, or bb-worker run in a terminal, has the ones of whoever is logged in)"));
+        }
+        per_monitor(|| {
+            const SM_XVIRTUALSCREEN: i32 = 76;
+            // SAFETY: values only.
+            let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_XVIRTUALSCREEN + 1), GetSystemMetrics(SM_XVIRTUALSCREEN + 2), GetSystemMetrics(SM_XVIRTUALSCREEN + 3)) };
+            if vw <= 0 || vh <= 0 {
+                return Err(String::from("there is no screen"));
+            }
+            let (pw, ph) = (pic.0.max(1) as f64, pic.1.max(1) as f64);
+            let to = |x: f64, y: f64| -> Result<(), String> {
+                let sx = vx + ((x * vw as f64 / pw) as i32).clamp(0, vw - 1);
+                let sy = vy + ((y * vh as f64 / ph) as i32).clamp(0, vh - 1);
+                // SAFETY: values only.
+                if unsafe { SetCursorPos(sx, sy) } == 0 {
+                    // SAFETY: no arguments.
+                    return Err(format!("the pointer cannot be moved (system error {}): is the machine locked?", unsafe { GetLastError() }));
+                }
+                Ok(())
+            };
+            for a in acts {
+                match a {
+                    Act::Move { x, y } => to(*x, *y)?,
+                    Act::Button { x, y, button, down, .. } => {
+                        to(*x, *y)?;
+                        let flag = match (button, down) {
+                            (1, true) => 0x08,
+                            (1, false) => 0x10,
+                            (2, true) => 0x20,
+                            (2, false) => 0x40,
+                            (_, true) => 0x02,
+                            (_, false) => 0x04,
+                        };
+                        send(&[mouse(flag, 0)])?;
+                    }
+                    Act::Wheel { x, y, dx, dy } => {
+                        to(*x, *y)?;
+                        let mut ins = Vec::new();
+                        if *dy != 0 {
+                            ins.push(mouse(MOUSE_WHEEL, *dy));
+                        }
+                        if *dx != 0 {
+                            ins.push(mouse(MOUSE_HWHEEL, *dx));
+                        }
+                        send(&ins)?;
+                    }
+                    Act::Key { key: name, mods } => {
+                        let (code, ext) = vk(name).ok_or_else(|| format!("no such key: {}", name))?;
+                        let held: Vec<(u16, bool)> = [(super::MOD_CTRL, 0x11, false), (super::MOD_SHIFT, 0x10, false), (super::MOD_ALT, 0x12, false), (super::MOD_SUPER, 0x5B, true)]
+                            .iter()
+                            .filter(|m| mods & m.0 != 0)
+                            .map(|m| (m.1, m.2))
+                            .collect();
+                        let ext_flag = |e: bool| if e { KEY_EXTENDED } else { 0 };
+                        let mut ins: Vec<RawInput> = held.iter().map(|&(v, e)| key(v, ext_flag(e))).collect();
+                        ins.push(key(code, ext_flag(ext)));
+                        ins.push(key(code, ext_flag(ext) | KEY_UP));
+                        ins.extend(held.iter().rev().map(|&(v, e)| key(v, ext_flag(e) | KEY_UP)));
+                        send(&ins)?;
+                    }
+                    Act::Text(text) => {
+                        let mut ins = Vec::new();
+                        for c in text.chars() {
+                            match c {
+                                '\r' => {}
+                                // (most programs take a new line and a tab only as the keys)
+                                '\n' | '\t' => {
+                                    let v = if c == '\n' { 0x0D } else { 0x09 };
+                                    ins.push(key(v, 0));
+                                    ins.push(key(v, KEY_UP));
+                                }
+                                _ => {
+                                    let mut buf = [0u16; 2];
+                                    for &u in c.encode_utf16(&mut buf).iter() {
+                                        ins.push(unicode(u, false));
+                                        ins.push(unicode(u, true));
+                                    }
+                                }
+                            }
+                        }
+                        send(&ins)?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// a value of type T at `off` bytes behind `p`, wherever that lies
@@ -957,6 +1197,220 @@ mod imp {
         let r = unsafe { proc_pidinfo(pid as c_int, PROC_PIDTASKINFO, 0, info.as_mut_ptr() as *mut c_void, TASKINFO_SIZE as c_int) };
         if r as usize == TASKINFO_SIZE { info[1] } else { 0 }
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgSize {
+        w: f64,
+        h: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CgRect;
+        fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, at: CgPoint, button: u32) -> *mut c_void;
+        fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
+        fn CGEventKeyboardSetUnicodeString(ev: *mut c_void, len: usize, s: *const u16);
+        fn CGEventSetFlags(ev: *mut c_void, flags: u64);
+        fn CGEventSetIntegerValueField(ev: *mut c_void, field: u32, value: i64);
+        fn CGEventPost(tap: u32, ev: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(p: *const c_void);
+        fn CFDictionaryCreate(alloc: *const c_void, keys: *const *const c_void, values: *const *const c_void, n: isize, kcb: *const c_void, vcb: *const c_void) -> *const c_void;
+        static kCFBooleanTrue: *const c_void;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+    }
+
+    /// the mouse buttons held (bit 0 left, 1 right, 2 middle): a move with one held is a drag
+    static HELD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    /// the system was asked once to let this program use the mouse and keyboard
+    static ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// Whether this program may send the mouse and keyboard ("Accessibility" in Privacy &
+    /// Security).  The first time it may not, the system asks whoever sits there.
+    fn trusted() -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        // SAFETY: the constants the frameworks export; the dictionary lives until it is released.
+        unsafe {
+            if ASKED.swap(true, Relaxed) {
+                return AXIsProcessTrustedWithOptions(core::ptr::null());
+            }
+            let (k, v) = (kAXTrustedCheckOptionPrompt, kCFBooleanTrue);
+            let d = CFDictionaryCreate(core::ptr::null(), &k, &v, 1, core::ptr::null(), core::ptr::null());
+            let t = AXIsProcessTrustedWithOptions(d);
+            if !d.is_null() {
+                CFRelease(d);
+            }
+            t
+        }
+    }
+
+    /// send an event made by one of the CGEventCreate functions, and let it go
+    fn post(ev: *mut c_void) -> Result<(), String> {
+        if ev.is_null() {
+            return Err(String::from("the system made no event"));
+        }
+        // SAFETY: an event of ours, released once.
+        unsafe {
+            CGEventPost(0, ev);
+            CFRelease(ev);
+        }
+        Ok(())
+    }
+
+    /// a key's virtual key code (US layout's places)
+    fn keycode(name: &str) -> Option<u16> {
+        const LETTERS: [u16; 26] = [
+            0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E, 0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06,
+        ];
+        const DIGITS: [u16; 10] = [0x1D, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19];
+        const FKEYS: [u16; 12] = [0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F];
+        let b = name.as_bytes();
+        if b.len() == 1 && b[0].is_ascii_lowercase() {
+            return Some(LETTERS[(b[0] - b'a') as usize]);
+        }
+        if b.len() == 1 && b[0].is_ascii_digit() {
+            return Some(DIGITS[(b[0] - b'0') as usize]);
+        }
+        if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=12).contains(n)) {
+            return Some(FKEYS[n - 1]);
+        }
+        Some(match name {
+            "enter" => 0x24,
+            "tab" => 0x30,
+            "space" => 0x31,
+            "backspace" => 0x33,
+            "escape" => 0x35,
+            "delete" => 0x75,
+            "insert" => 0x72,
+            "home" => 0x73,
+            "end" => 0x77,
+            "pageup" => 0x74,
+            "pagedown" => 0x79,
+            "left" => 0x7B,
+            "right" => 0x7C,
+            "down" => 0x7D,
+            "up" => 0x7E,
+            "menu" => 0x6E,
+            _ => return None,
+        })
+    }
+
+    /// Do what `acts` say with the mouse and the keyboard, places in the pixels of a picture
+    /// of `pic` (width, height) of the main screen (what screencapture takes).
+    pub fn input(acts: &[super::Act], pic: (u32, u32)) -> Result<(), String> {
+        use super::Act;
+        use core::sync::atomic::Ordering::Relaxed;
+        if !trusted() {
+            return Err(String::from("the worker needs the right \"Accessibility\" to use the mouse and keyboard (System Settings, Privacy & Security): the system asked whoever sits there"));
+        }
+        // SAFETY: values only.
+        let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let (pw, ph) = (pic.0.max(1) as f64, pic.1.max(1) as f64);
+        let at = |x: f64, y: f64| CgPoint { x: b.origin.x + (x * b.size.w / pw).clamp(0.0, b.size.w - 1.0), y: b.origin.y + (y * b.size.h / ph).clamp(0.0, b.size.h - 1.0) };
+        let null = core::ptr::null();
+        for a in acts {
+            match a {
+                Act::Move { x, y } => {
+                    // (with a button held: a drag of that button)
+                    let held = HELD.load(Relaxed);
+                    let (kind, button) = if held & 1 != 0 { (6, 0) } else if held & 2 != 0 { (7, 1) } else if held & 4 != 0 { (27, 2) } else { (5, 0) };
+                    // SAFETY: values only; the event goes to post.
+                    post(unsafe { CGEventCreateMouseEvent(null, kind, at(*x, *y), button) })?;
+                }
+                Act::Button { x, y, button, down, count } => {
+                    let kind = match (button, down) {
+                        (1, true) => 3,
+                        (1, false) => 4,
+                        (2, true) => 25,
+                        (2, false) => 26,
+                        (_, true) => 1,
+                        (_, false) => 2,
+                    };
+                    let bit = 1u8 << (*button).min(2);
+                    if *down {
+                        HELD.fetch_or(bit, Relaxed);
+                    } else {
+                        HELD.fetch_and(!bit, Relaxed);
+                    }
+                    // SAFETY: values only; the event goes to post.
+                    let ev = unsafe { CGEventCreateMouseEvent(null, kind, at(*x, *y), (*button).min(2) as u32) };
+                    if !ev.is_null() {
+                        // (kCGMouseEventClickState: a Mac counts no clicks of events it is sent)
+                        // SAFETY: a live event.
+                        unsafe { CGEventSetIntegerValueField(ev, 1, (*count).max(1) as i64) };
+                    }
+                    post(ev)?;
+                }
+                Act::Wheel { x, y, dx, dy } => {
+                    // SAFETY: values only; the event goes to post.
+                    post(unsafe { CGEventCreateMouseEvent(null, 5, at(*x, *y), 0) })?;
+                    let lines = |v: i32| if v == 0 { 0 } else if v.abs() < 120 { v.signum() } else { v / 120 };
+                    // (units: lines; the second wheel is the horizontal one, positive to the left)
+                    // SAFETY: values only; the event goes to post.
+                    post(unsafe { CGEventCreateScrollWheelEvent2(null, 1, 2, lines(*dy), -lines(*dx), 0) })?;
+                }
+                Act::Key { key, mods } => {
+                    let code = keycode(key).ok_or_else(|| alloc::format!("no such key: {}", key))?;
+                    let mut flags = 0u64;
+                    for (m, f) in [(super::MOD_SHIFT, 0x0002_0000u64), (super::MOD_CTRL, 0x0004_0000), (super::MOD_ALT, 0x0008_0000), (super::MOD_SUPER, 0x0010_0000)] {
+                        if mods & m != 0 {
+                            flags |= f;
+                        }
+                    }
+                    for down in [true, false] {
+                        // SAFETY: values only; the event goes to post.
+                        let ev = unsafe { CGEventCreateKeyboardEvent(null, code, down) };
+                        if !ev.is_null() {
+                            // SAFETY: a live event.
+                            unsafe { CGEventSetFlags(ev, flags) };
+                        }
+                        post(ev)?;
+                    }
+                }
+                Act::Text(text) => {
+                    let units: Vec<u16> = text.replace('\r', "").encode_utf16().collect();
+                    // (an event carries 20 characters at most)
+                    for part in units.chunks(20) {
+                        for down in [true, false] {
+                            // SAFETY: values only; the event goes to post.
+                            let ev = unsafe { CGEventCreateKeyboardEvent(null, 0, down) };
+                            if !ev.is_null() {
+                                // SAFETY: a live event, and `part` as long as said.
+                                unsafe { CGEventKeyboardSetUnicodeString(ev, part.len(), part.as_ptr()) };
+                            }
+                            post(ev)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1382,6 +1836,19 @@ pub fn landlock(folders: &[String]) -> Result<u32, String> {
 #[cfg(windows)]
 pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
     imp::screen()
+}
+
+/// Do what `acts` say with this machine's mouse and keyboard, places in the pixels of a
+/// picture of `pic` (width, height) as screen.rs takes it (Windows, macOS; Linux has its tools
+/// in input.rs).
+pub fn input(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    return imp::input(acts, pic);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (acts, pic);
+        Err(String::from("the mouse and keyboard are not used from here on this system"))
+    }
 }
 
 /// End every process of a process group at once (Linux, macOS: a job's process is the leader
