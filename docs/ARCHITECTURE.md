@@ -495,7 +495,8 @@ dropped fails with a message that says so, and sending the project again repairs
 - **A picture of the screen** (`worker/src/shot.rs`, `bb_exec::screen`). The order
   `screenshot` names an id. The worker takes the picture on a thread of its own, one at a
   time (Windows: GDI over all screens, written as PNG by the worker itself; macOS:
-  `screencapture`; Linux: the first screenshot program there is), puts it into
+  `screencapture`; Linux: the desktop's own way, below, or else the first screenshot
+  program there is), puts it into
   `<data>/shots/screen.png`, uploads it as a tree of that one file -- sealed with the data
   key, as a job's outputs are -- deletes the file, and names the tree in its status
   (`shot`: id, time, width, height, or the error). The main machine (`ops::take_shot`)
@@ -508,9 +509,10 @@ dropped fails with a message that says so, and sending the project again repairs
   order `screen.live` names a session, the last frame the main machine has (`seen`), the
   steps of the mouse and keyboard (`Input`) and `stop`. One view at a time on a thread of its
   own: it takes the steps first (Windows: SendInput; macOS: CoreGraphics events, after the
-  "Accessibility" right; Linux: `xdotool` or `ydotool`), then looks at the screen every 100
-  ms while something happens there (300 ms on macOS and Linux, where a system program takes
-  the picture; less often when nothing has for 3 s), compares it in tiles of 256 × 256
+  "Accessibility" right; Linux: the desktop's own way, below), then looks at the screen
+  every 100 ms while something happens there (300 ms where a system program takes each
+  picture: macOS, a Linux tool; less often when nothing has for 3 s), compares it in tiles
+  of 256 × 256
   pixels, uploads the changed ones as blobs sealed with the data key and sends a `LiveFrame`
   -- its size, the ids of all tiles, how many steps it has taken and what failed -- into the
   main machine's channel `<main>/live/<worker>/in`. It runs at most two frames ahead of
@@ -526,6 +528,25 @@ dropped fails with a message that says so, and sending the project again repairs
   beforehand (`control`); `no_screenshots` ends the view. A worker before 0.1.11 is not sent
   the order. Every view is noted in the worker's log: its start, its end with the number of
   pictures and steps, and the steps it refused.
+- **The screen of a Linux desktop** (`bb_exec::desk`). No program has to be installed for
+  the pictures or the mouse and keyboard: the worker speaks what the desktop offers itself,
+  each protocol written out by hand (the programs link no C library, so neither libdbus nor
+  libpipewire): the session bus (`dbus.rs`), PipeWire's native protocol (`pw.rs`), the
+  Wayland wire format (`wl.rs`), the X protocol (`x11.rs`). GNOME on Wayland: Mutter's
+  RemoteDesktop with a ScreenCast of the main monitor (`gnome.rs`), its pictures taken by a
+  PipeWire node of the worker's own with one video input in shared memory, linked to
+  Mutter's stream, and the steps sent as its `Notify*` calls; the sign for a shared screen
+  shows in GNOME's top bar while the session lasts, and its "Stop" ends the view (no new
+  session until the next one). KDE on Wayland: KWin's `ScreenShot2` (`CaptureWorkspace`, or
+  `CaptureArea` of all screens on Plasma 5.27) and `org_kde_kwin_fake_input` (`kde.rs`),
+  both allowed by a desktop file the worker writes for its own program
+  (`~/.local/share/applications/buildbalancer-remote-<program>.desktop`, removed by
+  `leave --purge`). X11: `GetImage` of the root window and XTEST, with the cookie of
+  `$XAUTHORITY` (`x11.rs`). One session at a time, held for a live view and ended with it
+  (`screen::release`); a single picture makes one for itself. Other Wayland compositors
+  (sway, Hyprland) have none of these: there the tools are used as before (`grim`,
+  `ydotool`). `tools/desk-test.sh` tries all three in the CI against desktops that run
+  without a screen (Xvfb, Mutter, KWin), with the worker's PATH empty.
 
 ## Built on JFLib
 
@@ -539,8 +560,10 @@ desktop app adds `jflib-ui` (an immediate-mode UI that draws itself; no toolkit 
 system is linked) and the style `jflib-style-netlab`. Its texts are German in the source
 and English through `gui/locales/ui.tsv`, the way JFLib's own apps do it.
 
-The one place with `unsafe` is `crates/bb_exec/src/sys.rs`: the handful of system calls for
+The places with `unsafe` are `crates/bb_exec/src/sys.rs`: the handful of system calls for
 processor affinity, priority, free memory and the process list that `plat` has no use for,
 and for the screen and its mouse and keyboard (Windows: kernel32, ntdll, user32 and gdi32;
 Linux: system calls and `/proc`; macOS: libSystem, CoreGraphics, CoreFoundation and
-ApplicationServices).
+ApplicationServices) -- and `crates/bb_exec/src/desk/unix.rs`, the Linux system calls of the
+desktop's own ways (Unix sockets with descriptors passed along, `poll`, `mmap` of shared
+memory, eventfd).

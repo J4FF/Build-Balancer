@@ -12,10 +12,13 @@
 //   macOS    screencapture.  The program needs the right "Screen Recording" (System Settings,
 //            Privacy & Security): without it the system shows the desktop's background only,
 //            and asks whoever sits there once.
-//   Linux    the first of grim (Wayland, wlroots), gnome-screenshot, spectacle (KDE),
-//            xfce4-screenshooter, import (ImageMagick), scrot that is there and answers -- on
-//            the display this program was started in (DISPLAY, WAYLAND_DISPLAY: the app in
-//            the background has it, a service or a session over ssh has none).
+//   Linux    what the desktop has itself (desk/): GNOME's remote desktop on Wayland, KWin's
+//            ScreenShot2 on KDE, the X protocol on X11 desktops -- on the display this program
+//            was started in (DISPLAY, WAYLAND_DISPLAY: the app in the background has it, a
+//            service or a session over ssh has none).  Other Wayland compositors: the first of
+//            grim, gnome-screenshot, spectacle, xfce4-screenshooter, import, scrot that is there.
+//   release()  the desktop's session of the live view ends (Linux: GNOME's sharing sign goes)
+//   quick()    whether pictures come quickly here (not one system program run for each)
 
 use alloc::format;
 use alloc::string::String;
@@ -29,6 +32,18 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Take a picture of the screen and write it to `path` (PNG) -> its width and height.
 pub fn capture(path: &str) -> Result<(u32, u32), String> {
     plat::delete(path);
+    #[cfg(target_os = "linux")]
+    {
+        // (a session of a live view stays; one made for this picture only goes again)
+        let held = crate::desk::held();
+        if let Some(g) = crate::desk::grab() {
+            if !held {
+                crate::desk::release();
+            }
+            let g = g?;
+            return if bb_core::util::put_file(path, &png(g.width, g.height, &g.px)) { Ok((g.width, g.height)) } else { Err(format!("{} cannot be written", path)) };
+        }
+    }
     take(path)?;
     let bytes = plat::read_file(path).ok_or("the picture was not written")?;
     png_size(&bytes).ok_or_else(|| {
@@ -101,6 +116,22 @@ fn take(path: &str) -> Result<(), String> {
     }
 }
 
+/// The live view is over: the desktop's session for it ends (Linux; elsewhere there is none).
+pub fn release() {
+    #[cfg(target_os = "linux")]
+    crate::desk::release();
+}
+
+/// Whether pictures of the screen come quickly here: Windows; Linux while the desktop's own
+/// session is held (no program is run for each picture, as on macOS or with the tools).
+pub fn quick() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::desk::held();
+    #[cfg(not(target_os = "linux"))]
+    cfg!(windows)
+}
+
+/// a Wayland compositor without a way of its own (desk/): the system's tools
 #[cfg(target_os = "linux")]
 fn take(path: &str) -> Result<(), String> {
     let wayland = plat::env("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
@@ -133,7 +164,7 @@ fn take(path: &str) -> Result<(), String> {
     }
     if tried.is_empty() {
         return Err(String::from(if wayland {
-            "no program for pictures of the screen is installed: grim (sway, Hyprland), gnome-screenshot (GNOME) or spectacle (KDE)"
+            "this desktop has no way of its own for pictures of the screen, and no program for them is installed: grim (sway, Hyprland), for example"
         } else {
             "no program for pictures of the screen is installed: for example scrot, or ImageMagick's import"
         }));
@@ -156,13 +187,17 @@ pub struct Grab {
 }
 
 /// Take a picture of the screen into memory.  `scratch`: a file the system's tool writes
-/// first (macOS, Linux), gone again afterwards.
+/// first (macOS, Linux without a way of its own), gone again afterwards.
 pub fn grab(scratch: &str) -> Result<Grab, String> {
     #[cfg(windows)]
     {
         let _ = scratch;
         let (width, height, px) = crate::sys::screen()?;
         Ok(Grab { width, height, px })
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(g) = crate::desk::grab() {
+        return g;
     }
     #[cfg(not(windows))]
     {

@@ -75,6 +75,18 @@ jobs:
         env:
           BB_DEB_TEST: 1
         run: sh tools/deb-test.sh target/${{ matrix.target }}/debug
+      # the screen and its mouse and keyboard through the desktop's own ways, with no program
+      # for them installed: X11 (Xvfb), GNOME (Mutter) and KDE (KWin) started without a screen
+      # -- what is installed here is for the desktops and the checks, the worker sees none of it
+      - name: The desktops' own screen, mouse and keyboard
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        env:
+          BB_DESK_TEST: 1
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends xvfb xauth xdotool x11-utils dbus pipewire wireplumber mutter kwin-wayland libgl1-mesa-dri libegl-mesa0 adwaita-icon-theme breeze-cursor-theme >/dev/null
+          sh tools/desk-test.sh target/${{ matrix.target }}/debug
       - name: The desktop app's pages
         timeout-minutes: 5
         run: |

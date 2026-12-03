@@ -11,10 +11,11 @@
 //            nothing from a program that is not; a system service has no screen.
 //   macOS    Quartz events (sys.rs).  The program needs the right "Accessibility" (System
 //            Settings, Privacy & Security), which the system asks whoever sits there for once.
-//   Linux    xdotool (X11), ydotool (Wayland; its service ydotoold has to run, and the pointer
-//            lands where it should only with the display at 100 % and no pointer acceleration:
-//            ydotool moves it from the top left corner by relative steps) -- on the display
-//            this program was started in, as screen.rs's tools.
+//   Linux    what the desktop has itself (desk/): GNOME's remote desktop on Wayland, KWin's
+//            fake input on KDE, XTEST on X11 desktops -- on the display this program was
+//            started in, as screen.rs.  Other Wayland compositors: ydotool (its service
+//            ydotoold has to run, and the pointer lands where it should only with the display
+//            at 100 % and no pointer acceleration: ydotool moves it by relative steps).
 
 use alloc::format;
 use alloc::string::String;
@@ -105,7 +106,10 @@ pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let _ = pic;
-        linux::send(acts)
+        match crate::desk::input(acts) {
+            Some(r) => r,
+            None => linux::send(acts),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     crate::sys::input(acts, pic)
@@ -126,14 +130,15 @@ mod linux {
             return Err(String::from("this worker has no display (DISPLAY, WAYLAND_DISPLAY): it runs as a service or was started over ssh -- the app in the background has the screen of whoever is logged in"));
         }
         let has = |tool: &str| plat::process::find(tool).is_some();
-        // (on Wayland xdotool only reaches the windows of X11 programs: ydotool first)
+        // (on Wayland xdotool only reaches the windows of X11 programs: ydotool first; X11
+        // desktops have their way of their own, desk/x11.rs, before)
         let tool = if wayland && has("ydotool") {
             "ydotool"
         } else if x11 && has("xdotool") {
             "xdotool"
         } else {
             return Err(String::from(if wayland {
-                "no program for the mouse and keyboard is installed: ydotool (its service ydotoold has to run)"
+                "this desktop has no way of its own for the mouse and keyboard from elsewhere, and no program for them is installed: ydotool (its service ydotoold has to run)"
             } else {
                 "no program for the mouse and keyboard is installed: xdotool"
             }));
