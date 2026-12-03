@@ -267,7 +267,7 @@ pub fn purge(dir: &str) -> Result<(), String> {
         // (the pairing stays: it names the drives, and a second try finds what is left)
         return Err(format!("not everything could be removed (a file is open in another program): {}", left.join(", ")));
     }
-    for file in ["worker.json", "state.json", "worker.lock"] {
+    for file in ["worker.json", "state.json", "worker.lock", config::LOCK_FILE] {
         let p = plat::fs::join(dir, file);
         if plat::file_exists(&p) != 0 && !plat::delete(&p) {
             left.push(p);

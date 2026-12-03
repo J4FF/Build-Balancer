@@ -1226,7 +1226,9 @@ fn set_offer(w: &Worker, change: &OfferChange) {
     }
     let result = (|| -> Result<Config, String> {
         // the settings as they are on disk: changed here a moment ago (the app, bb-worker
-        // config), they are what the change goes onto
+        // config), they are what the change goes onto -- and none of those writes it until
+        // this one is written (config::lock)
+        let _lock = config::lock(&w.dir)?;
         let mut c = config::load(&w.dir).ok_or("worker.json cannot be read")?;
         if c.offer_locked {
             return Err(String::from("only this machine sets what it lends (its owner can allow it: in the app, or bb-worker config --main-may-set yes)"));

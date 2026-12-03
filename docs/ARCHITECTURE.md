@@ -479,7 +479,9 @@ dropped fails with a message that says so, and sending the project again repairs
 - **Set from the main machine.** The order `offer.set` carries an `OfferChange`: what is
   to be lent from now on, each value written as `bb-worker config` takes it ("8", "50%",
   "16G", "E:/=off"; "" leaves it as it is), so a share is resolved on the machine it is a
-  share of. The worker reads worker.json as it is on disk, runs the change through the same
+  share of. The worker reads worker.json as it is on disk -- holding `worker.json.lock`, as
+  `bb-worker config` and the app's page do from reading to writing, so that no change of the
+  owner's is lost in between (`config::lock`) --, runs the change through the same
   `config::apply_options` as its command line (`config::change_options`: processors,
   memory, disk, drives, jobs at once, priority -- not `leave_running`, the name, or the
   switch itself), writes the file, takes it over at once and puts the change's id and, when
@@ -514,7 +516,12 @@ dropped fails with a message that says so, and sending the project again repairs
   main machine's channel `<main>/live/<worker>/in`. It runs at most two frames ahead of
   `seen` and ends 20 s after the last order, so a main machine that vanished costs nothing
   for long. The main machine fetches only the tiles it does not have and answers every frame
-  (and every 8 s) with an order. `Config::no_control` (`--control no`, the switch in the app)
+  (and every 8 s) with an order; a frame whose tiles did not all come is read again. Every
+  frame names its view's `run`, a random number the worker draws when the view starts, and
+  an order's steps are used only when it names that run: an order read again after the
+  worker started anew uses nothing twice. The steps go one by one while the view is held, so
+  none follows a stop the worker took, and a button the view holds down is let go at its
+  end. `Config::no_control` (`--control no`, the switch in the app)
   has the worker refuse the steps and still show the screen, and its status says so
   beforehand (`control`); `no_screenshots` ends the view. A worker before 0.1.11 is not sent
   the order. Every view is noted in the worker's log: its start, its end with the number of

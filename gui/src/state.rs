@@ -271,6 +271,8 @@ pub struct Gui {
     pub remote_next: Outcome<(bb_main::live::Live, Option<proto::LiveFrame>, Option<gfx::Surface>)>,
     pub remote_send: Outcome<(bb_main::live::LiveOrders, String)>,
     pub remote_stops: Vec<Task<Result<(), String>>>,
+    /// views that were opening when the window went to another machine
+    pub remote_displaced: Vec<Task<Result<bb_main::live::Live, String>>>,
 
     pub jobs: Vec<JobRec>,
     jobs_task: Outcome<(Vec<JobRec>, String)>,
@@ -366,6 +368,7 @@ impl Gui {
             remote_next: None,
             remote_send: None,
             remote_stops: Vec::new(),
+            remote_displaced: Vec::new(),
             jobs: Vec::new(),
             jobs_task: None,
             job_sel: String::new(),
@@ -708,7 +711,8 @@ impl Gui {
         let Some(c) = self.wcfg.as_mut() else { return };
         // a drive that was switched off and holds nothing any more is forgotten
         cleanup::forget_given_up(c);
-        if let Err(e) = config::save(&self.worker_dir, c) {
+        // (never in the middle of the running worker's own change: config::lock)
+        if let Err(e) = config::lock(&self.worker_dir).and_then(|_held| config::save(&self.worker_dir, c)) {
             ui.toast(IB_ERROR, t("Nicht gespeichert"), &e, 0);
             return;
         }
@@ -1497,7 +1501,6 @@ impl Gui {
     }
 }
 
-/// the result of a task that finished (the slot is free again)
 /// the demo's picture of a worker's screen: a desktop with a terminal and a window, drawn
 /// here (nothing of the machine the README's pictures are taken on)
 pub fn demo_screen() -> gfx::Surface {
@@ -1548,6 +1551,7 @@ fn fill(sf: &mut gfx::Surface, r: [i32; 4], rgb: u32) {
     }
 }
 
+/// the result of a task that finished (the slot is free again)
 pub(crate) fn done<T>(slot: &mut Outcome<T>) -> Option<Result<T, String>> {
     if !slot.as_ref().is_some_and(|t| t.is_done()) {
         return None;

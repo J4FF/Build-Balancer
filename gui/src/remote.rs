@@ -9,13 +9,17 @@
 // view at the worker.  Where its owner switched the mouse and keyboard off, the window only
 // shows the screen.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::Ordering::SeqCst;
 
-use bb_core::proto::{Input, LiveFrame};
-use bb_core::util::now;
+use bb_core::proto::{self, Input, LiveFrame};
+use bb_core::util::{now, tick_ms};
 use bb_main::conf::{Ctx, PairedWorker};
 use bb_main::live::{Live, LiveOrders};
 use plat::task::spawn_blocking;
@@ -34,6 +38,8 @@ const DOUBLE_PX: i32 = 4;
 const DRAG_MS: u64 = 60;
 /// text typed this soon after the last shows as one (ms)
 const TYPED_MS: u64 = 2000;
+/// how long the app waits, when it closes, for the worker to be told that the view ends (ms)
+const END_MS: u64 = 2000;
 
 /// the view the window shows
 pub struct Remote {
@@ -100,23 +106,46 @@ impl Remote {
         }
     }
 
-    /// end the view at the worker at once (the app closes)
+    /// End the view at the worker (the app closes): on a thread of its own, waited for
+    /// END_MS at most -- a relay that does not answer keeps the app open no longer (the
+    /// worker ends the view by itself LIVE_SECS after the last order).
     pub fn end_now(self) {
-        if let Some(o) = self.orders {
+        let Some(o) = self.orders else { return };
+        let gone = Arc::new(AtomicBool::new(false));
+        let flag = gone.clone();
+        let task = Box::new(move || {
             let _ = o.stop();
+            flag.store(true, SeqCst);
+        });
+        if plat::thread_spawn(0, task).is_none() {
+            return;
+        }
+        let end = tick_ms() + END_MS;
+        while !gone.load(SeqCst) && tick_ms() < end {
+            plat::sleep_ms(20);
         }
     }
 
-    fn push(&mut self, e: Input, said: String) {
-        // (text typed in a row goes as one step, while the one before still waits)
-        let room = self.queue.len() < QUEUE_MAX;
-        match self.queue.last_mut() {
-            Some(last) if last.kind == "text" && e.kind == "text" => last.text.push_str(&e.text),
-            _ if room => self.queue.push(e),
-            _ => {}
-        }
+    /// Queue a step -> whether it is queued.  Text typed in a row goes as one step while the
+    /// one before still waits (proto::INPUT_TEXT_MAX characters at most: what a worker takes),
+    /// and a release finds room where nothing else does -- one for each button -- so that no
+    /// press is left held at the worker.
+    fn push(&mut self, e: Input, said: String) -> bool {
+        let room = self.queue.len() < QUEUE_MAX || (e.kind == "up" && self.queue.len() < QUEUE_MAX + 3);
+        let queued = match self.queue.last_mut() {
+            Some(last) if last.kind == "text" && e.kind == "text" && last.text.chars().count() + e.text.chars().count() <= proto::INPUT_TEXT_MAX => {
+                last.text.push_str(&e.text);
+                true
+            }
+            _ if room => {
+                self.queue.push(e);
+                true
+            }
+            _ => false,
+        };
         self.last = said;
         self.pushed = true;
+        queued
     }
 }
 
@@ -161,6 +190,10 @@ impl Gui {
             return;
         }
         self.remote = Some(r);
+        // (one that still opens for another machine is ended once it is there: poll_remote)
+        if let Some(t) = self.remote_open.take() {
+            self.remote_displaced.push(t);
+        }
         let (dir, worker) = (self.main_dir.clone(), worker.clone());
         self.remote_open = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
@@ -183,6 +216,17 @@ impl Gui {
         self.remote_stops.retain(|t| !t.is_done());
         if self.remote.as_ref().is_some_and(|r| r.open.get() == 0) {
             self.close_remote(ui);
+        }
+        // views that were still opening when another took their place: ended once there
+        let mut i = 0;
+        while i < self.remote_displaced.len() {
+            if !self.remote_displaced[i].is_done() {
+                i += 1;
+                continue;
+            }
+            if let Some(Ok(live)) = self.remote_displaced.swap_remove(i).take() {
+                self.stop_live(ui, live);
+            }
         }
         if let Some(r) = done(&mut self.remote_open) {
             match r {
@@ -500,14 +544,16 @@ fn take_input(ui: &mut Ui, r: &mut Remote, sf: &gfx::Surface, area: [i32; 4], ev
             let count = if t_now - pt < DOUBLE_MS && ob == button && (px - ox).abs() <= DOUBLE_PX && (py - oy).abs() <= DOUBLE_PX { (oc + 1).min(3) } else { 1 };
             r.press = (t_now, px, py, String::from(button), count);
             r.drag = (t_now, px, py);
-            r.down |= bit;
             let (sx, sy) = (format!("{}", px), format!("{}", py));
             let said = match count {
                 2 => tf("Doppelklick bei {}, {}", &[&sx, &sy]),
                 3 => tf("Dreifachklick bei {}, {}", &[&sx, &sy]),
                 _ => tf("{} bei {}, {}", &[name, &sx, &sy]),
             };
-            r.push(Input { button: String::from(button), count, ..at("down") }, said);
+            // (held there only when the press goes: its release follows then)
+            if r.push(Input { button: String::from(button), count, ..at("down") }, said) {
+                r.down |= bit;
+            }
         }
         if released & bit != 0 && r.down & bit != 0 {
             r.down &= !bit;

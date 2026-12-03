@@ -1351,12 +1351,6 @@ mod imp {
                         (_, true) => 1,
                         (_, false) => 2,
                     };
-                    let bit = 1u8 << (*button).min(2);
-                    if *down {
-                        HELD.fetch_or(bit, Relaxed);
-                    } else {
-                        HELD.fetch_and(!bit, Relaxed);
-                    }
                     // SAFETY: values only; the event goes to post.
                     let ev = unsafe { CGEventCreateMouseEvent(null, kind, at(*x, *y), (*button).min(2) as u32) };
                     if !ev.is_null() {
@@ -1365,6 +1359,13 @@ mod imp {
                         unsafe { CGEventSetIntegerValueField(ev, 1, (*count).max(1) as i64) };
                     }
                     post(ev)?;
+                    // (held only once the press went out, free only once the release did)
+                    let bit = 1u8 << (*button).min(2);
+                    if *down {
+                        HELD.fetch_or(bit, Relaxed);
+                    } else {
+                        HELD.fetch_and(!bit, Relaxed);
+                    }
                 }
                 Act::Wheel { x, y, dx, dy } => {
                     // SAFETY: values only; the event goes to post.
@@ -1393,9 +1394,22 @@ mod imp {
                     }
                 }
                 Act::Text(text) => {
-                    let units: Vec<u16> = text.replace('\r', "").encode_utf16().collect();
-                    // (an event carries 20 characters at most)
-                    for part in units.chunks(20) {
+                    // (an event carries 20 UTF-16 units at most, and whole characters: the two
+                    // halves of an emoji go in one)
+                    let mut parts: Vec<Vec<u16>> = Vec::new();
+                    let mut part: Vec<u16> = Vec::new();
+                    for c in text.chars().filter(|&c| c != '\r') {
+                        let mut buf = [0u16; 2];
+                        let units = c.encode_utf16(&mut buf);
+                        if part.len() + units.len() > 20 {
+                            parts.push(core::mem::take(&mut part));
+                        }
+                        part.extend_from_slice(units);
+                    }
+                    if !part.is_empty() {
+                        parts.push(part);
+                    }
+                    for part in &parts {
                         for down in [true, false] {
                             // SAFETY: values only; the event goes to post.
                             let ev = unsafe { CGEventCreateKeyboardEvent(null, 0, down) };

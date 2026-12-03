@@ -348,6 +348,8 @@ wait_for 30 shots_again >/dev/null || die "the worker did not say that it takes 
 # The live view with the mouse and keyboard: one step and the screen after it -- or why not (a
 # test machine may have no screen; a Mac lets no program use them before its owner allowed
 # it).  The pointer goes to where it is already: whoever sits at this machine sees nothing move.
+# Where its place cannot be read here (Linux, macOS) the step is taken only in the CI, on a
+# machine nobody sits at.
 here_pointer() {
     if [ "$win" = 1 ]; then
         cat >"$work/pointer.ps1" <<'PS'
@@ -372,21 +374,25 @@ PS
     fi
 }
 pointer=$(here_pointer)
-# shellcheck disable=SC2086 # (x and y: two words)
-"$bb" input smoke-worker move $pointer -o "$work/after.png" >"$work/input.out" 2>&1
-if [ $? = 0 ]; then
-    check "bb input brings the screen after the step" PNG "$(head -c 4 "$work/after.png" | tail -c 3)"
-    # (only on a CI machine: at a desk someone may move the mouse meanwhile)
-    if [ "$win" = 1 ] && [ -n "${CI:-}" ]; then
-        check "... with the pointer where it was" "$pointer" "$(here_pointer)"
+if [ "$win" = 1 ] || [ -n "${CI:-}" ]; then
+    # shellcheck disable=SC2086 # (x and y: two words)
+    "$bb" input smoke-worker move $pointer -o "$work/after.png" >"$work/input.out" 2>&1
+    if [ $? = 0 ]; then
+        check "bb input brings the screen after the step" PNG "$(head -c 4 "$work/after.png" | tail -c 3)"
+        # (only on a CI machine: at a desk someone may move the mouse meanwhile)
+        if [ "$win" = 1 ] && [ -n "${CI:-}" ]; then
+            check "... with the pointer where it was" "$pointer" "$(here_pointer)"
+        fi
+    else
+        check "bb input says why the mouse and keyboard did nothing" 1 "$(grep -cE "did nothing|shows no picture" "$work/input.out")"
     fi
+    rm -f "$work/after.png"
+    check "... leaves no picture on the worker" 0 "$(ls "$work/worker/shots" 2>/dev/null | wc -l | tr -d ' ')"
+    live_noted() { grep -q "watches this screen live" "$work/worker.out" && echo yes; }
+    check "... and the worker notes the live view in its log" yes "$(wait_for 10 live_noted)"
 else
-    check "bb input says why the mouse and keyboard did nothing" 1 "$(grep -cE "did nothing|shows no picture" "$work/input.out")"
+    echo "skip  bb input with a step: the pointer's place cannot be read here, and it would move (the CI takes it)"
 fi
-rm -f "$work/after.png"
-check "... leaves no picture on the worker" 0 "$(ls "$work/worker/shots" 2>/dev/null | wc -l | tr -d ' ')"
-live_noted() { grep -q "watches this screen live" "$work/worker.out" && echo yes; }
-check "... and the worker notes the live view in its log" yes "$(wait_for 10 live_noted)"
 "$bin/bb-worker$ext" config --data "$work/worker" --control no >/dev/null
 no_control() { "$bb" workers --json | grep -q '"control": false' && echo yes; }
 wait_for 30 no_control >/dev/null || die "the worker did not say that its mouse and keyboard are off" "$work/worker.out"

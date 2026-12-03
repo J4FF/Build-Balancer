@@ -42,21 +42,24 @@ pub struct LiveOrders {
     inbox: String,
     aad: Vec<u8>,
     session: String,
-    /// the last frame here, and when the last order went (tick_ms)
+    /// the last frame here, its run of the view at the worker (LiveFrame::run), and when the
+    /// last order went (tick_ms)
     seen: Arc<AtomicU64>,
+    run: Arc<AtomicU64>,
     sent_at: Arc<AtomicU64>,
 }
 
 impl Clone for LiveOrders {
     fn clone(&self) -> LiveOrders {
-        LiveOrders { relay: self.relay.fork(), key: self.key, inbox: self.inbox.clone(), aad: self.aad.clone(), session: self.session.clone(), seen: self.seen.clone(), sent_at: self.sent_at.clone() }
+        LiveOrders { relay: self.relay.fork(), key: self.key, inbox: self.inbox.clone(), aad: self.aad.clone(), session: self.session.clone(), seen: self.seen.clone(), run: self.run.clone(), sent_at: self.sent_at.clone() }
     }
 }
 
 impl LiveOrders {
-    /// use the worker's mouse and keyboard (none: only say which frame is here)
+    /// use the worker's mouse and keyboard (none: only say which frame is here); before the
+    /// first frame came they are used by no one
     pub fn send(&self, events: &[Input]) -> Result<(), String> {
-        let mut fields = j::obj([("session", j::s(&self.session)), ("seen", j::n(self.seen.load(Relaxed)))]);
+        let mut fields = j::obj([("session", j::s(&self.session)), ("seen", j::n(self.seen.load(Relaxed))), ("run", j::n(self.run.load(Relaxed)))]);
         if !events.is_empty() {
             fields.insert("events", Value::Array(events.iter().map(|e| e.to_json()).collect()));
         }
@@ -129,6 +132,7 @@ impl Live {
             inbox,
             session: bb_core::util::new_id("l"),
             seen: Arc::new(AtomicU64::new(0)),
+            run: Arc::new(AtomicU64::new(0)),
             sent_at: Arc::new(AtomicU64::new(0)),
         };
         orders.send(&[])?;
@@ -149,19 +153,31 @@ impl Live {
         let wait = wait.min((KEEP_MS / 1000) as u32);
         let msgs = self.relay.ch_read(&self.channel, self.after, wait)?;
         let aad = crypt::aad(&self.worker.id, &self.channel);
-        let mut newest: Option<LiveFrame> = None;
+        // the newest frame, and where the channel is read from to read it again
+        let mut newest: Option<(LiveFrame, u64)> = None;
+        let mut read = self.after;
         for (seq, sealed) in msgs {
-            self.after = seq;
             let f = crypt::open(&self.key, &aad, &sealed).and_then(|p| j::parse(&p)).and_then(|v| LiveFrame::from_json(&v));
             if let Some(f) = f.filter(|f| f.session == self.orders.session) {
-                newest = Some(f);
+                newest = Some((f, read));
+            }
+            read = seq;
+        }
+        let Some((f, before)) = newest else {
+            self.after = read;
+            return Ok(None);
+        };
+        if f.error.is_empty() {
+            // (a frame whose tiles did not all come is read again next time: the worker waits
+            // for its answer, and the same tiles would be missing in the next one)
+            if let Err(e) = self.apply(&f) {
+                self.after = before;
+                return Err(e);
             }
         }
-        let Some(f) = newest else { return Ok(None) };
-        if f.error.is_empty() {
-            self.apply(&f)?;
-        }
+        self.after = read;
         self.orders.seen.store(f.n, Relaxed);
+        self.orders.run.store(f.run, Relaxed);
         self.orders.send(&[])?;
         self.frame = f.clone();
         Ok(Some(f))

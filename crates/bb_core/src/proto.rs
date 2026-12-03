@@ -478,6 +478,8 @@ pub fn key_known(key: &str) -> bool {
 
 /// the modifiers Input::mods may name
 pub const MODS: &[&str] = &["ctrl", "shift", "alt", "super"];
+/// the most characters one Input may type
+pub const INPUT_TEXT_MAX: usize = 4096;
 
 record! {
     /// A picture of a worker's screen in the live view, worker -> main machine (on the reply
@@ -499,6 +501,9 @@ record! {
         pub input_error: String,
         /// why there is no picture ("": there is)
         pub error: String,
+        /// the worker's run of the view, a random number: the mouse and keyboard of an order
+        /// are used only when the order names it (ORDER_LIVE)
+        pub run: u64,
     }
 }
 
@@ -525,7 +530,9 @@ impl LiveFrame {
     pub fn tile_ids(&self) -> Option<Vec<[u8; 32]>> {
         let (gx, gy) = self.grid();
         let b = self.tiles.as_bytes();
-        if b.len() != (gx * gy) as usize * 64 {
+        // (reckoned in u64 and checked: a size from far beyond any screen does not wrap round)
+        let want = (gx as u64).checked_mul(gy as u64).and_then(|n| n.checked_mul(64))?;
+        if b.len() as u64 != want {
             return None;
         }
         b.chunks_exact(64).map(|h| core::str::from_utf8(h).ok().and_then(crate::crypt::key32)).collect()
@@ -631,11 +638,13 @@ pub const WATCH_SECS: u64 = 30;
 /// (WorkerStatus::shot, with that id) -- where its owner lets it (WorkerStatus::shots).
 pub const ORDER_SHOT: &str = "screenshot";
 /// The live view of the screen: {"session", "seen": the last frame the main machine has,
-/// "events": [Input], "stop": true at its end}.  The worker sends a LiveFrame to its
-/// live_channel whenever its screen changed, LIVE_AHEAD at most beyond `seen`, for LIVE_SECS
-/// after the last order of the session; it does what `events` say first (where its owner
-/// lets it: WorkerStatus::control) and answers with a frame after them.  Pictures of the
-/// screen switched off there (WorkerStatus::shots) switch this off too.
+/// "run": that frame's LiveFrame::run, "events": [Input], "stop": true at its end}.  The
+/// worker sends a LiveFrame to its live_channel whenever its screen changed, LIVE_AHEAD at
+/// most beyond `seen`, for LIVE_SECS after the last order of the session; it does what
+/// `events` say first (where its owner lets it: WorkerStatus::control, and only when `run`
+/// is its own: an order read again after the worker started anew uses nothing twice) and
+/// answers with a frame after them.  Pictures of the screen switched off there
+/// (WorkerStatus::shots) switch this off too.
 pub const ORDER_LIVE: &str = "screen.live";
 
 /// a job's states, in the order it passes through them

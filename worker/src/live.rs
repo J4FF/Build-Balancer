@@ -9,9 +9,12 @@
 // LIVE_SECS after its last order.  The tiles that changed go to the relay as blobs of the
 // fleet's data key, sealed as a job's files are: the relay sees neither the screen nor what
 // is typed.  An order's mouse and keyboard come first (where the owner lets the main machine:
-// Config::no_control), and a frame after them comes at once.  Pictures of the screen switched
-// off here end the view.  Every view is noted in the worker's log: when it starts and ends,
-// and whether the mouse and keyboard were refused.
+// Config::no_control), and a frame after them comes at once.  They are used once: only by the
+// run of the view the order names (an order read again after a restart names one that is
+// gone), each step while the view is held (none after its stop), and a button the view holds
+// down is let go at its end.  Pictures of the screen switched off here end the view.  Every
+// view is noted in the worker's log: when it starts and ends, and whether the mouse and
+// keyboard were refused.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -24,6 +27,7 @@ use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, Input, LiveFrame, LIVE_AHEAD, LIVE_SECS};
 use bb_core::util::{now, tick_ms};
+use bb_exec::input::Act;
 use bb_exec::screen::{self, Grab};
 
 use crate::engine::Worker;
@@ -60,6 +64,16 @@ pub struct View {
     /// the view that ended last: an order of it that comes late (the answer to its last
     /// frame) does not open it again
     pub ended: String,
+    /// this run of the view (LiveFrame::run): new when the worker starts it, so an order
+    /// read again after a restart names another and uses no mouse and keyboard
+    pub run: u64,
+}
+
+/// a new LiveFrame::run: random, not 0 (none), and exact in any JSON reader
+fn new_run() -> u64 {
+    let mut b = [0u8; 8];
+    plat::fill_random(&mut b);
+    (u64::from_le_bytes(b) & ((1 << 53) - 1)).max(1)
 }
 
 /// An order of the main machine's live view: start it, go on with it, use the mouse and
@@ -84,11 +98,15 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
     }
     if view.session != session {
         let ended = core::mem::take(&mut view.ended);
-        *view = View { session: String::from(session), running: view.running, ended, ..View::default() };
+        *view = View { session: String::from(session), running: view.running, ended, run: new_run(), ..View::default() };
     }
     view.seen = view.seen.max(j::u64_of(v, "seen"));
     view.until = tick_ms() + LIVE_SECS * 1000;
-    view.events.extend(events);
+    // (the mouse and keyboard of an order are used once: by the run of the view whose frame
+    // the main machine answered -- not by a new one that reads the order again)
+    if j::u64_of(v, "run") == view.run {
+        view.events.extend(events);
+    }
     if !view.running {
         let w2 = w.clone();
         if plat::thread_spawn(0, alloc::boxed::Box::new(move || run(&w2))).is_some() {
@@ -121,6 +139,11 @@ struct Sent {
     inputs: u64,
     said_refused: bool,
     said_failed: bool,
+    /// the mouse buttons this view holds down (bit 0 left, 1 right, 2 middle), where the
+    /// pointer went last and the picture's size then: let go of at its end
+    held: u8,
+    at: (f64, f64),
+    pic: (u32, u32),
 }
 
 fn run(w: &Arc<Worker>) {
@@ -131,11 +154,14 @@ fn run(w: &Arc<Worker>) {
     };
     let channel = proto::live_channel(&main, &me);
     let aad = crypt::aad(&me, &channel);
-    let scratch = plat::fs::join(&plat::fs::join(&w.dir, "shots"), "live.png");
+    // (the system's tool writes the picture there first, on macOS and Linux)
+    let shots = plat::fs::join(&w.dir, "shots");
+    plat::mkdir(&shots);
+    let scratch = plat::fs::join(&shots, "live.png");
     let mut s = Sent::default();
     loop {
         // what the view asks for now
-        let (session, events, seen) = {
+        let (session, events, seen, run) = {
             let mut v = w.live.lock();
             if v.stop || tick_ms() > v.until || w.stopping() || v.session.is_empty() {
                 v.running = false;
@@ -146,10 +172,11 @@ fn run(w: &Arc<Worker>) {
                 v.stop = false;
                 break;
             }
-            (v.session.clone(), core::mem::take(&mut v.events), v.seen)
+            (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run)
         };
         if session != s.session {
             if !s.session.is_empty() {
+                release(&mut s);
                 ended(&s);
             }
             s = Sent { session: session.clone(), owed: true, busy_at: tick_ms(), ..Sent::default() };
@@ -160,12 +187,20 @@ fn run(w: &Arc<Worker>) {
             let c = w.cfg.lock();
             (c.no_screenshots, c.no_control)
         };
+        if no_control {
+            // (switched off while a button was held: it is let go)
+            release(&mut s);
+        }
         if no_shots {
             let error = "pictures of the screen are switched off on this machine (there: bb-worker config --screenshots yes, or the switch in the app)";
             plat::log_info("worker", "the main machine asked for the live view of this screen, and got none: pictures of the screen are switched off here");
-            let f = LiveFrame { session: session.clone(), n: s.n + 1, time: now(), error: String::from(error), ..LiveFrame::default() };
+            let f = LiveFrame { session: session.clone(), n: s.n + 1, time: now(), error: String::from(error), run, ..LiveFrame::default() };
             let _ = relay.ch_append(&channel, &crypt::seal(&w.pair, &aad, j::text(&f.to_json()).as_bytes()));
-            w.live.lock().stop = true;
+            // (this view's end: one that took its place meanwhile goes on)
+            let mut v = w.live.lock();
+            if v.session == session {
+                v.stop = true;
+            }
             continue;
         }
         // the mouse and keyboard first
@@ -185,7 +220,7 @@ fn run(w: &Arc<Worker>) {
                     Some(p) => Ok(p),
                     None => screen::grab(&scratch).map(|g| (g.width, g.height)),
                 };
-                match pic.and_then(|p| bb_exec::input::send(&events, p)) {
+                match pic.and_then(|p| bb_exec::input::acts(&events, p).and_then(|acts| deliver(w, &session, &mut s, &acts, p))) {
                     Ok(()) => s.input_error.clear(),
                     Err(e) => {
                         if !s.said_failed {
@@ -201,7 +236,7 @@ fn run(w: &Arc<Worker>) {
         // a frame, if the main machine keeps up and something is to be seen
         let pace = if tick_ms() - s.busy_at < IDLE_AFTER { PACE_BUSY } else { PACE_IDLE };
         if s.n < seen + LIVE_AHEAD {
-            match frame(w, &relay, &scratch, &mut s, &session) {
+            match frame(w, &relay, &scratch, &mut s, &session, run) {
                 Ok(Some(f)) => match relay.ch_append(&channel, &crypt::seal(&w.pair, &aad, j::text(&f.to_json()).as_bytes())) {
                     Ok(_) => {
                         s.n = f.n;
@@ -210,19 +245,23 @@ fn run(w: &Arc<Worker>) {
                     }
                     Err(e) => {
                         plat::log_warn("worker", &format!("the live view of the screen did not reach the relay: {}", e));
+                        // (the picture is the last one now, but the main machine has not got
+                        // it: a frame is still due when the screen stays as it is)
+                        s.owed = true;
                         wait(w, 1000);
                         continue;
                     }
                 },
                 Ok(None) => {}
                 Err(e) => {
-                    // no picture (the machine is locked, the tool failed): said once, and
-                    // looked at again a little later
-                    let f = LiveFrame { session: session.clone(), n: s.n + 1, time: now(), inputs: s.inputs, input_error: s.input_error.clone(), error: e, ..LiveFrame::default() };
+                    // no picture (the machine is locked, the tool failed, a tile did not reach
+                    // the relay): said once, and looked at again a little later -- every tile
+                    // anew then, so none keeps an id the relay may not have
+                    s.last = None;
+                    let f = LiveFrame { session: session.clone(), n: s.n + 1, time: now(), inputs: s.inputs, input_error: s.input_error.clone(), error: e, run, ..LiveFrame::default() };
                     if relay.ch_append(&channel, &crypt::seal(&w.pair, &aad, j::text(&f.to_json()).as_bytes())).is_ok() {
                         s.n = f.n;
                         s.owed = false;
-                        s.last = None;
                     }
                     wait(w, 2000);
                     continue;
@@ -232,8 +271,51 @@ fn run(w: &Arc<Worker>) {
         wait(w, pace);
     }
     if !s.session.is_empty() {
+        release(&mut s);
         ended(&s);
     }
+}
+
+/// Do the steps of the mouse and keyboard one by one, each while the view is held: once the
+/// worker took the view's stop (order), not one more of its steps reaches the screen.  The
+/// buttons pressed are noted, so that they are let go at its end.
+fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
+    for a in acts {
+        let v = w.live.lock();
+        if v.stop || v.session != session {
+            break;
+        }
+        bb_exec::input::deliver(core::slice::from_ref(a), pic)?;
+        drop(v);
+        s.pic = pic;
+        match a {
+            Act::Button { x, y, button, down, .. } => {
+                let bit = 1u8 << (*button).min(2);
+                if *down {
+                    s.held |= bit;
+                } else {
+                    s.held &= !bit;
+                }
+                s.at = (*x, *y);
+            }
+            Act::Move { x, y } | Act::Wheel { x, y, .. } => s.at = (*x, *y),
+            Act::Key { .. } | Act::Text(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Let go of the mouse buttons the view holds down: at its end (also when the main machine
+/// went quiet in the middle of a drag), or when its owner switched the mouse and keyboard off.
+fn release(s: &mut Sent) {
+    if s.held == 0 {
+        return;
+    }
+    let acts: Vec<Act> = (0..3u8).filter(|b| s.held & (1 << b) != 0).map(|b| Act::Button { x: s.at.0, y: s.at.1, button: b, down: false, count: 1 }).collect();
+    if let Err(e) = bb_exec::input::deliver(&acts, s.pic) {
+        plat::log_warn("worker", &format!("a mouse button the main machine pressed here could not be let go: {}", e));
+    }
+    s.held = 0;
 }
 
 /// wait up to `ms` for an order of the view
@@ -250,7 +332,7 @@ fn ended(s: &Sent) {
 
 /// Look at the screen -> the frame to send when it changed (or one is owed), None when it did
 /// not; the tiles that changed are at the relay then.
-fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent, session: &str) -> Result<Option<LiveFrame>, String> {
+fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent, session: &str, run: u64) -> Result<Option<LiveFrame>, String> {
     let g = screen::grab(scratch)?;
     let (gx, gy) = (g.width.div_ceil(proto::LIVE_TILE), g.height.div_ceil(proto::LIVE_TILE));
     let same_size = s.last.as_ref().is_some_and(|l| l.width == g.width && l.height == g.height);
@@ -295,5 +377,5 @@ fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent
     }
     let last = s.last.as_ref().map_or((0, 0), |g| (g.width, g.height));
     let tiles: String = s.tiles.iter().map(|id| crypto::hex(id)).collect();
-    Ok(Some(LiveFrame { session: String::from(session), n: s.n + 1, time: now(), width: last.0, height: last.1, tiles, inputs: s.inputs, input_error: s.input_error.clone(), error: String::new() }))
+    Ok(Some(LiveFrame { session: String::from(session), n: s.n + 1, time: now(), width: last.0, height: last.1, tiles, inputs: s.inputs, input_error: s.input_error.clone(), error: String::new(), run }))
 }

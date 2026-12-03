@@ -506,7 +506,7 @@ remote control either.
 | --- | --- |
 | Windows | as if the person who is logged in used them; not in windows of programs run as administrator, not on the lock screen or in a "User Account Control" question (Windows lets no ordinary program reach them); a worker that runs as a service has no screen |
 | macOS | the worker needs the right "Accessibility" besides "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
-| Linux | `xdotool` (X11), or `ydotool` with its `ydotoold` running (Wayland); on the display the worker was started in |
+| Linux | `xdotool` (X11), or `ydotool` with its `ydotoold` running (Wayland: 1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner); on the display the worker was started in |
 
 The screen travels in pieces of 256 × 256 pixels, and only the ones that changed: several
 pictures a second on Windows, about three on macOS and Linux, where a system program takes

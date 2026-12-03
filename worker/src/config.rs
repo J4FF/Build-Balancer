@@ -147,6 +147,28 @@ pub fn load(dir: &str) -> Option<Config> {
     bb_core::j::load::<Config>(&plat::fs::join(dir, "worker.json")).filter(|c| !c.id.is_empty())
 }
 
+/// Hold worker.json for one change.  Whoever changes it -- bb-worker config, the app's page
+/// "This machine", the main machine's word through the running worker -- holds this from
+/// reading the file to writing it, so that no change is lost between another one's reading and
+/// writing: an owner's "--control no" is not undone by a change of what is lent that came at
+/// the same moment.  Waits a few seconds for one that holds it.
+pub fn lock(dir: &str) -> Result<plat::FileLock, String> {
+    let path = plat::fs::join(dir, LOCK_FILE);
+    let end = bb_core::util::tick_ms() + 10_000;
+    loop {
+        if let Some(l) = plat::FileLock::acquire(&path) {
+            return Ok(l);
+        }
+        if bb_core::util::tick_ms() > end {
+            return Err(String::from("worker.json is being changed by another program right now: try again"));
+        }
+        plat::sleep_ms(20);
+    }
+}
+
+/// the file lock() holds, beside worker.json
+pub const LOCK_FILE: &str = "worker.json.lock";
+
 pub fn save(dir: &str, c: &Config) -> Result<(), String> {
     if !plat::fs::mkdir_private(dir) && plat::file_exists(dir) != 2 {
         return Err(format!("{} cannot be created", dir));

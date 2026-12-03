@@ -1,15 +1,19 @@
 // input -- this machine's mouse and keyboard, used from the main machine (the live view)
 //
-//   acts(&[Input], picture) -> the steps they are, checked (sys::Act)
-//   send(&[Input], picture)  do them: places are pixels of `picture` (width, height), the
+//   acts(&[Input], picture) -> the steps they are, checked (sys::Act); text in parts of
+//                            TEXT_PART characters, so that no one step takes long
+//   deliver(&[Act], picture) do them: places are pixels of `picture` (width, height), the
 //                            size of the screen's picture as screen.rs takes it
+//   send(&[Input], picture)  both
 //
 //   Windows  SendInput (sys.rs), in the screen's own pixels.  The lock screen, the prompt of
 //            the user account control and the windows of programs run as administrator take
 //            nothing from a program that is not; a system service has no screen.
 //   macOS    Quartz events (sys.rs).  The program needs the right "Accessibility" (System
 //            Settings, Privacy & Security), which the system asks whoever sits there for once.
-//   Linux    xdotool (X11), ydotool (Wayland; its service ydotoold has to run) -- on the display
+//   Linux    xdotool (X11), ydotool (Wayland; its service ydotoold has to run, and the pointer
+//            lands where it should only with the display at 100 % and no pointer acceleration:
+//            ydotool moves it from the top left corner by relative steps) -- on the display
 //            this program was started in, as screen.rs's tools.
 
 use alloc::format;
@@ -18,10 +22,14 @@ use alloc::vec::Vec;
 
 use bb_core::proto::{self, Input};
 
-use crate::sys::{Act, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
+pub use crate::sys::Act;
+use crate::sys::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
 /// the most text one Input may type
-const TEXT_MAX: usize = 4096;
+const TEXT_MAX: usize = proto::INPUT_TEXT_MAX;
+/// text is typed in steps of this many characters at most (a tool on Linux types one in a
+/// second or two)
+const TEXT_PART: usize = 64;
 /// the most clicks in a row one Input may make
 const CLICKS_MAX: u32 = 3;
 
@@ -30,10 +38,11 @@ const CLICKS_MAX: u32 = 3;
 pub fn acts(events: &[Input], pic: (u32, u32)) -> Result<Vec<Act>, String> {
     let mut out = Vec::new();
     for e in events {
-        // (w, h 0: the screen's own pixels, as in a full picture)
-        let (sw, sh) = (if e.w == 0 { pic.0 } else { e.w }, if e.h == 0 { pic.1 } else { e.h });
-        let x = e.x.clamp(0, sw.max(1) as i32 - 1) as f64 * pic.0 as f64 / sw.max(1) as f64;
-        let y = e.y.clamp(0, sh.max(1) as i32 - 1) as f64 * pic.1 as f64 / sh.max(1) as f64;
+        // (w, h 0: the screen's own pixels, as in a full picture; reckoned in i64, which holds
+        // every u32)
+        let (sw, sh) = (if e.w == 0 { pic.0 } else { e.w }.max(1) as i64, if e.h == 0 { pic.1 } else { e.h }.max(1) as i64);
+        let x = (e.x as i64).clamp(0, sw - 1) as f64 * pic.0 as f64 / sw as f64;
+        let y = (e.y as i64).clamp(0, sh - 1) as f64 * pic.1 as f64 / sh as f64;
         let button = match e.button.as_str() {
             "" | "left" => 0,
             "right" => 1,
@@ -72,9 +81,8 @@ pub fn acts(events: &[Input], pic: (u32, u32)) -> Result<Vec<Act>, String> {
                 if e.text.chars().count() > TEXT_MAX {
                     return Err(format!("at most {} characters are typed at once", TEXT_MAX));
                 }
-                if !e.text.is_empty() {
-                    out.push(Act::Text(e.text.clone()));
-                }
+                let chars: Vec<char> = e.text.chars().collect();
+                out.extend(chars.chunks(TEXT_PART).map(|part| Act::Text(part.iter().collect())));
             }
             other => return Err(format!("no such input: {} (move, down, up, click, wheel, key, text)", other)),
         }
@@ -85,14 +93,22 @@ pub fn acts(events: &[Input], pic: (u32, u32)) -> Result<Vec<Act>, String> {
 /// Do what `events` say with this machine's mouse and keyboard; places are pixels of a
 /// picture of `pic` (width, height) as screen.rs takes it.
 pub fn send(events: &[Input], pic: (u32, u32)) -> Result<(), String> {
-    let acts = acts(events, pic)?;
+    deliver(&acts(events, pic)?, pic)
+}
+
+/// Do the steps `acts` with this machine's mouse and keyboard; places are pixels of a
+/// picture of `pic` (width, height) as screen.rs takes it.
+pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     if acts.is_empty() {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    return linux::send(&acts);
+    {
+        let _ = pic;
+        linux::send(acts)
+    }
     #[cfg(not(target_os = "linux"))]
-    crate::sys::input(&acts, pic)
+    crate::sys::input(acts, pic)
 }
 
 #[cfg(target_os = "linux")]
@@ -123,7 +139,7 @@ mod linux {
             }));
         };
         for a in acts {
-            for args in if tool == "xdotool" { xdotool(a) } else { ydotool(a) } {
+            for args in if tool == "xdotool" { xdotool(a) } else { ydotool(a)? } {
                 let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 match run_brief(tool, &refs, TOOL_MS) {
                     Some((0, _)) => {}
@@ -170,7 +186,7 @@ mod linux {
                 combo.push(&sym);
                 alloc::vec![alloc::vec![s("key"), combo.join("+")]]
             }
-            Act::Text(t) => alloc::vec![alloc::vec![s("type"), s("--"), t.clone()]],
+            Act::Text(t) => alloc::vec![alloc::vec![s("type"), s("--delay"), s(12), s("--"), t.clone()]],
         }
     }
 
@@ -200,31 +216,66 @@ mod linux {
         })
     }
 
+    /// Whether ydotool's command `cmd` knows `option` (its help lists it) -- asked once.
+    /// ydotool 1.0.0 and 1.0.1 turn no wheel and read every backslash in text as it is; 1.0.4
+    /// has `mousemove --wheel` and `type --escape`, which is on unless switched off.
+    fn ydotool_has(known: &core::sync::atomic::AtomicU8, cmd: &str, option: &str) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        match known.load(Relaxed) {
+            1 => true,
+            2 => false,
+            // (kept only when the help came: one that did not is asked for again next time)
+            _ => match run_brief("ydotool", &[cmd, "--help"], TOOL_MS) {
+                Some((0, out)) => {
+                    let has = out.contains(option);
+                    known.store(if has { 1 } else { 2 }, Relaxed);
+                    has
+                }
+                _ => false,
+            },
+        }
+    }
+    static WHEEL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    static ESCAPE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
     /// the calls of ydotool (1.0 on) a step is
-    fn ydotool(a: &Act) -> Vec<Vec<String>> {
-        let to = |x: f64, y: f64| alloc::vec![s("mousemove"), s("--absolute"), s("-x"), s(x as i32), s("-y"), s(y as i32)];
+    fn ydotool(a: &Act) -> Result<Vec<Vec<String>>, String> {
+        // (X and Y after "--": the form every 1.0 takes)
+        let to = |x: f64, y: f64| alloc::vec![s("mousemove"), s("--absolute"), s("--"), s(x as i32), s(y as i32)];
         // ydotool's buttons: 0 left, 1 right, 2 middle; 0x40 down, 0x80 up
-        match a {
+        Ok(match a {
             Act::Move { x, y } => alloc::vec![to(*x, *y)],
             Act::Button { x, y, button, down, .. } => {
                 let code = (*button).min(2) as u32 | if *down { 0x40 } else { 0x80 };
                 alloc::vec![to(*x, *y), alloc::vec![s("click"), format!("0x{:02X}", code)]]
             }
             Act::Wheel { x, y, dx, dy } => {
+                if !ydotool_has(&WHEEL, "mousemove", "--wheel") {
+                    return Err(String::from("this ydotool turns no wheel: version 1.0.4 or later can (and its service ydotoold has to run)"));
+                }
                 let step = |d: i32| if d == 0 { 0 } else { d.signum() * notches(d) as i32 };
-                alloc::vec![to(*x, *y), alloc::vec![s("mousemove"), s("--wheel"), s("-x"), s(step(*dx)), s("-y"), s(step(*dy))]]
+                alloc::vec![to(*x, *y), alloc::vec![s("mousemove"), s("--wheel"), s("--"), s(step(*dx)), s(step(*dy))]]
             }
             Act::Key { key, mods } => {
                 let held: Vec<u32> = [(MOD_CTRL, 29), (MOD_SHIFT, 42), (MOD_ALT, 56), (MOD_SUPER, 125)].iter().filter(|m| mods & m.0 != 0).map(|m| m.1).collect();
-                let Some(code) = evdev(key) else { return Vec::new() };
+                let Some(code) = evdev(key) else { return Ok(Vec::new()) };
                 let mut v = alloc::vec![s("key")];
                 v.extend(held.iter().map(|c| format!("{}:1", c)));
                 v.extend([format!("{}:1", code), format!("{}:0", code)]);
                 v.extend(held.iter().rev().map(|c| format!("{}:0", c)));
                 alloc::vec![v]
             }
-            Act::Text(t) => alloc::vec![alloc::vec![s("type"), s("--"), t.clone()]],
-        }
+            Act::Text(t) => {
+                // (1.0.4: 12 ms a key instead of 40, and "C:\new" typed as it is, not with a
+                // new line; before: 24 ms a key, and no escapes)
+                let mut v = alloc::vec![s("type")];
+                if ydotool_has(&ESCAPE, "type", "--escape") {
+                    v.extend([s("--key-delay=6"), s("--key-hold=6"), s("--escape=0")]);
+                }
+                v.extend([s("--"), t.clone()]);
+                alloc::vec![v]
+            }
+        })
     }
 
     /// a key's code in Linux's input layer (linux/input-event-codes.h)

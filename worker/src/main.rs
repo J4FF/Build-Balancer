@@ -240,6 +240,15 @@ fn update_cmd(cli: &Cli, dir: &str) -> i32 {
 }
 
 fn config_cmd(cli: &Cli, dir: &str) -> i32 {
+    if config::load(dir).is_none() {
+        return fail(&not_paired(dir));
+    }
+    // (read while held: what the running worker wrote a moment ago is changed, not undone --
+    // nor this change by one of its own)
+    let _lock = match config::lock(dir) {
+        Ok(l) => l,
+        Err(e) => return fail(&e),
+    };
     let Some(mut c) = config::load(dir) else { return fail(&not_paired(dir)) };
     match config::apply_options(&mut c, cli, dir) {
         Ok(true) => {
