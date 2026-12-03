@@ -26,7 +26,10 @@ what every worker lends and is doing.
   to open on your PCs.
 - **Updates itself.** The app's settings look for a newer release and install it with one
   click; the app starts again by itself and reconnects. The main machine can have every
-  other machine do the same, without anyone walking over.
+  other machine do the same, without anyone walking over -- and a job that runs meanwhile
+  runs on: the new version takes it over.
+- **Gets in nobody's way.** On a PC that lends, the app lends in the background without a
+  window, from every login on; opening it shows what it does.
 - **Any build system.** A job is a command: `cargo build`, `make`, `python build.py`, a test
   suite. Nothing wraps your compiler.
 - **Incremental.** A worker keeps its copy of the project (and so its own build cache)
@@ -35,6 +38,9 @@ what every worker lends and is doing.
   them), how much memory (jobs beyond it are ended), how much disk, and whether jobs run at
   low priority so the machine stays usable. Or the machine lends **by itself** whatever is
   free, and gives it back before whoever sits at it misses it.
+- **Jobs stay in their folders.** A job writes into its copy of the project, its temporary
+  folder and the tools' cache -- all counted in what is lent. On Linux and macOS a write
+  anywhere else is refused; the disk keeps a reserve no job can take.
 - **A task manager for every machine**, on the main machine: how busy processors, memory
   and graphics card are, and which programs take the most.
 - **Nothing to clean up after.** One click (or one command) removes everything a project
@@ -109,9 +115,10 @@ and a code that works once, for 30 minutes:
 
 - **The other PC has nothing yet:** click **Copy for Linux and macOS** (or **Copy for
   Windows**) and paste the line into a terminal there. It fetches Build Balancer, pairs the
-  machine and starts lending right away -- on Windows by opening the app, whose page **This
-  machine** sets how much the PC lends. Use a normal terminal, not one started "as
-  administrator": what Build Balancer writes there belongs to the administrators.
+  machine and starts lending right away -- on a desktop in the background, without a window,
+  and again after every login; the app's page **This machine** shows it and sets how much
+  the PC lends. Use a normal terminal, not one started "as administrator": what Build
+  Balancer writes there belongs to the administrators.
 - **Build Balancer is there already:** open **BuildBalancer** on it, choose **This machine
   lends power**, enter the address and the code, and click **Pair** -- or run the line
   `bb-worker join ...` in a terminal.
@@ -124,10 +131,13 @@ running yet: `bb workers` says what to start (or, if the machine was paired anew
 the entry is left over). A worker that the main machine removed says so in the app ("no
 longer paired", with a button to pair again) and once in its log.
 
-A machine lends power while the app's window is open or `bb-worker join` / `bb-worker run`
-runs in a terminal -- one of them at a time: when a worker runs in a terminal or as a
-service, the app says so, its settings apply to that worker, and the app takes over by
-itself once that one ends. To lend whenever the machine is switched on:
+A machine lends power through the app -- in the background, without a window: it goes on
+when the window is closed and starts by itself at every login (**Start in the background at
+login** on the page **This machine** switches that off) -- or while `bb-worker join` /
+`bb-worker run` runs in a terminal. One of them at a time: when a worker runs in a terminal
+or as a service, the app says so, its settings apply to that worker, and the app takes over
+by itself once that one ends. To lend whenever the machine is switched on, also before
+anyone logs in:
 
 ```sh
 sudo bb-worker service install      # Linux, macOS;  Windows: in a terminal run as administrator
@@ -191,14 +201,14 @@ folder and the same setup line, whoever started it first.
 **In the app:** open **Settings**. It shows the installed version and looks for a newer
 release (at start, and with **Check for updates**). **Update now** fetches it, checks it
 against the release's checksums and puts it in the programs' place; the app then starts
-again by itself, and the worker in it lends and reconnects as before. Jobs that run on the
-machine are waited for first; jobs that arrive meanwhile wait and run after the restart.
+again by itself, and the worker lends and reconnects as before. Jobs that run on the
+machine run on: each runs in a process of its own, and the new version takes it over.
 
 **The other machines, from the main machine:** under **Machines** every machine shows its
 version, and **Install update** next to an older one has that machine fetch the new release
-itself and start again when no job runs there -- whether the worker runs in the app, in a
-terminal or as a service on Linux. From a terminal: `bb update --workers`. A machine that
-still runs 0.1.0 or 0.1.1 is named instead of asked: it needs the install line once more.
+itself and start again with it -- whether the worker runs in the app, in a terminal or as a
+service on Linux. From a terminal: `bb update --workers`. A machine that still runs 0.1.0 or
+0.1.1 is named instead of asked: it needs the install line once more.
 
 **In a terminal:**
 
@@ -214,9 +224,12 @@ version, fetches the archive for this system over https, checks it against the r
 `SHA256SUMS`, and replaces the four programs in the folder the running one lies in -- all
 four or none: an update that is cut short is taken back by the next program that starts. A
 worker that is running while its programs are replaced, by whichever way, sees it and
-starts again by itself as soon as no job runs; no update stops a job. Versions before 0.1.2
-cannot do this yet: bring them up to date once more with the install line of the setup
-above.
+starts again by itself; no update stops a job. From 0.1.9 on that is at once, and the jobs
+that run go on (a job that is still fetching its files or sending its outputs is waited
+for). A worker of 0.1.8 or before waits until no job runs. (On Linux a worker's service
+installed before 0.1.9 ends its jobs when it stops: `sudo bb-worker service install` once
+more lets them run on.) Versions before 0.1.2 cannot update themselves: bring them up to
+date once more with the install line of the setup above.
 
 ## The desktop app
 
@@ -252,9 +265,12 @@ jobs an agent starts through `bb` show up in the window too.
 
 ![The page "Jobs": every job with its state, its result and the end of its output](docs/img/jobs.png)
 
-The worker inside the app runs while the window is open. For a machine nobody is logged in
-to, use `sudo bb-worker service install` instead. `BuildBalancer --demo` shows the app with
-made-up machines and contacts nothing.
+The app lends in the background (`BuildBalancer --background`, a process without a window):
+it goes on when the window is closed, and starts at login unless **Start in the background
+at login** is switched off. The window shows what that worker does and sets what it lends;
+**Lend power** off stops it. For a machine nobody is logged in to, use `sudo bb-worker
+service install` instead. `BuildBalancer --demo` shows the app with made-up machines and
+contacts nothing.
 
 ## Working with it
 
@@ -343,6 +359,22 @@ worker's own tools and PATH, plus: `BB_CPUS` (the processors it holds), `BB_RAM_
 `BB_JOB_ID`, `BB_PROJECT`, `BB_WORKSPACE`, `BB_WORKER`; and `CARGO_BUILD_JOBS`,
 `CMAKE_BUILD_PARALLEL_LEVEL`, `GOMAXPROCS` set to the same number so those tools do not
 start one process per processor of the whole machine.
+
+It writes into its own folders: the copy of the project, a temporary folder of its own
+(`TMPDIR`, `TMP`, `TEMP`; gone when the job ends) and the tools' cache that all projects on
+the worker share (`CARGO_HOME`, `npm_config_cache`, `PIP_CACHE_DIR`, `GOCACHE`, `GOPATH`,
+`GRADLE_USER_HOME`, `NUGET_PACKAGES`, `XDG_CACHE_HOME` ... point there; the settings of
+`~/.cargo` are copied in). All of it counts in the disk the worker lends. On **Linux**
+(Landlock, Linux 5.19 or later) and **macOS** (the system's sandbox) a write anywhere else is
+refused -- a `CARGO_TARGET_DIR` in the home folder, a fixed path in `/tmp` -- and a job that
+fails that way is told so at the end of its output. On **Windows** jobs are not held: the
+one way to do it without administrator rights stops every program of Git Bash and MSYS2
+(`bash`, `sh`, `make`, `perl`). Everywhere, a job is ended when the disk gets close to full:
+a fiftieth of it (1 to 20 GiB) stays free whatever jobs do. `bb-worker config
+--write-anywhere yes` lets jobs write anywhere their user may.
+
+The command runs in a process of its own, outside the worker's: when the worker starts
+again for an update, the job runs on, and the new worker takes it over.
 
 ## What a worker lends
 
@@ -489,9 +521,14 @@ gives the agent `bb_workers`, `bb_run`, `bb_task`, `bb_tasks`, `bb_job`, `bb_log
 `bb_jobs`, `bb_cancel` and `bb_fetch`; the guide is the server's instructions.
 
 A job is not lost when something restarts in between: a worker keeps the jobs that wait
-their turn across a restart, reports a job it was running as `error` ("the worker stopped
-while the job ran"), and tells the result of a finished job again when the relay could not
-be reached at the time.
+their turn across a restart, takes over a job that ran on while it was away (an update, a
+crash: the job's own process outlives the worker), reports one whose process is gone as
+`error`, and tells the result of a finished job again when the relay could not be reached at
+the time.
+
+A job writes into its own folders only (see [What a job sees](#what-a-job-sees)): a build
+folder in the home folder or a fixed path in `/tmp` is refused on Linux and macOS. Keep
+`CARGO_TARGET_DIR` and the like inside the project's copy, or leave them unset.
 
 ## Security
 
@@ -573,8 +610,10 @@ main machine and worker on the one runner:
   a job with its output coming back, the exit code passing through, a changed file arriving,
   a missing program, a detached job and `wait`, removing a project from the main machine (`bb
   clean`) and on the worker (`bb-worker clean` through the running worker), a worker that is
-  killed while one job runs and another waits (the first is reported as interrupted, the
-  second runs after the restart), and the hint for a machine that paired but never ran.
+  killed while one job runs and another waits (the first runs on and the next worker takes
+  it over, the second runs after the restart), a job that writes outside its folders (refused
+  on Linux and macOS, and told why; its temporary folder lies in the worker's folders on
+  Windows), and the hint for a machine that paired but never ran.
 - `tools/install-test.sh`: `install.sh` (Linux, macOS) and `install.ps1` (Windows) fetch a
   release that was packed on the spot, check it and install it; a download that does not
   match its checksum is refused.
@@ -582,8 +621,8 @@ main machine and worker on the one runner:
   spot -- `bb update` replaces all four programs, a worker that the main machine asks to
   update (also when the main machine itself cannot reach the releases) fetches the release
   and starts again by itself, `bb-worker update` with a worker running, a job that runs
-  when the update is asked for (it runs to its end, one that arrives meanwhile runs after
-  the restart), a worker whose programs someone else's update replaced, an update that was
+  when the update is asked for (it runs on and the new worker takes it over, one that arrives
+  meanwhile runs after the restart), a worker whose programs someone else's update replaced, an update that was
   cut short (it is taken back at the next start; where a program is in the way, what it
   kept stays until it can be), a download that does not match its checksum.
 - The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing --
@@ -598,7 +637,9 @@ main machine and worker on the one runner:
   is replaced.
 
 **By hand on Windows**, the app against a real relay: pairing through the window, a job on
-the worker inside the app, the project appearing and going with one click. The app updating
+the worker inside the app, the project appearing and going with one click. The app lending
+in the background (`--background`): online, a job, ended by the window's switch, and no
+login entry for a test's own folders. The app updating
 itself from its settings (a release packed for the test): found, installed, started again by
 itself, connected again. And asking GitHub itself for the newest version. And a relay that
 is away in the middle of a job, 20 000 lines of output, unpairing and pairing the same
@@ -647,8 +688,12 @@ too much is ended on both systems), tasks at once in separate slots, worker choi
 - macOS: processors cannot be pinned there (the system has no such call); jobs get the lent
   number as a hint (`BB_CPUS`, `CARGO_BUILD_JOBS`, ...). Low priority and the memory and disk
   limits work as elsewhere.
-- The worker inside the desktop app runs while its window is open; there is no tray icon
-  yet. Use the service for machines that should always help.
+- The app lends in the background from the login on, but there is no tray icon yet: open
+  the app to see what it does. Use the service for machines that should help before anyone
+  logs in.
+- Jobs are held to their folders on Linux (5.19 or later, with Landlock switched on) and
+  macOS; on Windows they are only pointed there (temporary folder, tools' caches), and the
+  free-space reserve guards the disk.
 - Updates are installed when someone asks for them -- one click in the app, or the main
   machine's word to its workers. Nothing updates itself unasked, and the relay is updated
   on the server (`sudo bb-relay update`).

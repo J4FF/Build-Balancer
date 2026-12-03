@@ -16,8 +16,14 @@ MINGW* | MSYS* | CYGWIN*) os=windows arch=x86_64 ext=.exe win=1 ;;
 Darwin) os=macos arch=$(uname -m | sed 's/arm64/aarch64/') ext="" win=0 ;;
 *) os=linux arch=$(uname -m) ext="" win=0 ;;
 esac
+# (one that runs: on Windows "python3" can be the store's stand-in, which only says where to get it)
 py=python3
-command -v python3 >/dev/null 2>&1 || py=python
+for p in python3 python; do
+    if "$p" -c "" >/dev/null 2>&1; then
+        py=$p
+        break
+    fi
+done
 web=${BB_UPDATE_PORT:-7794}
 port=${BB_UPDATE_RELAY_PORT:-7795}
 work=$(mktemp -d) || exit 1
@@ -216,7 +222,8 @@ check "bb-worker update installs" 0 $?
 check "... and has the running worker start again" yes "$(wait_for 60 restarted)"
 check "... which is back as well" hello "$(says "echo hello")"
 
-# --- an update cuts no job off: one that runs is waited for, one that arrives is not lost
+# --- an update cuts no job off: one that runs runs on and the new worker takes it over, one
+# that arrives meanwhile is not lost
 if [ "$win" = 1 ]; then nap='ping -n 13 127.0.0.1 >nul'; else nap='sleep 12'; fi
 state_of() { "$bb" status "$1" --json | grep '"state"' | sed 's/.*: "\(.*\)".*/\1/'; }
 in_state() { [ "$(state_of "$1")" = "$2" ] && echo yes; }
@@ -230,7 +237,8 @@ arriving=$(cd "$work" && "$bb" run -d --json --no-sync --sh "echo late" | job_id
 (cd "$work" && "$bb" wait "$running" "$arriving" --timeout 3m >/dev/null 2>&1)
 check "a job that runs when the update is asked for runs to its end" done "$(state_of "$running")"
 check "a job that arrives meanwhile is not lost" done "$(state_of "$arriving")"
-check "... and the worker updates and starts again once they are through" yes "$(wait_for 150 restarted)"
+check "... and the worker updates and starts again" yes "$(wait_for 150 restarted)"
+check "... while the job ran: the new worker took it over" 1 "$(grep -c "$running taken over" "$log")"
 
 # --- a worker sees by itself that its program was replaced: an update made from elsewhere
 # (`bb update` here; an installer, another user) has no way to ask it, and needs none

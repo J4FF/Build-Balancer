@@ -42,12 +42,58 @@ pub struct Spec {
 /// apart from the others by being new: one start at a time
 static SPAWN: Mutex<()> = Mutex::new(());
 
+/// A process and everything it started, as far as they were seen alive: what a job's
+/// processes are, measured from anywhere (the worker measures a job a host started).
+#[derive(Clone, Debug, Default)]
+pub struct ProcTree {
+    tree: BTreeSet<u32>,
+}
+
+impl ProcTree {
+    /// the tree below `pid` (0: none)
+    pub fn new(pid: u32) -> ProcTree {
+        let mut tree = BTreeSet::new();
+        if pid != 0 {
+            tree.insert(pid);
+        }
+        ProcTree { tree }
+    }
+
+    /// Resident memory of the process and everything below it, in bytes.  (What a process
+    /// started stays counted after its parent ended: it is found by its parent while that
+    /// is alive, and kept while it is.)
+    pub fn memory(&mut self) -> u64 {
+        if self.tree.is_empty() {
+            return 0;
+        }
+        let list = sys::processes();
+        let alive: BTreeSet<u32> = list.iter().map(|p| p.pid).collect();
+        self.tree.retain(|p| alive.contains(p));
+        loop {
+            let before = self.tree.len();
+            for p in &list {
+                if self.tree.contains(&p.parent) {
+                    self.tree.insert(p.pid);
+                }
+            }
+            if self.tree.len() == before {
+                break;
+            }
+        }
+        list.iter().filter(|p| self.tree.contains(&p.pid)).map(|p| if p.rss != 0 { p.rss } else { sys::rss(p.pid) }).sum()
+    }
+
+    /// the processes, as memory() last found them
+    pub fn pids(&self) -> Vec<u32> {
+        self.tree.iter().copied().collect()
+    }
+}
+
 pub struct Proc {
     child: Child,
     /// the process id (0 when it could not be told apart)
     pub pid: u32,
-    /// the pids of the process and what it started, as far as they were seen alive
-    tree: BTreeSet<u32>,
+    tree: ProcTree,
     out_end: bool,
     err_end: bool,
     exit: Option<i32>,
@@ -154,11 +200,7 @@ pub fn spawn(spec: &Spec) -> Result<Proc, String> {
     drop(guard);
     // a build asks nothing: whatever reads its input sees the end at once
     child.close_stdin();
-    let mut tree = BTreeSet::new();
-    if pid != 0 {
-        tree.insert(pid);
-    }
-    Ok(Proc { child, pid, tree, out_end: false, err_end: false, exit: None })
+    Ok(Proc { child, pid, tree: ProcTree::new(pid), out_end: false, err_end: false, exit: None })
 }
 
 /// Start a program on its own, outside this process's tree (plat::process::launch), with the
@@ -221,29 +263,12 @@ impl Proc {
 
     /// Resident memory of the process and everything below it, in bytes (0: its id is unknown).
     pub fn memory(&mut self) -> u64 {
-        if self.pid == 0 {
-            return 0;
-        }
-        let list = sys::processes();
-        let alive: BTreeSet<u32> = list.iter().map(|p| p.pid).collect();
-        self.tree.retain(|p| alive.contains(p));
-        loop {
-            let before = self.tree.len();
-            for p in &list {
-                if self.tree.contains(&p.parent) {
-                    self.tree.insert(p.pid);
-                }
-            }
-            if self.tree.len() == before {
-                break;
-            }
-        }
-        list.iter().filter(|p| self.tree.contains(&p.pid)).map(|p| if p.rss != 0 { p.rss } else { sys::rss(p.pid) }).sum()
+        self.tree.memory()
     }
 
     /// the process and everything below it, as memory() last found them
     pub fn pids(&self) -> Vec<u32> {
-        self.tree.iter().copied().collect()
+        self.tree.pids()
     }
 
     /// end the process and everything it started

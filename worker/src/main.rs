@@ -50,8 +50,8 @@ const SERVICE: &str = if cfg!(windows) {
 } else {
     "buildbalancer-worker"
 };
-const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
 fn fail(s: &str) -> i32 {
     plat::log_error("worker", s);
@@ -69,6 +69,7 @@ fn usage() -> i32 {
          \x20                                          --disk 0: nothing in the data folder itself)\n\
          \x20                [--leave-running yes|no]  may jobs start programs that go on after them\n\
          \x20                [--main-may-set yes|no]   may the main machine set what is lent (bb limits; yes)\n\
+         \x20                [--write-anywhere yes|no] may jobs write outside their folders (no: on Linux and macOS they cannot)\n\
          bb-worker status\n\
          bb-worker drives                   the drives projects can be kept on, with their free space\n\
          bb-worker top                      this machine as a task manager shows it: how busy it is and\n\
@@ -88,6 +89,10 @@ fn usage() -> i32 {
 
 fn run() -> i32 {
     let rest: Vec<String> = plat::args().iter().skip(1).cloned().collect();
+    // a job's own process (host.rs): started by the worker, never by hand
+    if rest.first().is_some_and(|a| a == "--job-host") {
+        return bb_worker::host::run(rest.get(1).map_or("", String::as_str));
+    }
     if rest.iter().any(|a| a == "--version" || a == "-V") {
         out(&bb_core::version_line("bb-worker"));
         return 0;
@@ -121,7 +126,7 @@ fn run() -> i32 {
             }
             code
         }),
-        "run" => again(&dir, &rest),
+        "run" => engine::run_again(&dir, &rest),
         "update" => update_cmd(&cli, &dir),
         "config" => config_cmd(&cli, &dir),
         "status" => status_cmd(&dir),
@@ -174,7 +179,7 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
     if let Some(d) = cli.value("--data") {
         args.extend([String::from("--data"), String::from(d)]);
     }
-    again(dir, &args)
+    engine::run_again(dir, &args)
 }
 
 /// A worker in a terminal: lend until the system asks the program to stop.  When it is to
@@ -182,34 +187,6 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
 /// the data folder over.  Nobody watches a worker in a terminal: a new one that does not come
 /// up (it could not be started, or ended at once) must not be the end of the lending.  Then
 /// this one, old as it is, works on, and tries again later.
-fn again(dir: &str, args: &[String]) -> i32 {
-    loop {
-        let code = engine::run(dir);
-        if code != engine::EXIT_RESTART {
-            return code;
-        }
-        if bb_update::restart(args) && taken_over(dir) {
-            return 0;
-        }
-        // (said where it is seen: the log file is closed between two runs)
-        bb_core::util::err("bb-worker: the new version did not start (or ended at once): this one works on and tries again in ten minutes\n");
-        engine::defer_restarts(600_000);
-    }
-}
-
-/// whether another worker took the data folder over (holds its lock) within a few seconds
-fn taken_over(dir: &str) -> bool {
-    let lock = plat::fs::join(dir, "worker.lock");
-    let end = tick_ms() + 15_000;
-    while tick_ms() < end {
-        plat::sleep_ms(250);
-        // (a look takes the lock for an instant; the new worker tries more than once -- engine::run)
-        if plat::FileLock::acquire(&lock).is_none() {
-            return true;
-        }
-    }
-    false
-}
 
 /// bb-worker update [--check]
 fn update_cmd(cli: &Cli, dir: &str) -> i32 {
@@ -529,19 +506,22 @@ fn install_service(cli: &Cli, dir: &str) -> Result<String, String> {
 /// `service install` where the service is installed already (the line that set the machine up
 /// run again, or the command a second time): nothing is installed twice, and nothing is
 /// stopped -- a job may be running.  The worker that runs sees the new programs by itself and
-/// starts again with them once it has no job; all there is to do is to put the program where
-/// the service starts it from (Windows), and to start a service that does not run.
+/// starts again with them; all there is to do is to put the program where the service starts
+/// it from (Windows), to let jobs outlive the program in a unit from before 0.1.9 (Linux), and
+/// to start a service that does not run.
 fn service_again(exe: &str) -> Result<String, String> {
     svc::refresh_program(SERVICE, exe)?;
+    let kept = svc::keep_jobs(SERVICE)?;
     // (only one that stands still is started: one on its way up or down is left to get there)
     let stopped = plat::service::state(SERVICE) == plat::service::ServiceState::Stopped;
     if stopped {
         svc::start(SERVICE)?;
     }
     Ok(format!(
-        "The service {} is installed already{}.\nA worker that runs sees new programs by itself and starts again with them as soon as no job runs.\n(One from before 0.1.2 does not: `bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs.)\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
+        "The service {} is installed already{}.{}\nA worker that runs sees new programs by itself and starts again with them; the jobs that run then run on\n(a worker before 0.1.9 waits until no job runs, and one from before 0.1.2 does not start again by itself:\n`bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs).\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
         SERVICE,
-        if stopped { ": it was started" } else { " and running" }
+        if stopped { ": it was started" } else { " and running" },
+        if kept { "\nIts unit now lets the jobs run on when the program starts again (KillMode=process)." } else { "" }
     ))
 }
 

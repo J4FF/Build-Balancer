@@ -244,15 +244,11 @@ Aufträge dürfen Programme starten, die nach ihnen weiterlaufen (bb run --leave
 leicht, neben den anderen	light, beside the others
 Nicht angeschlossen	Not plugged in
 Dieses Laufwerk ist gerade nicht eingehängt.	This drive is not mounted right now.
-verleiht in einem anderen Fenster	lends in another window
 nicht mehr gekoppelt	no longer paired
-Ein anderer Worker verleiht schon	Another worker lends already
-Auf diesem Gerät läuft bereits ein Worker – im Fenster der Installationszeile, mit bb-worker run oder als Dienst. Er verleiht, und was hier eingestellt wird, gilt auch für ihn. Sobald er beendet ist, übernimmt die App von selbst.	A worker already runs on this machine – in the install line's window, with bb-worker run, or as the service. It lends, and what is set here applies to it as well. As soon as it ends, the app takes over by itself.
 Nicht mehr gekoppelt	No longer paired
 Das Relay lässt dieses Gerät nicht mehr zu: Es wurde am Hauptgerät entfernt oder anderswo neu gekoppelt. Am Hauptgerät mit „Gerät hinzufügen“ einen neuen Code holen und hier neu koppeln.	The relay no longer admits this machine: it was removed on the main machine, or paired anew elsewhere. Get a new code on the main machine with "Add a machine" and pair here again.
 Neu koppeln …	Pair again …
 Übernommen	Taken over
-Der andere Worker ist beendet: die App verleiht jetzt selbst.	The other worker has ended: the app lends from now on.
 „{}“ darf von dort aus einstellen, was dieses Gerät verleiht	“{}” may set from there what this machine lends
 Freigabe einstellen …	Set what it lends …
 Wird übernommen …	Being taken over …
@@ -300,3 +296,8 @@ Automatik: verleiht von selbst, was dort gerade frei ist – ohne den Nutzer zu 
 von selbst, was dort gerade frei ist · {} für Projekte	by itself what is free there right now · {} for projects
 Dieses Gerät meldet gerade keine Auslastung.	This machine tells no load right now.
 Das Gerät misst gerade zum ersten Mal – gleich ist die Auslastung da.	The machine is measuring for the first time – its load is there in a moment.
+Verleiht im Hintergrund – auch wenn dieses Fenster geschlossen ist.	Lends in the background – also when this window is closed.
+Beim Anmelden im Hintergrund starten (ohne Fenster)	Start in the background at login (without a window)
+startet …	starting …
+Autostart nicht geändert	Autostart not changed
+Noch da: dort läuft gerade ein Auftrag.	Still there: a job runs in it.

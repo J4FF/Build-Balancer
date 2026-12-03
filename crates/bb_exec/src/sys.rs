@@ -138,6 +138,8 @@ mod imp {
         fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
         fn CloseHandle(handle: isize) -> i32;
+        fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemCounters, size: u32) -> i32;
         fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
         fn FreeLibrary(module: isize) -> i32;
@@ -586,6 +588,25 @@ mod imp {
         out
     }
 
+    /// When a process started (its creation time: what tasks() says of it) and whether it
+    /// still runs -- a process that ended stays to be asked about while anyone holds it.
+    pub fn started(pid: u32) -> Option<(u64, bool)> {
+        const QUERY_LIMITED: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: the handle is checked and closed; the times are four live 64-bit values.
+        unsafe {
+            let h = OpenProcess(QUERY_LIMITED, 0, pid);
+            if h == 0 {
+                return None;
+            }
+            let (mut creation, mut exit, mut kernel, mut user, mut code) = (0u64, 0u64, 0u64, 0u64, 0u32);
+            let times = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
+            CloseHandle(h);
+            times.then_some((creation, running))
+        }
+    }
+
     pub fn rss(pid: u32) -> u64 {
         const QUERY_LIMITED: u32 = 0x1000;
         let mut c = MemCounters::default();
@@ -634,6 +655,7 @@ mod imp {
         fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
         fn signal(sig: c_int, handler: usize) -> usize;
         fn mach_timebase_info(info: *mut [u32; 2]) -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 
     /// struct sigaction of <sys/signal.h> as the kernel takes it (handler, mask, flags)
@@ -757,6 +779,29 @@ mod imp {
         pids().into_iter().filter_map(|pid| bsdinfo(pid).map(|info| ProcInfo { pid: pid as u32, parent: info[4], rss: 0 })).collect()
     }
 
+    /// pbi_start_tvsec and pbi_start_tvusec, the record's last two 64-bit values (bytes 120
+    /// and 128), as microseconds
+    fn start_of(info: &[u32; BSDINFO_SIZE / 4]) -> u64 {
+        let word = |at: usize| info[at / 4] as u64 | (info[at / 4 + 1] as u64) << 32;
+        word(120).saturating_mul(1_000_000).saturating_add(word(128))
+    }
+
+    /// when a process started (what tasks() says of it), and whether it still runs (not a zombie)
+    pub fn started(pid: u32) -> Option<(u64, bool)> {
+        /// pbi_status of a process that ended and was not waited for
+        const SZOMB: u32 = 5;
+        let info = bsdinfo(pid as i32)?;
+        Some((start_of(&info), info[1] != SZOMB))
+    }
+
+    /// end a process group: SIGKILL to every process in it
+    pub fn kill_group(pgid: u32) {
+        if pgid > 1 {
+            // SAFETY: a negative pid addresses a group, never this program's (the caller's job).
+            unsafe { kill(-(pgid as c_int), 9) };
+        }
+    }
+
     /// The processes this user may ask about (its own; all of them as root), each with its
     /// name, memory and processor time.
     pub fn tasks() -> Vec<Task> {
@@ -785,11 +830,7 @@ mod imp {
             }
             // (host_statistics, which cpu_times() reads, counts hundredths of a second)
             let nanos = (task[2] as u128 + task[3] as u128) * base[0] as u128 / base[1] as u128;
-            // when it started: pbi_start_tvsec and pbi_start_tvusec, the record's last two
-            // 64-bit values (bytes 120 and 128), as microseconds
-            let word = |at: usize| u64::from_ne_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
-            let start = word(120).saturating_mul(1_000_000).saturating_add(word(128));
-            out.push(Task { pid: pid as u32, parent: info[4], name, rss: task[1], private: task[1], cpu: (nanos / 10_000_000) as u64, start });
+            out.push(Task { pid: pid as u32, parent: info[4], name, rss: task[1], private: task[1], cpu: (nanos / 10_000_000) as u64, start: start_of(&info) });
         }
         out
     }
@@ -958,6 +999,109 @@ mod imp {
         read_proc(&format!("/proc/{}/status", pid)).and_then(|b| field_kb(&String::from_utf8_lossy(&b), "VmRSS:")).map_or(0, |kb| kb << 10)
     }
 
+    /// when a process started (ticks since the machine started: what tasks() says of it), and
+    /// whether it still runs (not a zombie)
+    pub fn started(pid: u32) -> Option<(u64, bool)> {
+        let stat = read_proc(&format!("/proc/{}/stat", pid))?;
+        let stat = String::from_utf8_lossy(&stat);
+        let values: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_ascii_whitespace().collect();
+        let start = values.get(19)?.parse::<u64>().ok()?;
+        Some((start, values.first().is_some_and(|s| *s != "Z" && *s != "X")))
+    }
+
+    /// end a process group: SIGKILL to every process in it
+    pub fn kill_group(pgid: u32) {
+        if pgid > 1 {
+            // SAFETY: kill takes values only; a negative pid addresses a group, never this
+            // program's (the caller's job).
+            unsafe { rt::os::syscall3(rt::os::SYS_KILL, (-(pgid as isize)) as usize, 9, 0) };
+        }
+    }
+
+    // Landlock (Linux 5.13 on): a process gives up writing anywhere but below some folders,
+    // without any privilege, and everything it starts afterwards has given it up as well.
+    // Reading and running programs stay as they were.
+    const SYS_LANDLOCK_CREATE_RULESET: usize = 444;
+    const SYS_LANDLOCK_ADD_RULE: usize = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: usize = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: usize = 1;
+    const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
+    const PR_SET_NO_NEW_PRIVS: usize = 38;
+    const O_PATH: usize = 0o10000000;
+    const O_CLOEXEC: usize = 0o2000000;
+    const AT_FDCWD: isize = -100;
+    /// what writes, in the rights of each version: write to a file, remove a folder or a file,
+    /// make a device, folder, file, socket, pipe, block device or link; (2) move or link a file
+    /// into another folder; (3) cut a file short
+    const WRITES_V1: u64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+    const REFER: u64 = 1 << 13;
+    const TRUNCATE: u64 = 1 << 14;
+
+    /// the version of Landlock this kernel speaks (0: none -- too old, or switched off)
+    pub fn landlock_version() -> u32 {
+        // SAFETY: the version query takes no buffer.
+        let r = unsafe { rt::os::syscall3(SYS_LANDLOCK_CREATE_RULESET, 0, 0, LANDLOCK_CREATE_RULESET_VERSION) };
+        if r > 0 { r as u32 } else { 0 }
+    }
+
+    /// Give up writing anywhere but below `folders` (each one that is there), for this thread
+    /// and all it starts from now on -> the Landlock version it was done with.
+    pub fn landlock(folders: &[String]) -> Result<u32, String> {
+        let version = landlock_version();
+        if version == 0 {
+            return Err(String::from("this kernel has no Landlock (Linux 5.13 or later, with Landlock switched on)"));
+        }
+        let mut handled = WRITES_V1;
+        if version >= 2 {
+            handled |= REFER;
+        }
+        if version >= 3 {
+            handled |= TRUNCATE;
+        }
+        // struct landlock_ruleset_attr: the first field is all the first version knows
+        let attr = [handled];
+        // SAFETY: the record is as long as the call is told.
+        let ruleset = unsafe { rt::os::syscall3(SYS_LANDLOCK_CREATE_RULESET, attr.as_ptr() as usize, 8, 0) };
+        if ruleset < 0 {
+            return Err(format!("Landlock refused a rule set (error {})", -ruleset));
+        }
+        let close = |fd: isize| {
+            // SAFETY: a descriptor this function opened.
+            unsafe { rt::os::syscall3(rt::os::SYS_CLOSE, fd as usize, 0, 0) };
+        };
+        for folder in folders {
+            let mut path: Vec<u8> = folder.as_bytes().to_vec();
+            path.push(0);
+            // SAFETY: the path ends with NUL; O_PATH opens nothing but a handle on the place.
+            let fd = unsafe { rt::os::syscall6(rt::os::SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, O_PATH | O_CLOEXEC, 0, 0, 0) };
+            if fd < 0 {
+                continue;
+            }
+            // struct landlock_path_beneath_attr (packed): the rights, then the folder's descriptor
+            let mut rule = [0u8; 12];
+            rule[..8].copy_from_slice(&handled.to_ne_bytes());
+            rule[8..].copy_from_slice(&(fd as i32).to_ne_bytes());
+            // SAFETY: the rule is the kernel's record of 12 bytes.
+            let r = unsafe { rt::os::syscall6(SYS_LANDLOCK_ADD_RULE, ruleset as usize, LANDLOCK_RULE_PATH_BENEATH, rule.as_ptr() as usize, 0, 0, 0) };
+            close(fd);
+            if r < 0 {
+                close(ruleset);
+                return Err(format!("Landlock refused the folder {} (error {})", folder, -r));
+            }
+        }
+        // (no program it starts may gain rights on the way: also no setuid program, sudo)
+        // SAFETY: prctl and restrict_self take values only.
+        let r = unsafe {
+            let n = rt::os::syscall6(rt::os::SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0);
+            if n < 0 { n } else { rt::os::syscall3(SYS_LANDLOCK_RESTRICT_SELF, ruleset as usize, 0, 0) }
+        };
+        close(ruleset);
+        if r < 0 {
+            return Err(format!("Landlock could not be switched on (error {})", -r));
+        }
+        Ok(version)
+    }
+
     /// every process with its name, memory and processor time: /proc/<pid>/status and stat
     pub fn tasks() -> Vec<Task> {
         let mut out = Vec::new();
@@ -1099,6 +1243,45 @@ pub fn rss(pid: u32) -> u64 {
 /// processes of this user only, unless run as root.)
 pub fn tasks() -> Vec<Task> {
     imp::tasks()
+}
+
+/// When a process started, as tasks() says (Task::start), and whether it still runs.  None:
+/// there is no such process, or this user may not ask about it.
+pub fn started(pid: u32) -> Option<(u64, bool)> {
+    if pid == 0 {
+        return None;
+    }
+    imp::started(pid)
+}
+
+/// whether the process `pid` that started at `start` still runs -- and not another one that
+/// got its id since
+pub fn alive(pid: u32, start: u64) -> bool {
+    started(pid).is_some_and(|(s, running)| running && s == start)
+}
+
+/// The Landlock version of this kernel (Linux; 0: none, and on every other system)
+pub fn landlock_version() -> u32 {
+    #[cfg(target_os = "linux")]
+    return imp::landlock_version();
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// Linux: give up writing anywhere but below `folders`, for this thread and all it starts
+/// from now on (Landlock) -> the version it was done with
+#[cfg(target_os = "linux")]
+pub fn landlock(folders: &[String]) -> Result<u32, String> {
+    imp::landlock(folders)
+}
+
+/// End every process of a process group at once (Linux, macOS: a job's process is the leader
+/// of a group of its own; Windows has none -- a job's processes end with its job object).
+pub fn kill_group(pgid: u32) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    imp::kill_group(pgid);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = pgid;
 }
 
 /// The graphics processors: `GpuMeter::new()` once, then `read()` for each look -> how busy
