@@ -253,6 +253,8 @@ gnome() {
     if [ "$fails" != 0 ]; then
         echo "      what the worker, Mutter, PipeWire and the window said:"
         tail -n 30 "$work/desk-gnome.out" "$work/mutter.out" "$work/pipewire.out" "$work/wev-gnome.out" 2>/dev/null | sed 's/^/      | /'
+        echo "      what reached the window, in short:"
+        grep -E "capabilities|enter|leave|button: |utf8: '.+'" "$work/wev-gnome.out" 2>/dev/null | head -n 40 | sed 's/^/      | /'
     fi
     worker_ends
 }
@@ -299,6 +301,8 @@ kde() {
     if [ "$fails" != 0 ]; then
         echo "      what the worker, KWin and the window said:"
         tail -n 30 "$work/desk-kde.out" "$work/kwin.out" "$work/wev-kde.out" 2>/dev/null | sed 's/^/      | /'
+        echo "      what reached the window, in short:"
+        grep -E "capabilities|enter|leave|button: |utf8: '.+'" "$work/wev-kde.out" 2>/dev/null | head -n 40 | sed 's/^/      | /'
     fi
     worker_ends
 }

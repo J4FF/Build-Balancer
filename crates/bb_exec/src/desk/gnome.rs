@@ -6,7 +6,11 @@
 //   Gnome::open() -> Gnome      RemoteDesktop.CreateSession; ScreenCast.CreateSession tied to
 //                               it (remote-desktop-session-id), RecordMonitor("" = the primary
 //                               one, cursor-mode 1: the pointer in the picture); Start; the
-//                               stream's PipeWireStreamAdded names the node pw.rs takes
+//                               session's keyboard made at once (VoidSymbol, which types
+//                               nothing: on a machine without a keyboard of its own the programs
+//                               get one only then, and bind it a moment later -- a key that came
+//                               before would be lost); the stream's PipeWireStreamAdded names
+//                               the node pw.rs takes
 //   Gnome::grab()               the newest picture of that stream
 //   Gnome::input(acts)          NotifyPointerMotionAbsolute (the stream's pixels),
 //                               NotifyPointerButton (evdev codes), NotifyPointerAxisDiscrete
@@ -61,6 +65,9 @@ pub const STOPPED: &str = "whoever sits at this machine stopped the sharing of i
 /// how long a picture or a start that failed waits for GNOME's Closed
 const CLOSED_MS: u64 = 1_000;
 
+/// the keysym that types nothing (X11's VoidSymbol)
+const VOID_SYMBOL: u32 = 0x00ff_ffff;
+
 /// Whether Mutter (`mutter`) said Closed of `session`, or says it within `ms` (the signals
 /// before it are read, too).
 fn closed_within(bus: &mut Bus, mutter: &str, session: &str, ms: u64) -> bool {
@@ -94,6 +101,12 @@ impl Gnome {
         // error: no new session until the view is over)
         if let Err(e) = bus.call(RD, &session, RD_SESSION, "Start", &[], &[]) {
             return Err(if closed_within(&mut bus, &mutter, &session, CLOSED_MS) { String::from(STOPPED) } else { format!("GNOME's remote desktop did not start: {}", e) });
+        }
+        // (the keyboard now, while the picture's stream comes: no layout has VoidSymbol, so
+        // Mutter types nothing for it -- it notes that it found no key -- and a key mapped to
+        // it is let go of again)
+        for down in [true, false] {
+            let _ = bus.call(RD, &session, RD_SESSION, "NotifyKeyboardKeysym", &[V::U(VOID_SYMBOL), V::B(down)], &[]);
         }
         let end = bb_core::util::tick_ms() + 5_000;
         let node = loop {
