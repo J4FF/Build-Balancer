@@ -7,6 +7,7 @@
 //   send(fd, bytes, fds)     all of it, the descriptors with the first part; SEND_MS at most
 //                            for an other end that reads nothing (half a message sent: the
 //                            socket is shut, as its stream is of no use any more)
+//   send_or_stop(.., stop)   as send, given up at once when the eventfd `stop` is signalled
 //   recv(fd, buf, fds)       what is there (0: the other end closed), descriptors appended
 //   ready(fds, ms)           which of them can be read (bit n: fds[n]), after ms at most
 //   read, pread              read(2) once; pread(2) from a place (a file others read, too)
@@ -121,6 +122,12 @@ pub fn peer_uid(fd: &Fd) -> Option<u32> {
 /// nothing is waited for SEND_MS at most; when half of `data` went out by then, the socket is
 /// shut (what is sent on it after would not be understood).
 pub fn send(fd: &Fd, data: &[u8], fds: &[i32]) -> Result<(), String> {
+    send_or_stop(fd, data, fds, -1)
+}
+
+/// As send(), and given up as soon as the eventfd `stop` (-1: none) is signalled while the
+/// other end reads nothing -- the socket is shut then as well when half of `data` went out.
+pub fn send_or_stop(fd: &Fd, data: &[u8], fds: &[i32], stop: i32) -> Result<(), String> {
     if fds.len() > FDS_MAX {
         return Err(String::from("too many descriptors for one message"));
     }
@@ -151,14 +158,15 @@ pub fn send(fd: &Fd, data: &[u8], fds: &[i32]) -> Result<(), String> {
             continue;
         }
         if r == EAGAIN {
-            // (the other end reads nothing just now: waited for until `end`)
+            // (the other end reads nothing just now: waited for until `end`, or `stop`)
             let left = end.saturating_sub(bb_core::util::tick_ms());
-            if left == 0 || poll(&[fd.0], POLLOUT, left.min(i32::MAX as u64) as i32)? == 0 {
+            let set = if left == 0 { 0 } else { poll(&[(fd.0, POLLOUT), (stop, POLLIN)], left.min(i32::MAX as u64) as i32)? };
+            if set & 1 == 0 || set & 2 != 0 {
                 if at > 0 {
                     // SAFETY: values only.
                     unsafe { syscall6(SYS_SHUTDOWN, fd.0 as usize, SHUT_RDWR, 0, 0, 0, 0) };
                 }
-                return Err(format!("the other end read nothing for {} seconds", SEND_MS / 1000));
+                return Err(if set & 2 != 0 { String::from("given up: the view ended") } else { format!("the other end read nothing for {} seconds", SEND_MS / 1000) });
             }
             continue;
         }
@@ -225,14 +233,16 @@ pub fn recv(fd: &Fd, buf: &mut [u8], fds: &mut Vec<Fd>, wait: bool) -> Result<Op
 /// Which of `fds` can be read (bit n: fds[n]; a closed or broken one counts as readable), after
 /// `ms` at most (negative: no limit).
 pub fn ready(fds: &[i32], ms: i32) -> Result<u32, String> {
-    poll(fds, POLLIN, ms)
+    let each: Vec<(i32, i32)> = fds.iter().map(|&f| (f, POLLIN)).collect();
+    poll(&each, ms)
 }
 
-/// Which of `fds` are ready for `events` (POLLIN, POLLOUT; a closed or broken one counts as
-/// ready), after `ms` at most (negative: no limit; a signal meanwhile does not make it longer).
-fn poll(fds: &[i32], events: i32, ms: i32) -> Result<u32, String> {
+/// Which of `fds` are ready for their events (POLLIN, POLLOUT; a closed or broken one counts
+/// as ready; a negative descriptor never is), after `ms` at most (negative: no limit; a signal
+/// meanwhile does not make it longer).
+fn poll(fds: &[(i32, i32)], ms: i32) -> Result<u32, String> {
     // struct pollfd: fd, events, revents
-    let mut p: Vec<[i32; 2]> = fds.iter().map(|&f| [f, events]).collect();
+    let mut p: Vec<[i32; 2]> = fds.iter().map(|&(f, events)| [f, events]).collect();
     let end = bb_core::util::tick_ms() + ms.max(0) as u64;
     let mut wait = ms;
     loop {

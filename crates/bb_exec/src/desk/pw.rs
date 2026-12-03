@@ -290,6 +290,8 @@ struct Client {
     format: Option<(u32, u32, u32)>,
     /// whether a format was agreed on once (a new one may follow: another size of the screen)
     had_format: bool,
+    /// the eventfd Capture's drop signals: a send waiting for PipeWire gives up on it
+    stop: i32,
 }
 
 /// A stream's pictures, taken by a thread of its own; dropped, the node and its link go.
@@ -308,11 +310,12 @@ pub fn start(target: u32) -> Result<Capture, String> {
     let remote = plat::env("PIPEWIRE_REMOTE").filter(|r| !r.is_empty()).unwrap_or_else(|| String::from("pipewire-0"));
     let path = if remote.starts_with('/') { remote } else { format!("{}/{}", runtime, remote) };
     let sock = unix::connect(&path).map_err(|e| format!("PipeWire is not there: {}", e))?;
-    let mut c = Client { sock, inbuf: Vec::new(), infds: Vec::new(), seq: 0, target, node_id: None, mems: Vec::new(), activation: None, wake: None, peers: Vec::new(), io: None, buffers: Vec::new(), format: None, had_format: false };
-    c.hello()?;
-    let shared = Arc::new(Shared { frame: Mutex::new(None), error: Mutex::new(String::new()), stop: AtomicBool::new(false) });
+    // (the eventfd lives in Capture, which joins the thread before it goes)
     let stop = unix::eventfd()?;
     let stop_raw = stop.raw();
+    let mut c = Client { sock, inbuf: Vec::new(), infds: Vec::new(), seq: 0, target, node_id: None, mems: Vec::new(), activation: None, wake: None, peers: Vec::new(), io: None, buffers: Vec::new(), format: None, had_format: false, stop: stop_raw };
+    c.hello()?;
+    let shared = Arc::new(Shared { frame: Mutex::new(None), error: Mutex::new(String::new()), stop: AtomicBool::new(false) });
     let s2 = shared.clone();
     let thread = plat::thread_spawn(0, Box::new(move || {
         if let Err(e) = c.run(&s2, stop_raw) {
@@ -369,7 +372,7 @@ impl Client {
         m.extend_from_slice(&(fds.len() as u32).to_le_bytes());
         m.extend_from_slice(body);
         self.seq = self.seq.wrapping_add(1) & 0x7fff_ffff;
-        unix::send(&self.sock, &m, fds)
+        unix::send_or_stop(&self.sock, &m, fds, self.stop)
     }
 
     /// the first messages: who we are, our node and its port
@@ -505,6 +508,10 @@ impl Client {
                     None => {}
                 }
                 while let Some((id, op, body, fds)) = self.message() {
+                    // (the view ended: not one more message is answered)
+                    if shared.stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     let before = self.format;
                     self.handle(id, op, &body, fds)?;
                     if self.format != before {

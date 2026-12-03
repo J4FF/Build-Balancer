@@ -17,8 +17,9 @@
 //                        (version 4, Plasma 5.27 on): keys and text by the key and level the
 //                        layout in use has for them (xkb.rs; the layout's number from
 //                        org.kde.keyboard), Shift and AltGr pressed for the level.  A layout
-//                        that cannot be read: keyboard_keysym (version 6, Plasma 6.5), or keys
-//                        as on a US layout and no text
+//                        that cannot be read: keys by keyboard_keysym (version 6, Plasma 6.5)
+//                        or as on a US layout, and no text (KWin would leave out what it
+//                        lacks without a word)
 //
 // What cannot be done (a key or character the layout has not) is said before any step goes,
 // and the connection stays.  One that breaks is made anew -- the buttons it held stay noted,
@@ -354,7 +355,8 @@ impl Kde {
                                 level_keys(k, *g, level, &mut held).map_err(|e| format!("{} (for {:?})", e, c))?;
                                 tap(&mut ops, code, &held);
                             }
-                            None if v >= 6 => ops.extend([Op::Sym(syms[0], true), Op::Sym(syms[0], false)]),
+                            // (keyboard_keysym would leave out a character KWin's layout has not,
+                            // and say nothing of it)
                             None => return Err(String::from("this KWin types text only by its keyboard layout, which it did not give (keys one by one work)")),
                         }
                     }
