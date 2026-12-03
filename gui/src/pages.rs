@@ -71,6 +71,14 @@ fn shot_section(g: &mut Gui, ui: &mut Ui, base: u32) {
     }
     if !g.shot_error.is_empty() {
         ui.infobar(base + 33, IB_ERROR, t("Kein Bild"), &g.shot_error.clone());
+        if g.shot.is_none() && !busy {
+            ui.next_flags(ST_COMPACT);
+            if ui.button(base + 29, t("Noch einmal versuchen")) & EV_ACT != 0 {
+                if let Some(w) = g.shot_worker.clone() {
+                    g.take_shot(ui, &w);
+                }
+            }
+        }
     }
 }
 
