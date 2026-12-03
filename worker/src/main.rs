@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 use bb_core::util::{out, size_text, tick_ms, Cli};
 use bb_exec::svc;
 use bb_worker::engine::not_paired;
-use bb_worker::{cleanup, config, engine, join, load};
+use bb_worker::{cleanup, config, engine, host, join, load};
 
 const SERVICE: &str = if cfg!(windows) {
     "BuildBalancerWorker"
@@ -277,17 +277,20 @@ fn project_lines(dir: &str) -> String {
 /// (bb top there), looked at here over a second, and what it would lend by itself right now
 fn top_cmd(dir: &str) -> i32 {
     // A worker that lends on this data folder (it holds the lock, and wrote its process id):
-    // what it started are its jobs.  The worker itself knows them better -- it keeps what a
-    // job's processes started after their parent ended --, so a job's program may show
-    // here without its mark, never another program with it.
+    // what it started are its jobs -- a job runs in a host process of its own, which the
+    // worker started (Windows says so), or which is on its own (Linux, macOS: its job folder
+    // names it).  The worker itself knows them better -- it keeps what a job's processes
+    // started after their parent ended --, so a job's program may show here without its
+    // mark, never another program with it.
     let lending = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none();
     let worker = if lending { plat::read_file(&engine::pid_file(dir)).and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u32>().ok()).unwrap_or(0) } else { 0 };
+    let hosts = if lending { host::running(dir) } else { Vec::new() };
     let (mut meter, mut gpu) = (bb_exec::LoadMeter::new(), bb_exec::sys::GpuMeter::new());
     meter.look();
     gpu.read();
     plat::sleep_ms(1000);
     let (look, (gpus, gpu_of)) = (meter.look(), gpu.read());
-    let jobs: Vec<u32> = look.tasks.iter().filter(|t| worker != 0 && t.parent == worker).map(|t| t.pid).collect();
+    let jobs: Vec<u32> = look.tasks.iter().filter(|t| (worker != 0 && t.parent == worker) || hosts.contains(&t.parent) || hosts.contains(&t.pid)).map(|t| t.pid).collect();
     let snap = load::Snapshot::of(&look, &gpus, &gpu_of, &jobs, worker, bb_core::util::now());
     let (cpus, ram_total, ram_free) = (plat::cpu_count().max(1), plat::mem_total(), bb_exec::sys::mem_available());
     let c = config::load(dir).unwrap_or_default();

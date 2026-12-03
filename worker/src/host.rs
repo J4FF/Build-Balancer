@@ -153,3 +153,22 @@ pub fn run(dir: &str) -> i32 {
     drop(p);
     0
 }
+
+/// The hosts of the jobs that run on a worker's data folder right now: their process ids
+/// (`bb-worker top` marks what they started as the jobs').
+pub fn running(data_dir: &str) -> Vec<u32> {
+    let root = plat::fs::join(data_dir, "jobs");
+    let mut hosts = Vec::new();
+    for e in plat::fs::read_dir(&root).unwrap_or_default() {
+        let jd = plat::fs::join(&root, &e.name);
+        if plat::file_exists(&path(&jd, "exit")) == 1 {
+            continue;
+        }
+        if let Some((pid, start)) = read_id(&jd, "host.pid")
+            && bb_exec::sys::alive(pid, start)
+        {
+            hosts.push(pid);
+        }
+    }
+    hosts
+}

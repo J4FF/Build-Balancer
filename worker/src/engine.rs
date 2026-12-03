@@ -345,6 +345,22 @@ impl Engine {
         if !w.sched.lock().cores.pinning() {
             plat::log_warn("worker", "jobs cannot be pinned to processors on this machine; they get the lent number as a hint only");
         }
+        // The jobs that ran on in their hosts while no worker was here hold their processors
+        // and their workspaces before the scheduler first looks: a job that waited would
+        // otherwise start beside them.
+        let adopted: Vec<(Arc<Running>, job::RunInfo)> = adopt
+            .into_iter()
+            .map(|(spec, info)| {
+                let mut s = w.sched.lock();
+                if !info.light {
+                    s.cores.claim(info.mask);
+                }
+                let r = Arc::new(Running { ram: info.ram, spec, state: Mutex::new(String::from(proto::ST_RUNNING)), cpu: info.cpu, mask: info.mask, started: info.started, cancel: AtomicBool::new(false), rss: AtomicU64::new(0), pids: Mutex::new(Vec::new()), kill: Mutex::new(None), hosted: AtomicBool::new(true) });
+                s.running.push(r.clone());
+                s.dirty = true;
+                (r, info)
+            })
+            .collect();
         let (w1, w2, w3) = (w.clone(), w.clone(), w.clone());
         // without the inbox no order would ever arrive, without the scheduler none would start:
         // a worker that looks alive and does nothing is worse than one that does not start
@@ -367,19 +383,8 @@ impl Engine {
         if plat::thread_spawn(0, Box::new(move || tools_loop(&w2))).is_none() {
             plat::log_warn("worker", "the build tools of this machine could not be looked for (no thread)");
         }
-        // the jobs that ran on in their hosts while no worker was here: taken over, each
-        // with the processors it holds
-        for (spec, info) in adopt {
-            let r = {
-                let mut s = w.sched.lock();
-                if !info.light {
-                    s.cores.claim(info.mask);
-                }
-                let r = Arc::new(Running { ram: info.ram, spec, state: Mutex::new(String::from(proto::ST_RUNNING)), cpu: info.cpu, mask: info.mask, started: info.started, cancel: AtomicBool::new(false), rss: AtomicU64::new(0), pids: Mutex::new(Vec::new()), kill: Mutex::new(None), hosted: AtomicBool::new(true) });
-                s.running.push(r.clone());
-                s.dirty = true;
-                r
-            };
+        // ... and are followed from here on
+        for (r, info) in adopted {
             let w5 = w.clone();
             if plat::thread_spawn(0, Box::new(move || job::adopt(w5, r, info))).is_none() {
                 plat::log_error("worker", "a job that ran on could not be taken over (no thread)");
