@@ -506,7 +506,7 @@ remote control either.
 | --- | --- |
 | Windows | as if the person who is logged in used them; not in windows of programs run as administrator, not on the lock screen or in a "User Account Control" question (Windows lets no ordinary program reach them); a worker that runs as a service has no screen |
 | macOS | the worker needs the right "Accessibility" besides "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
-| Linux | as the pictures, with nothing to install: GNOME's remote desktop (it types the characters its keyboard layout has, and leaves out others without a word), KWin's input for programs (Plasma 6 types any text; 5.27 keys and shortcuts, but no text), XTEST on X11. Other Wayland compositors: `ydotool` with its `ydotoold` running (1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner) |
+| Linux | as the pictures, with nothing to install: GNOME's remote desktop, KWin's input for programs (Plasma 5.27 and later), XTEST on X11. On GNOME and KDE text is typed with the keyboard layout in use: a character it has not is refused before anything is typed (GNOME leaves out one that only another of its layouts has); X11 types any character. Other Wayland compositors, and GNOME or KDE when they give no session: `ydotool` with its `ydotoold` running (1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner) |
 
 The screen travels in pieces of 256 × 256 pixels, and only the ones that changed: several
 pictures a second on Windows and Linux, about three on macOS (and with a Linux tool such as
@@ -776,8 +776,8 @@ too much is ended on both systems), tasks at once in separate slots, worker choi
   only (rustup in your profile). On those systems the app, or `bb-worker run` in a terminal,
   is the better choice for now.
 - The remote control has been used on Windows. On Linux the CI tries it against GNOME, KDE
-  and X11 desktops that run without a screen; on macOS it is built the same way. Neither has
-  been tried on a real desktop yet.
+  and X11 desktops that run without a screen (with a window that tells what reached it); on
+  macOS it is built the same way. Neither has been tried on a real desktop yet.
 - Releases have programs for Linux and Windows on x86-64 and for macOS on Apple silicon. Other
   systems (a Raspberry Pi, an Intel Mac) build from the source.
 

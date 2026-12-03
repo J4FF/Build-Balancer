@@ -1,5 +1,6 @@
 // keys -- the names of keys (proto::KEYS, a letter, a digit) as X11 keysyms (X11, GNOME, KWin)
-// and as codes of Linux's input layer (KWin before Plasma 6.x's keysyms); the wheel in notches
+// and as codes of Linux's input layer (KWin when its layout cannot be read: as on a US one);
+// the keysyms a character may be typed with; the wheel in notches
 
 pub const SHIFT_L: u32 = 0xffe1;
 pub const CONTROL_L: u32 = 0xffe3;
@@ -38,14 +39,15 @@ pub fn keysym(key: &str) -> Option<u32> {
     })
 }
 
-/// the keysym that types `c`: Latin-1 as it is, a line break as Return, a tab as Tab, the rest
-/// as Unicode keysyms (0x01000000 + the code point)
-pub fn char_keysym(c: char) -> u32 {
+/// the keysyms a layout may type `c` with: the Latin-1 or named one, the Unicode one
+/// (0x01000000 + the code point); a line break is Return, a tab Tab
+pub fn char_keysyms(c: char) -> [u32; 2] {
     match c {
-        '\n' => 0xff0d,
-        '\t' => 0xff09,
-        ' '..='~' | '\u{a0}'..='\u{ff}' => c as u32,
-        _ => 0x0100_0000 + c as u32,
+        '\n' => [0xff0d, 0],
+        '\t' => [0xff09, 0],
+        ' '..='~' | '\u{a0}'..='\u{ff}' => [c as u32, 0],
+        '\u{20ac}' => [0x20ac, 0x0100_20ac],
+        _ => [0x0100_0000 + c as u32, 0],
     }
 }
 

@@ -10,7 +10,8 @@
 # For a CI runner or a machine made for it: it starts desktops and moves their pointers.  It
 # needs Xvfb, xauth, xdotool and xev (X11), dbus-daemon, dbus-send, pipewire and mutter
 # (GNOME), kwin_wayland (KDE); a desktop whose programs are missing, or that does not start
-# here, is skipped with what it said.
+# here, is skipped with what it said.  With wev, a window on GNOME and KDE tells what reached
+# it: the click and the text.
 set -u
 [ "${BB_DESK_TEST:-}" = 1 ] || {
     echo "this test starts desktops and moves their pointers: set BB_DESK_TEST=1 on a machine made for it"
@@ -35,6 +36,12 @@ pids=""
 
 cleanup() {
     for p in $pids; do kill -9 "$p" 2>/dev/null; done
+    wait 2>/dev/null
+    # (a program a desktop started may still write into its runtime folder for a moment)
+    for _ in 1 2 3 4 5; do
+        rm -rf "$work" 2>/dev/null && return
+        sleep 1
+    done
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -128,6 +135,24 @@ session_bus() { # name
 owner() { # name on the bus -> yes when a program has it
     DBUS_SESSION_BUS_ADDRESS="$bus" dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner "string:$1" 2>/dev/null | grep -q "boolean true" && echo yes
 }
+# A window that tells what reaches it (wev), on the Wayland display $1 of the runtime folder
+# $run; saw_in checks its output.
+window() { # display, output file
+    has wev stdbuf || return 1
+    env -i HOME="$work/home" PATH="$PATH" XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY="$1" stdbuf -oL wev >"$2" 2>&1 &
+    started $!
+    # (the window is there once the compositor told it of a size)
+    there() { grep -q configure "$2" 2>/dev/null && echo yes; }
+    wait_for 10 there >/dev/null
+}
+saw_in() { grep -q -- "$2" "$1" && echo yes; }
+# What a window saw: the click, and the text typed (H with Shift, and !), in that order.
+window_saw() { # label, worker, wev's output
+    ok "$1: a click on the window" "$bb" input "$2" click 400 300
+    ok "$1: text into it" "$bb" input "$2" type 'H!'
+    check "$1: ... the click reached it" yes "$(wait_for 5 saw_in "$3" "button: 272")"
+    check "$1: ... and the text" "yes yes" "$(wait_for 5 saw_in "$3" "utf8: 'H'") $(wait_for 5 saw_in "$3" "utf8: '!'")"
+}
 # The steps every desktop takes: a picture, the pointer moved twice, a click, the wheel, a key
 # with ctrl.  Where the pointer is drawn into the picture (GNOME, KDE; X11's GetImage leaves
 # it out) the two pictures after the moves differ.  Text comes after, as each desktop tells
@@ -208,14 +233,26 @@ gnome() {
     }
     worker_in desk-gnome DBUS_SESSION_BUS_ADDRESS="$bus" WAYLAND_DISPLAY="$(display)" XDG_SESSION_TYPE=wayland
     steps GNOME desk-gnome 1280x720 yes
-    ok "GNOME: text" "$bb" input desk-gnome type 'H!é'
-    # the view is over: its remote desktop session ends with it (the sharing sign goes)
-    sessions() { in_gnome dbus-send --session --print-reply --dest=org.gnome.Mutter.RemoteDesktop /org/gnome/Mutter/RemoteDesktop/Session org.freedesktop.DBus.Introspectable.Introspect 2>/dev/null | grep -c '<node name='; }
+    ok "GNOME: text" "$bb" input desk-gnome type 'H!'
+    # (é is not on the layout GNOME has here: said, and nothing typed)
+    "$bb" input desk-gnome type 'aé' >"$work/out" 2>&1
+    check "GNOME: a character the layout has not is refused" 1 "$(grep -c "have no 'é'" "$work/out")"
+    if window "$(display)" "$work/wev-gnome.out"; then
+        window_saw GNOME desk-gnome "$work/wev-gnome.out"
+    else
+        skip "GNOME: what reaches a window (wev is not installed, or its window did not come)" "$work/wev-gnome.out"
+    fi
+    # the view is over: its remote desktop session ends with it (the sharing sign goes) -- only
+    # an answer of Mutter's counts
+    sessions() {
+        in_gnome dbus-send --session --print-reply --dest=org.gnome.Mutter.RemoteDesktop /org/gnome/Mutter/RemoteDesktop/Session org.freedesktop.DBus.Introspectable.Introspect >"$work/introspect.out" 2>&1 || return 1
+        grep -c '<node name=' "$work/introspect.out"
+    }
     none_left() { [ "$(sessions)" = 0 ] && echo yes; }
     check "GNOME: the remote desktop session ends with the view" yes "$(wait_for 15 none_left)"
     if [ "$fails" != 0 ]; then
-        echo "      what the worker, Mutter and PipeWire said:"
-        tail -n 30 "$work/desk-gnome.out" "$work/mutter.out" "$work/pipewire.out" | sed 's/^/      | /'
+        echo "      what the worker, Mutter, PipeWire and the window said:"
+        tail -n 30 "$work/desk-gnome.out" "$work/mutter.out" "$work/pipewire.out" "$work/wev-gnome.out" 2>/dev/null | sed 's/^/      | /'
     fi
     worker_ends
 }
@@ -232,27 +269,36 @@ kde() {
         return
     }
     kde_vars="DBUS_SESSION_BUS_ADDRESS=$bus XDG_DATA_HOME=$work/kde-data XDG_CONFIG_HOME=$work/kde-config XDG_CACHE_HOME=$work/kde-cache XDG_SESSION_TYPE=wayland"
+    # (Qt writes to the journal when it may: here to the file)
     # shellcheck disable=SC2086 # (the variables: one word each)
-    env -i HOME="$work/home" PATH="$PATH" XDG_RUNTIME_DIR="$run" $kde_vars kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket wayland-desk --width 1280 --height 720 >"$work/kwin.out" 2>&1 &
+    env -i HOME="$work/home" PATH="$PATH" XDG_RUNTIME_DIR="$run" QT_FORCE_STDERR_LOGGING=1 $kde_vars kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket wayland-desk --width 1280 --height 720 >"$work/kwin.out" 2>&1 &
     started $!
+    kwin_pid=$!
     shots_there() { DBUS_SESSION_BUS_ADDRESS="$bus" dbus-send --session --print-reply --dest=org.kde.KWin /org/kde/KWin/ScreenShot2 org.freedesktop.DBus.Properties.Get string:org.kde.KWin.ScreenShot2 string:Version 2>/dev/null | grep -q uint32 && echo yes; }
     kde_up() { [ -S "$run/wayland-desk" ] && [ "$(owner org.kde.KWin)" = yes ] && shots_there; }
     wait_for 60 kde_up >/dev/null || {
-        skip "KDE: KWin did not start, or has no ScreenShot2 (it needs OpenGL)" "$work/kwin.out"
+        # (which of it is missing)
+        alive=no
+        kill -0 "$kwin_pid" 2>/dev/null && alive=yes
+        skip "KDE: KWin did not start, or has no ScreenShot2 (it needs OpenGL): running $alive, display $([ -S "$run/wayland-desk" ] && echo yes || echo no), on the bus $(owner org.kde.KWin || echo no), ScreenShot2 $(shots_there || echo no)" "$work/kwin.out"
         return
     }
     # shellcheck disable=SC2086
     worker_in desk-kde WAYLAND_DISPLAY=wayland-desk $kde_vars
     steps KDE desk-kde 1280x720 yes
     check "KDE: the worker wrote the desktop file that lets it" 1 "$(ls "$work/kde-data/applications" 2>/dev/null | grep -c '^buildbalancer-remote-bb-worker\.desktop$')"
-    "$bb" input desk-kde type 'H!é' >"$work/out" 2>&1
-    if [ $? = 0 ]; then echo "ok    KDE: text"; else
-        # (Plasma 5.27 types keys, but no text)
-        check "KDE: text, or why this KWin types none" 1 "$(grep -c "types no text" "$work/out")"
+    ok "KDE: text" "$bb" input desk-kde type 'H!'
+    # (é is not on the layout KWin has here: said, and nothing typed)
+    "$bb" input desk-kde type 'aé' >"$work/out" 2>&1
+    check "KDE: a character the layout has not is refused" 1 "$(grep -c "has no 'é'" "$work/out")"
+    if window wayland-desk "$work/wev-kde.out"; then
+        window_saw KDE desk-kde "$work/wev-kde.out"
+    else
+        skip "KDE: what reaches a window (wev is not installed, or its window did not come)" "$work/wev-kde.out"
     fi
     if [ "$fails" != 0 ]; then
-        echo "      what the worker and KWin said:"
-        tail -n 30 "$work/desk-kde.out" "$work/kwin.out" | sed 's/^/      | /'
+        echo "      what the worker, KWin and the window said:"
+        tail -n 30 "$work/desk-kde.out" "$work/kwin.out" "$work/wev-kde.out" 2>/dev/null | sed 's/^/      | /'
     fi
     worker_ends
 }

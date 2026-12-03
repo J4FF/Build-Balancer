@@ -9,7 +9,8 @@
 //   Wl::request(object, opcode, args)               one request
 //   Wl::roundtrip()          wl_display.sync and its done -- an error the compositor sent
 //                            meanwhile (wl_display.error) is Err; the events for the objects
-//                            made here are kept until events(object) takes them
+//                            made here are kept until events(object) takes them, the
+//                            descriptors that came with them until take_fd() does
 
 use alloc::format;
 use alloc::string::String;
@@ -35,6 +36,8 @@ pub struct Wl {
     globals: Vec<(u32, String, u32)>,
     /// the events for objects of this program's: object, opcode, arguments
     events: Vec<(u32, u16, Vec<u8>)>,
+    /// the descriptors that came with them, in their order (wl_keyboard.keymap's)
+    fds: Vec<Fd>,
 }
 
 /// the events kept at most (the oldest go)
@@ -50,7 +53,7 @@ impl Wl {
             format!("{}/{}", runtime, display)
         };
         let sock = unix::connect(&path).map_err(|e| format!("the Wayland display is not there: {}", e))?;
-        let mut wl = Wl { sock, next: 3, inbuf: Vec::new(), globals: Vec::new(), events: Vec::new() };
+        let mut wl = Wl { sock, next: 3, inbuf: Vec::new(), globals: Vec::new(), events: Vec::new(), fds: Vec::new() };
         wl.request(DISPLAY, 1, &[Arg::U(REGISTRY)])?;
         wl.roundtrip()?;
         Ok(wl)
@@ -117,6 +120,11 @@ impl Wl {
         out
     }
 
+    /// The first descriptor an event brought that was not taken yet.
+    pub fn take_fd(&mut self) -> Option<Fd> {
+        (!self.fds.is_empty()).then(|| self.fds.remove(0))
+    }
+
     /// Wait until the compositor did everything sent so far.
     pub fn roundtrip(&mut self) -> Result<(), String> {
         let cb = self.next;
@@ -169,11 +177,14 @@ impl Wl {
                 return Err(String::from("the Wayland display did not answer in time"));
             }
             let mut buf = alloc::vec![0u8; 16 << 10];
-            let mut fds = Vec::new();
-            match unix::recv(&self.sock, &mut buf, &mut fds, false)? {
+            match unix::recv(&self.sock, &mut buf, &mut self.fds, false)? {
                 Some(0) => return Err(String::from("the Wayland display closed the connection")),
                 Some(n) => self.inbuf.extend_from_slice(&buf[..n]),
                 None => {}
+            }
+            // (a few at most: the oldest go)
+            while self.fds.len() > 16 {
+                self.fds.remove(0);
             }
         }
     }

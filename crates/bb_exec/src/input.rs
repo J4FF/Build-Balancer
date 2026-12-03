@@ -13,9 +13,10 @@
 //            Settings, Privacy & Security), which the system asks whoever sits there for once.
 //   Linux    what the desktop has itself (desk/): GNOME's remote desktop on Wayland, KWin's
 //            fake input on KDE, XTEST on X11 desktops -- on the display this program was
-//            started in, as screen.rs.  Other Wayland compositors: ydotool (its service
-//            ydotoold has to run, and the pointer lands where it should only with the display
-//            at 100 % and no pointer acceleration: ydotool moves it by relative steps).
+//            started in, as screen.rs.  Other Wayland compositors, and those of them that gave
+//            no session just now (not after GNOME's "Stop"): ydotool (its service ydotoold has
+//            to run, and the pointer lands where it should only with the display at 100 % and
+//            no pointer acceleration: ydotool moves it by relative steps) or xdotool on X11.
 
 use alloc::format;
 use alloc::string::String;
@@ -124,6 +125,17 @@ mod linux {
     const TOOL_MS: u64 = 10_000;
 
     pub fn send(acts: &[Act]) -> Result<(), String> {
+        // (a desktop with a way of its own that gave no session just now: said, too)
+        let why = crate::desk::why_not();
+        tools(acts, why.is_some()).map_err(|e| match why {
+            Some(w) => format!("{} -- and {}", w, e),
+            None => e,
+        })
+    }
+
+    /// the steps through ydotool or xdotool (`own`: the desktop has a way of its own, which
+    /// failed)
+    fn tools(acts: &[Act], own: bool) -> Result<(), String> {
         let wayland = plat::env("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
         let x11 = plat::env("DISPLAY").is_some_and(|d| !d.is_empty());
         if !wayland && !x11 {
@@ -137,7 +149,9 @@ mod linux {
         } else if x11 && has("xdotool") {
             "xdotool"
         } else {
-            return Err(String::from(if wayland {
+            return Err(String::from(if own {
+                "no program for the mouse and keyboard is installed"
+            } else if wayland {
                 "this desktop has no way of its own for the mouse and keyboard from elsewhere, and no program for them is installed: ydotool (its service ydotoold has to run)"
             } else {
                 "no program for the mouse and keyboard is installed: xdotool"

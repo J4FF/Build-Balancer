@@ -3,12 +3,17 @@
 //
 //   Fd                       a descriptor, closed when dropped
 //   connect(path)            a stream socket to a path ("@name": the abstract name space)
-//   send(fd, bytes, fds)     all of it, the descriptors with the first part
+//   peer_uid(fd)             the user of the program at the other end of it
+//   send(fd, bytes, fds)     all of it, the descriptors with the first part; SEND_MS at most
+//                            for an other end that reads nothing (half a message sent: the
+//                            socket is shut, as its stream is of no use any more)
 //   recv(fd, buf, fds)       what is there (0: the other end closed), descriptors appended
 //   ready(fds, ms)           which of them can be read (bit n: fds[n]), after ms at most
+//   read, pread              read(2) once; pread(2) from a place (a file others read, too)
 //   pipe(), eventfd_*        a pipe; an eventfd counted down and up
 //   Map::new(fd, at, len)    a shared mapping; its words read and written, and copied out
-//   readlink, uid, now_ns    a link's target, the user, the monotonic clock
+//   readlink, uid, owner    a link's target, the user, the user a file belongs to
+//   now_ns                   the monotonic clock
 //
 // The one file of desk/ with `unsafe`: every pointer handed to the kernel lives in this file's
 // frames, and Map checks every place it reads or writes against its length.
@@ -18,7 +23,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use rt::os::{syscall6, SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_CONNECT, SYS_EVENTFD2, SYS_GETUID, SYS_MMAP, SYS_MUNMAP, SYS_PIPE2, SYS_READ, SYS_READLINKAT, SYS_RECVMSG, SYS_SENDMSG, SYS_SOCKET, SYS_WRITE};
+use rt::os::{syscall6, SYS_CLOCK_GETTIME, SYS_CLOSE, SYS_CONNECT, SYS_EVENTFD2, SYS_GETSOCKOPT, SYS_GETUID, SYS_MMAP, SYS_MUNMAP, SYS_NEWFSTATAT, SYS_PIPE2, SYS_PREAD64, SYS_READ, SYS_READLINKAT, SYS_RECVMSG, SYS_SENDMSG, SYS_SHUTDOWN, SYS_SOCKET, SYS_WRITE};
 
 const AF_UNIX: usize = 1;
 const SOCK_STREAM: usize = 1;
@@ -26,13 +31,20 @@ const SOCK_CLOEXEC: usize = 0x80000;
 const O_CLOEXEC: usize = 0x80000;
 const MSG_NOSIGNAL: usize = 0x4000;
 const MSG_DONTWAIT: usize = 0x40;
+const MSG_CTRUNC: usize = 0x8;
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 const SOL_SOCKET: i32 = 1;
+const SO_PEERCRED: usize = 17;
 const SCM_RIGHTS: i32 = 1;
+const SHUT_RDWR: usize = 2;
+const POLLIN: i32 = 1;
+const POLLOUT: i32 = 4;
 const EINTR: isize = -4;
 const EAGAIN: isize = -11;
 /// descriptors one message carries at most here
 const FDS_MAX: usize = 28;
+/// how long a send waits for an other end that reads nothing
+const SEND_MS: u64 = 5_000;
 
 /// a descriptor of this process, closed when dropped
 #[derive(Debug)]
@@ -95,13 +107,26 @@ pub fn connect(path: &str) -> Result<Fd, String> {
     }
 }
 
-/// Send all of `data`, the descriptors `fds` with its first part.
+/// The user of the program at the other end of the socket `fd` (None: not known).
+pub fn peer_uid(fd: &Fd) -> Option<u32> {
+    // struct ucred: pid, uid, gid
+    let mut cred = [0u32; 3];
+    let mut len = 12u32;
+    // SAFETY: cred and len live during the call; the kernel writes at most len bytes.
+    let r = unsafe { syscall6(SYS_GETSOCKOPT, fd.0 as usize, SOL_SOCKET as usize, SO_PEERCRED, cred.as_mut_ptr() as usize, &mut len as *mut u32 as usize, 0) };
+    (r == 0 && len >= 8).then_some(cred[1])
+}
+
+/// Send all of `data`, the descriptors `fds` with its first part.  An other end that reads
+/// nothing is waited for SEND_MS at most; when half of `data` went out by then, the socket is
+/// shut (what is sent on it after would not be understood).
 pub fn send(fd: &Fd, data: &[u8], fds: &[i32]) -> Result<(), String> {
     if fds.len() > FDS_MAX {
         return Err(String::from("too many descriptors for one message"));
     }
     let mut at = 0usize;
     let mut fds = fds;
+    let end = bb_core::util::tick_ms() + SEND_MS;
     while at < data.len() || !fds.is_empty() {
         let rest = &data[at..];
         let iov = [rest.as_ptr() as usize, rest.len()];
@@ -121,8 +146,20 @@ pub fn send(fd: &Fd, data: &[u8], fds: &[i32]) -> Result<(), String> {
         let space = (clen + 7) & !7;
         let msg: [usize; 7] = [0, 0, iov.as_ptr() as usize, 1, if clen > 0 { control.as_ptr() as usize } else { 0 }, space, 0];
         // SAFETY: msg, iov, control and data live during the call.
-        let r = unsafe { syscall6(SYS_SENDMSG, fd.0 as usize, msg.as_ptr() as usize, MSG_NOSIGNAL, 0, 0, 0) };
+        let r = unsafe { syscall6(SYS_SENDMSG, fd.0 as usize, msg.as_ptr() as usize, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0, 0) };
         if r == EINTR {
+            continue;
+        }
+        if r == EAGAIN {
+            // (the other end reads nothing just now: waited for until `end`)
+            let left = end.saturating_sub(bb_core::util::tick_ms());
+            if left == 0 || poll(&[fd.0], POLLOUT, left.min(i32::MAX as u64) as i32)? == 0 {
+                if at > 0 {
+                    // SAFETY: values only.
+                    unsafe { syscall6(SYS_SHUTDOWN, fd.0 as usize, SHUT_RDWR, 0, 0, 0, 0) };
+                }
+                return Err(format!("the other end read nothing for {} seconds", SEND_MS / 1000));
+            }
             continue;
         }
         if r < 0 {
@@ -155,10 +192,14 @@ pub fn recv(fd: &Fd, buf: &mut [u8], fds: &mut Vec<Fd>, wait: bool) -> Result<Op
         if r < 0 {
             return Err(err("reading", r));
         }
-        // the control messages the kernel wrote: msg[5] is their length now
+        // the control messages the kernel wrote: msg[5] is their length now, msg[6] the flags
         let bytes: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
         let mut at = 0usize;
         let end = msg[5].min(bytes.len());
+        let cut = msg[6] & MSG_CTRUNC != 0;
+        // (descriptors cut off: those that came are closed, and the connection is of no use)
+        let mut lost = Vec::new();
+        let fds = if cut { &mut lost } else { fds };
         while at + 16 <= end {
             let len = u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8])) as usize;
             let level = i32::from_ne_bytes(bytes[at + 8..at + 12].try_into().unwrap_or([0; 4]));
@@ -174,6 +215,9 @@ pub fn recv(fd: &Fd, buf: &mut [u8], fds: &mut Vec<Fd>, wait: bool) -> Result<Op
             }
             at += (len + 7) & !7;
         }
+        if cut {
+            return Err(String::from("more descriptors came than this program takes at once"));
+        }
         return Ok(Some(r as usize));
     }
 }
@@ -181,12 +225,23 @@ pub fn recv(fd: &Fd, buf: &mut [u8], fds: &mut Vec<Fd>, wait: bool) -> Result<Op
 /// Which of `fds` can be read (bit n: fds[n]; a closed or broken one counts as readable), after
 /// `ms` at most (negative: no limit).
 pub fn ready(fds: &[i32], ms: i32) -> Result<u32, String> {
-    // struct pollfd: fd, events, revents (POLLIN = 1)
-    let mut p: Vec<[i32; 2]> = fds.iter().map(|&f| [f, 1]).collect();
+    poll(fds, POLLIN, ms)
+}
+
+/// Which of `fds` are ready for `events` (POLLIN, POLLOUT; a closed or broken one counts as
+/// ready), after `ms` at most (negative: no limit; a signal meanwhile does not make it longer).
+fn poll(fds: &[i32], events: i32, ms: i32) -> Result<u32, String> {
+    // struct pollfd: fd, events, revents
+    let mut p: Vec<[i32; 2]> = fds.iter().map(|&f| [f, events]).collect();
+    let end = bb_core::util::tick_ms() + ms.max(0) as u64;
+    let mut wait = ms;
     loop {
         // SAFETY: p holds fds.len() pollfd records.
-        let r = unsafe { rt::os::poll(p.as_mut_ptr() as usize, p.len(), ms) };
+        let r = unsafe { rt::os::poll(p.as_mut_ptr() as usize, p.len(), wait) };
         if r == EINTR {
+            if ms >= 0 {
+                wait = end.saturating_sub(bb_core::util::tick_ms()) as i32;
+            }
             continue;
         }
         if r < 0 {
@@ -213,6 +268,28 @@ pub fn read(fd: &Fd, buf: &mut [u8]) -> Result<usize, String> {
         }
         return if r < 0 { Err(err("reading", r)) } else { Ok(r as usize) };
     }
+}
+
+/// All of `buf` from the place `at` of the file `fd` -> how much there was (pread(2): the
+/// file's own place, which others reading it share, stays).
+pub fn pread(fd: &Fd, buf: &mut [u8], at: u64) -> Result<usize, String> {
+    let mut have = 0usize;
+    while have < buf.len() {
+        let rest = &mut buf[have..];
+        // SAFETY: rest lives during the call; the kernel writes at most its length.
+        let r = unsafe { syscall6(SYS_PREAD64, fd.0 as usize, rest.as_mut_ptr() as usize, rest.len(), (at + have as u64) as usize, 0, 0) };
+        if r == EINTR {
+            continue;
+        }
+        if r < 0 {
+            return Err(err("reading", r));
+        }
+        if r == 0 {
+            break;
+        }
+        have += r as usize;
+    }
+    Ok(have)
 }
 
 /// a pipe: the end to read from, the end to write to
@@ -255,6 +332,21 @@ pub fn eventfd_signal(fd: i32) -> bool {
 pub fn uid() -> u32 {
     // SAFETY: no arguments.
     unsafe { syscall6(SYS_GETUID, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+/// the user the file `path` belongs to (None: it is not there)
+pub fn owner(path: &str) -> Option<u32> {
+    let mut p = Vec::from(path.as_bytes());
+    p.push(0);
+    // struct stat: st_uid at 28 on x86-64, at 24 in the generic layout (ARM64)
+    let mut st = [0u8; 256];
+    // SAFETY: p is a terminated path; st is larger than either struct stat.
+    let r = unsafe { syscall6(SYS_NEWFSTATAT, rt::os::AT_FDCWD, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0, 0, 0) };
+    if r != 0 {
+        return None;
+    }
+    let at = if cfg!(target_arch = "x86_64") { 28 } else { 24 };
+    Some(u32::from_ne_bytes([st[at], st[at + 1], st[at + 2], st[at + 3]]))
 }
 
 /// the monotonic clock in nanoseconds (PipeWire's times)

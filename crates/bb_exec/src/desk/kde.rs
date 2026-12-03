@@ -13,8 +13,16 @@
 //                        xdg-output places them (screens())
 //   Kde::input(acts)     authenticate once, then pointer_motion_absolute (the workspace's
 //                        logical pixels: the picture's, as it is not taken at native
-//                        resolution), button (evdev codes), axis (15 a notch), keyboard_keysym
-//                        (version 6) or keyboard_key (evdev codes: letters as on a US layout)
+//                        resolution), button (evdev codes), axis (15 a notch), keyboard_key
+//                        (version 4, Plasma 5.27 on): keys and text by the key and level the
+//                        layout in use has for them (xkb.rs; the layout's number from
+//                        org.kde.keyboard), Shift and AltGr pressed for the level.  A layout
+//                        that cannot be read: keyboard_keysym (version 6, Plasma 6.5), or keys
+//                        as on a US layout and no text
+//
+// What cannot be done (a key or character the layout has not) is said before any step goes,
+// and the connection stays.  One that breaks is made anew -- the buttons it held stay noted,
+// and let_go() lets go of them through the new one (KWin keeps what a gone device pressed).
 
 use alloc::format;
 use alloc::string::String;
@@ -23,7 +31,7 @@ use alloc::vec::Vec;
 use super::dbus::{dict, Bus, V};
 use super::unix;
 use super::wl::{Arg, Wl};
-use super::keys;
+use super::{keys, xkb};
 use crate::screen::Grab;
 use crate::sys::{Act, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
@@ -33,20 +41,33 @@ const FAKE: &str = "org_kde_kwin_fake_input";
 
 pub struct Kde {
     bus: Bus,
+    /// the fake input device: its connection, object and version
     input: Option<(Wl, u32, u32)>,
+    /// the buttons pressed and not let go of (bit n: button n), whichever connection sent them
     held: u8,
     /// whether KWin has CaptureWorkspace (Plasma 6), and where the picture's top left corner
-    /// lies on the workspace (CaptureArea's)
+    /// lies on the workspace
     workspace: bool,
     origin: (i32, i32),
-    origin_known: bool,
+}
+
+/// one request of the fake input device
+#[derive(Clone, Copy)]
+enum Op {
+    To(f64, f64),
+    Button(u8, bool),
+    Axis(u32, f64),
+    /// keyboard_key (an evdev code)
+    Key(u32, bool),
+    /// keyboard_keysym
+    Sym(u32, bool),
 }
 
 /// how long KDE takes to read a new desktop file (ksycoca looks again after 1.5 seconds)
 const READ_MS: u32 = 2_000;
 
 /// whether this is KWin
-pub fn here(bus: &mut Bus) -> bool {
+pub fn here(bus: &mut Bus) -> Result<bool, String> {
     bus.has_owner(KWIN)
 }
 
@@ -102,7 +123,7 @@ fn allow() -> Result<(), String> {
 impl Kde {
     pub fn open(bus: Bus) -> Result<Kde, String> {
         allow()?;
-        Ok(Kde { bus, input: None, held: 0, workspace: true, origin: (0, 0), origin_known: false })
+        Ok(Kde { bus, input: None, held: 0, workspace: true, origin: (0, 0) })
     }
 
     pub fn grab(&mut self) -> Result<Grab, String> {
@@ -117,11 +138,13 @@ impl Kde {
     }
 
     fn shot(&mut self) -> Result<Grab, String> {
-        if self.workspace && !self.origin_known {
+        if self.workspace {
             // (the workspace's top left corner, where the pointer's places start: (0, 0) unless
-            // a screen lies left of or above the others)
-            self.origin = screens().map(|s| (s.0, s.1)).unwrap_or((0, 0));
-            self.origin_known = true;
+            // a screen lies left of or above the others -- looked at for every picture, as
+            // screens come and go; one not found keeps the last)
+            if let Ok(s) = screens() {
+                self.origin = (s.0, s.1);
+            }
         }
         let (r, w) = unix::pipe()?;
         let opts = dict(&[("include-cursor", V::B(true)), ("native-resolution", V::B(false)), ("hide-caller-windows", V::B(false))]);
@@ -205,7 +228,22 @@ impl Kde {
     }
 
     pub fn input(&mut self, acts: &[Act]) -> Result<(), String> {
-        let r = self.steps(acts);
+        self.device()?;
+        // (what cannot be done is said before any step goes: the device stays -- unless its
+        // connection broke meanwhile, which is said then, and it is made anew next time)
+        let ops = match self.plan(acts) {
+            Ok(ops) => ops,
+            Err(e) => {
+                if let Some((wl, _, _)) = self.input.as_mut() {
+                    if let Err(broken) = wl.roundtrip() {
+                        self.input = None;
+                        return Err(broken);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let r = self.send(&ops);
         // (an error the compositor sent comes with the next roundtrip; the device is made anew
         // then)
         let done = match self.input.as_mut() {
@@ -218,97 +256,154 @@ impl Kde {
         r.and(done)
     }
 
-    /// Let go of the buttons this pressed and did not let go of (the session ends).
+    /// Let go of the buttons this pressed and did not let go of (the session ends) -- through a
+    /// new connection when the one that pressed them broke.
     pub fn let_go(&mut self) {
-        if let (Some((wl, obj, _)), true) = (self.input.as_mut(), self.held != 0) {
-            for n in 0..3u32 {
-                if self.held & (1 << n) != 0 {
-                    let _ = wl.request(*obj, 2, &[Arg::U(0x110 + n), Arg::U(0)]);
+        if self.held != 0 && self.device().is_ok() {
+            if let Some((wl, obj, _)) = self.input.as_mut() {
+                for n in 0..3u32 {
+                    if self.held & (1 << n) != 0 {
+                        let _ = wl.request(*obj, 2, &[Arg::U(0x110 + n), Arg::U(0)]);
+                    }
                 }
+                let _ = wl.roundtrip();
             }
-            let _ = wl.roundtrip();
         }
         self.held = 0;
     }
 
-    fn steps(&mut self, acts: &[Act]) -> Result<(), String> {
-        // (what was pressed stays known when a later step fails: let_go lets go of it)
-        let mut held = self.held;
-        let r = self.steps_with(acts, &mut held);
-        self.held = held;
-        r
+    /// the layout KWin types with now (read anew for each batch of keys: it may have changed),
+    /// and which of its layouts is in use (org.kde.keyboard; 0 when it does not say)
+    fn layout(&mut self) -> Option<(xkb::Keymap, usize)> {
+        let (wl, _, _) = self.input.as_mut()?;
+        let keymap = xkb::Keymap::read(wl).ok()?;
+        let group = self.bus.call("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout", &[], &[]).ok().and_then(|m| m.body.first().and_then(|v| v.u32())).unwrap_or(0);
+        Some((keymap, group as usize))
     }
 
-    fn steps_with(&mut self, acts: &[Act], held: &mut u8) -> Result<(), String> {
+    /// The requests `acts` are -> Err for what this KWin cannot do (nothing is sent then).
+    fn plan(&mut self, acts: &[Act]) -> Result<Vec<Op>, String> {
+        let v = self.input.as_ref().map_or(0, |d| d.2);
+        let keyboard = acts.iter().any(|a| matches!(a, Act::Key { .. } | Act::Text(_)));
+        let layout = if keyboard { self.layout() } else { None };
         let (ox, oy) = (self.origin.0 as f64, self.origin.1 as f64);
-        let (wl, obj, v) = self.device()?;
-        let to = |wl: &mut Wl, x: f64, y: f64| wl.request(obj, 9, &[Arg::F(x + ox), Arg::F(y + oy)]);
-        // keyboard_keysym (version 6) or keyboard_key (version 4)
-        let key = |wl: &mut Wl, sym: u32, code: Option<u32>, down: bool| -> Result<(), String> {
-            if v >= 6 {
-                wl.request(obj, 12, &[Arg::U(sym), Arg::U(down as u32)])
-            } else if let (Some(c), true) = (code, v >= 4) {
-                wl.request(obj, 10, &[Arg::U(c), Arg::U(down as u32)])
-            } else {
-                Err(String::from("this KWin types no such key (Plasma 6 or later types every one)"))
-            }
-        };
+        let mut ops = Vec::new();
         for a in acts {
             match a {
-                Act::Move { x, y } => to(wl, *x, *y)?,
+                Act::Move { x, y } => ops.push(Op::To(x + ox, y + oy)),
                 Act::Button { x, y, button, down, .. } => {
-                    to(wl, *x, *y)?;
-                    let bit = 1u8 << (*button).min(2);
-                    if !*down && *held & bit == 0 {
-                        continue;
-                    }
-                    wl.request(obj, 2, &[Arg::U(0x110 + (*button).min(2) as u32), Arg::U(*down as u32)])?;
-                    if *down {
-                        *held |= bit;
-                    } else {
-                        *held &= !bit;
-                    }
+                    ops.push(Op::To(x + ox, y + oy));
+                    ops.push(Op::Button((*button).min(2), *down));
                 }
                 Act::Wheel { x, y, dx, dy } => {
-                    to(wl, *x, *y)?;
+                    ops.push(Op::To(x + ox, y + oy));
                     // (axis 0 vertical, downwards positive; 1 horizontal, to the right)
                     for (axis, n) in [(0u32, -keys::notches(*dy)), (1, keys::notches(*dx))] {
                         if n != 0 {
-                            wl.request(obj, 3, &[Arg::U(axis), Arg::F(n as f64 * 15.0)])?;
+                            ops.push(Op::Axis(axis, n as f64 * 15.0));
                         }
                     }
                 }
                 Act::Key { key: name, mods } => {
                     let sym = keys::keysym(name).ok_or_else(|| format!("no such key: {}", name))?;
-                    let m: Vec<(u32, u32)> = [(MOD_CTRL, keys::CONTROL_L, keys::EVDEV_CTRL), (MOD_SHIFT, keys::SHIFT_L, keys::EVDEV_SHIFT), (MOD_ALT, keys::ALT_L, keys::EVDEV_ALT), (MOD_SUPER, keys::SUPER_L, keys::EVDEV_SUPER)]
+                    let wanted: Vec<(u32, u32)> = [(MOD_CTRL, keys::CONTROL_L, keys::EVDEV_CTRL), (MOD_SHIFT, keys::SHIFT_L, keys::EVDEV_SHIFT), (MOD_ALT, keys::ALT_L, keys::EVDEV_ALT), (MOD_SUPER, keys::SUPER_L, keys::EVDEV_SUPER)]
                         .iter()
                         .filter(|t| mods & t.0 != 0)
                         .map(|t| (t.1, t.2))
                         .collect();
-                    for &(s, c) in &m {
-                        key(wl, s, Some(c), true)?;
+                    match &layout {
+                        Some((k, g)) => {
+                            let (code, level) = k.find(sym, *g).or_else(|| keys::evdev(name).map(|c| (c, 0))).ok_or_else(|| format!("the keyboard layout in use here has no key {}", name))?;
+                            let mut held: Vec<u32> = wanted.iter().map(|&(s, c)| k.find(s, *g).map_or(c, |f| f.0)).collect();
+                            level_keys(k, *g, level, &mut held).map_err(|e| format!("{} (for the key {})", e, name))?;
+                            tap(&mut ops, code, &held);
+                        }
+                        None if v >= 6 => {
+                            ops.extend(wanted.iter().map(|m| Op::Sym(m.0, true)));
+                            ops.extend([Op::Sym(sym, true), Op::Sym(sym, false)]);
+                            ops.extend(wanted.iter().rev().map(|m| Op::Sym(m.0, false)));
+                        }
+                        None => {
+                            let code = keys::evdev(name).ok_or("this KWin types no such key (Plasma 6.5 or later types every one)")?;
+                            let held: Vec<u32> = wanted.iter().map(|m| m.1).collect();
+                            tap(&mut ops, code, &held);
+                        }
                     }
-                    let code = keys::evdev(name);
-                    let r = key(wl, sym, code, true).and_then(|_| key(wl, sym, code, false));
-                    for &(s, c) in m.iter().rev() {
-                        key(wl, s, Some(c), false)?;
-                    }
-                    r?;
                 }
                 Act::Text(t) => {
-                    if v < 6 {
-                        return Err(String::from("this KWin types no text (Plasma 6 with version 6 of fake input does): keys one by one work"));
-                    }
                     for c in t.chars().filter(|&c| c != '\r') {
-                        let sym = keys::char_keysym(c);
-                        key(wl, sym, None, true)?;
-                        key(wl, sym, None, false)?;
+                        let syms = keys::char_keysyms(c);
+                        match &layout {
+                            Some((k, g)) => {
+                                let (code, level) = syms.into_iter().filter(|&s| s != 0).find_map(|s| k.find(s, *g)).ok_or_else(|| format!("the keyboard layout in use here has no {:?}", c))?;
+                                let mut held = Vec::new();
+                                level_keys(k, *g, level, &mut held).map_err(|e| format!("{} (for {:?})", e, c))?;
+                                tap(&mut ops, code, &held);
+                            }
+                            None if v >= 6 => ops.extend([Op::Sym(syms[0], true), Op::Sym(syms[0], false)]),
+                            None => return Err(String::from("this KWin types text only by its keyboard layout, which it did not give (keys one by one work)")),
+                        }
                     }
                 }
             }
         }
+        Ok(ops)
+    }
+
+    /// Send `ops` (an error is the connection's).  A button is noted as held before its press
+    /// goes out, and as let go once its release did.
+    fn send(&mut self, ops: &[Op]) -> Result<(), String> {
+        let (input, held) = (&mut self.input, &mut self.held);
+        let Some((wl, obj, _)) = input.as_mut() else { return Err(String::from("no input device")) };
+        let obj = *obj;
+        for op in ops {
+            match *op {
+                Op::To(x, y) => wl.request(obj, 9, &[Arg::F(x), Arg::F(y)])?,
+                Op::Button(n, down) => {
+                    let bit = 1u8 << n;
+                    if !down && *held & bit == 0 {
+                        continue;
+                    }
+                    if down {
+                        *held |= bit;
+                    }
+                    wl.request(obj, 2, &[Arg::U(0x110 + n as u32), Arg::U(down as u32)])?;
+                    if !down {
+                        *held &= !bit;
+                    }
+                }
+                Op::Axis(axis, value) => wl.request(obj, 3, &[Arg::U(axis), Arg::F(value)])?,
+                Op::Key(code, down) => wl.request(obj, 10, &[Arg::U(code), Arg::U(down as u32)])?,
+                Op::Sym(sym, down) => wl.request(obj, 12, &[Arg::U(sym), Arg::U(down as u32)])?,
+            }
+        }
         Ok(())
     }
+}
+
+/// Add the keys a level needs to `held` (Shift for 1 and 3, AltGr for 2 and 3), each once.
+fn level_keys(k: &xkb::Keymap, group: usize, level: usize, held: &mut Vec<u32>) -> Result<(), String> {
+    if level & 1 != 0 {
+        let shift = k.find(keys::SHIFT_L, group).map_or(keys::EVDEV_SHIFT, |f| f.0);
+        if !held.contains(&shift) {
+            held.push(shift);
+        }
+    }
+    if level & 2 != 0 {
+        let altgr = k.find(keys::LEVEL3, group).map(|f| f.0).ok_or("the keyboard layout in use here has no AltGr")?;
+        if !held.contains(&altgr) {
+            held.push(altgr);
+        }
+    }
+    Ok(())
+}
+
+/// the key `code` pressed and let go of while `held` are down (pressed in order, let go of the
+/// last first)
+fn tap(ops: &mut Vec<Op>, code: u32, held: &[u32]) {
+    ops.extend(held.iter().map(|&m| Op::Key(m, true)));
+    ops.extend([Op::Key(code, true), Op::Key(code, false)]);
+    ops.extend(held.iter().rev().map(|&m| Op::Key(m, false)));
 }
 
 /// where the screens are, all together: x, y, width, height in the workspace's logical pixels

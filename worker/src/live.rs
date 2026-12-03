@@ -177,6 +177,8 @@ fn run(w: &Arc<Worker>) {
     let mut s = Sent::default();
     // a button whose release did not go out keeps this thread until then (tick_ms; 0: none)
     let mut retry_until = 0u64;
+    // whether this thread served a view before the one it serves now
+    let mut served = false;
     loop {
         // what the view asks for now
         let (session, events, seen, run) = {
@@ -223,6 +225,13 @@ fn run(w: &Arc<Worker>) {
                 release(&mut s, &mut w.live.lock());
                 ended(&s);
             }
+            // (the desktop's session of a view before ends, after its buttons were let go --
+            // also of one this thread stayed after for a button: a "Stop" at the machine held
+            // for that view only)
+            if served {
+                screen::release();
+            }
+            served = true;
             s = Sent { session: session.clone(), owed: true, busy_at: tick_ms(), ..Sent::default() };
             let control = !w.cfg.lock().no_control;
             plat::log_info("worker", if control { "the main machine watches this screen live, and may use its mouse and keyboard (bb-worker config --control no stops that)" } else { "the main machine watches this screen live" });
@@ -379,11 +388,12 @@ fn retry_stuck(v: &mut View) {
     }
 }
 
-/// let go of the buttons `b.mask` -> those whose release did not go out
+/// let go of the buttons `b.mask` -> those whose release did not go out (none when whoever sits
+/// at the machine ended the desktop's session: it let go of them itself)
 fn let_go(b: Stuck) -> u8 {
     let mut left = 0;
     for n in 0..3u8 {
-        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic).is_err() {
+        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic).is_err() && !screen::stopped_here() {
             left |= 1 << n;
         }
     }

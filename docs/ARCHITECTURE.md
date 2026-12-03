@@ -537,16 +537,23 @@ dropped fails with a message that says so, and sending the project again repairs
   PipeWire node of the worker's own with one video input in shared memory, linked to
   Mutter's stream, and the steps sent as its `Notify*` calls; the sign for a shared screen
   shows in GNOME's top bar while the session lasts, and its "Stop" ends the view (no new
-  session until the next one). KDE on Wayland: KWin's `ScreenShot2` (`CaptureWorkspace`, or
-  `CaptureArea` of all screens on Plasma 5.27) and `org_kde_kwin_fake_input` (`kde.rs`),
-  both allowed by a desktop file the worker writes for its own program
+  session until the next one, also when it comes while the session starts). KDE on
+  Wayland: KWin's `ScreenShot2` (`CaptureWorkspace`, or `CaptureArea` of all screens on
+  Plasma 5.27) and `org_kde_kwin_fake_input` (`kde.rs`), both allowed by a desktop file the
+  worker writes for its own program
   (`~/.local/share/applications/buildbalancer-remote-<program>.desktop`, removed by
-  `leave --purge`). X11: `GetImage` of the root window and XTEST, with the cookie of
-  `$XAUTHORITY` (`x11.rs`). One session at a time, held for a live view and ended with it
-  (`screen::release`); a single picture makes one for itself. Other Wayland compositors
-  (sway, Hyprland) have none of these: there the tools are used as before (`grim`,
-  `ydotool`). `tools/desk-test.sh` tries all three in the CI against desktops that run
-  without a screen (Xvfb, Mutter, KWin), with the worker's PATH empty.
+  `leave --purge`). Text on both goes by the keyboard layout the compositor gives every
+  Wayland program (`wl_keyboard.keymap`, read by `xkb.rs`): KWin gets the key and its level
+  (Shift, AltGr), GNOME the keysym the layout has; a character no layout has is refused
+  before a key goes. X11: `GetImage` of the root window and XTEST, with the cookie of
+  `$XAUTHORITY` sent only to an X server of the user's or root's (`x11.rs`). One session at
+  a time, held for a live view and ended with it (`screen::release`); a single picture makes
+  one for itself. Other Wayland compositors (sway, Hyprland) have none of these: there the
+  tools are used as before (`grim`, `ydotool`) -- and on GNOME or KDE while they give no
+  session (retried after 5 s; not after a "Stop"), the reason said beside the tools'.
+  `tools/desk-test.sh` tries all three in the CI against desktops that run without a screen
+  (Xvfb, Mutter, KWin), with the worker's PATH empty, and a window (`xev`, `wev`) that tells
+  what reached it.
 
 ## Built on JFLib
 

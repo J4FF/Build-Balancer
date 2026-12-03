@@ -1,14 +1,24 @@
 // x11 -- an X11 desktop (Cinnamon, MATE, Xfce, GNOME or KDE on Xorg ...): the screen and its
 // mouse and keyboard over the X protocol itself, as any X program speaks it
 //
-//   X11::open()        $DISPLAY (":0", "unix:0" -- the local socket, abstract name first),
-//                      the MIT-MAGIC-COOKIE-1 of $XAUTHORITY or ~/.Xauthority for it, the
-//                      setup (root window, its size, the pixel format, the keycodes), XTEST
-//   X11::grab()        GetImage of the root window (ZPixmap): every screen together
+//   X11::open()        $DISPLAY (":0", "unix:0" -- the local socket, abstract name first; one
+//                      held by a program of another user than this one, root or -- for a
+//                      program run as root -- the one the cookie's file belongs to is passed
+//                      over before the cookie goes), the MIT-MAGIC-COOKIE-1 of $XAUTHORITY or
+//                      ~/.Xauthority for it, the setup (root window, its size, the pixel format
+//                      and the root visual's colour masks, the keycodes), XTEST
+//   X11::grab()        GetGeometry of the root window (the screen may have grown), GetImage of
+//                      it (ZPixmap): every screen together.  32 bits a pixel only (can_grab();
+//                      the tools take the pictures of others)
 //   X11::input(acts)   XTestFakeInput: motion to a place of the root window, buttons 1-3, the
 //                      wheel as buttons 4-7, keys by the keycode the keyboard map gives the
-//                      keysym (Shift or AltGr held for its level); a character the layout has
-//                      not is put on a spare keycode for a moment, as xdotool does it
+//                      keysym (Shift or AltGr held for its level, Shift undone for a letter
+//                      while Caps Lock is on); a character the layout has not is put on a
+//                      spare keycode for a moment, as xdotool does it
+//
+// Requests that want no answer (the fake input) are checked at the next one that does: an
+// error of any of them is that one's.  The keyboard map is read again after the server said it
+// changed (MappingNotify).  Modifiers pressed are let go of whatever fails after them.
 
 use alloc::format;
 use alloc::string::String;
@@ -26,13 +36,16 @@ pub struct X11 {
     root: u32,
     width: u16,
     height: u16,
-    /// bits per pixel of the root's depth, and whether pixels are written high byte first
+    /// bits per pixel of the root's depth, whether pixels are written high byte first, and the
+    /// root visual's red, green and blue masks
     bpp: u8,
     msb: bool,
+    masks: (u32, u32, u32),
     min_kc: u8,
     max_kc: u8,
     xtest: u8,
-    /// the keyboard map: keysyms per keycode, then the keysyms from min_kc on
+    /// the keyboard map: keysyms per keycode, then the keysyms from min_kc on (empty: to be
+    /// read)
     kpk: usize,
     map: Vec<u32>,
     held: u8,
@@ -49,10 +62,14 @@ fn display() -> Option<(u32, u32)> {
     Some((num.parse().ok()?, screen.parse().unwrap_or(0)))
 }
 
+/// the X authority file
+fn authority() -> Option<String> {
+    plat::env("XAUTHORITY").filter(|p| !p.is_empty()).or_else(|| plat::home().map(|h| format!("{}/.Xauthority", h)))
+}
+
 /// the cookie for display `num` in the X authority file
 fn cookie(num: u32) -> Option<Vec<u8>> {
-    let path = plat::env("XAUTHORITY").filter(|p| !p.is_empty()).or_else(|| plat::home().map(|h| format!("{}/.Xauthority", h)))?;
-    let bytes = plat::read_file(&path)?;
+    let bytes = plat::read_file(&authority()?)?;
     let host = plat::net::hostname();
     let want = format!("{}", num);
     let mut at = 0usize;
@@ -98,10 +115,31 @@ pub fn here() -> bool {
     display().is_some()
 }
 
+/// whether `small` and `capital` are a letter's two cases (Latin-1)
+fn cases(small: u32, capital: u32) -> bool {
+    ((0x61..=0x7a).contains(&small) || ((0xe0..=0xfe).contains(&small) && small != 0xf7)) && (capital == small - 0x20 || capital == 0)
+}
+
 impl X11 {
     pub fn open() -> Result<X11, String> {
         let (num, screen) = display().ok_or("DISPLAY names no display of this machine")?;
-        let sock = unix::connect(&format!("@/tmp/.X11-unix/X{}", num)).or_else(|_| unix::connect(&format!("/tmp/.X11-unix/X{}", num))).map_err(|e| format!("the X display :{} is not there: {}", num, e))?;
+        // (the cookie goes only to an X server of this user's, or root's: a name in the abstract
+        // space anyone may take -- run as root, to one of the user whose cookie it is, too)
+        let me = unix::uid();
+        let theirs = if me == 0 { authority().and_then(|a| unix::owner(&a)) } else { None };
+        let mut sock = None;
+        let mut why = String::new();
+        for path in [format!("@/tmp/.X11-unix/X{}", num), format!("/tmp/.X11-unix/X{}", num)] {
+            match unix::connect(&path) {
+                Ok(s) if unix::peer_uid(&s).is_some_and(|u| u == 0 || u == me || Some(u) == theirs) => {
+                    sock = Some(s);
+                    break;
+                }
+                Ok(_) => why = format!("{} belongs to another user's program", path),
+                Err(e) => why = e,
+            }
+        }
+        let sock = sock.ok_or_else(|| format!("the X display :{} is not there: {}", num, why))?;
         let auth = cookie(num);
         let (name, data): (&[u8], Vec<u8>) = match &auth {
             Some(c) => (b"MIT-MAGIC-COOKIE-1", c.clone()),
@@ -118,7 +156,7 @@ impl X11 {
         setup.extend_from_slice(&data);
         pad4(&mut setup);
         unix::send(&sock, &setup, &[])?;
-        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, min_kc: 8, max_kc: 255, xtest: 0, kpk: 0, map: Vec::new(), held: 0 };
+        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), min_kc: 8, max_kc: 255, xtest: 0, kpk: 0, map: Vec::new(), held: 0 };
         let end = bb_core::util::tick_ms() + 5_000;
         x.fill_to(8, end)?;
         let extra = u16_at(&x.inbuf, 6) as usize * 4;
@@ -139,14 +177,27 @@ impl X11 {
         let mut at = fmts + formats * 8;
         let mut depth = 24u8;
         for s in 0..screens {
+            // (a screen: root, its size at 20, root visual at 32, depth at 38, its depths' count
+            // at 39; then each depth with its visuals)
+            let n_depths = r.get(at + 39).copied().unwrap_or(0) as usize;
             if s as u32 == screen {
                 x.root = u32_at(&r, at);
                 (x.width, x.height) = (u16_at(&r, at + 20), u16_at(&r, at + 22));
                 depth = r.get(at + 38).copied().unwrap_or(24);
+                let visual = u32_at(&r, at + 32);
+                let mut d = at + 40;
+                for _ in 0..n_depths {
+                    let visuals = u16_at(&r, d + 2) as usize;
+                    for v in 0..visuals {
+                        let t = d + 8 + v * 24;
+                        if u32_at(&r, t) == visual {
+                            x.masks = (u32_at(&r, t + 8), u32_at(&r, t + 12), u32_at(&r, t + 16));
+                        }
+                    }
+                    d += 8 + visuals * 24;
+                }
                 break;
             }
-            // (the depths of the screens before: each with its visuals)
-            let n_depths = r.get(at + 39).copied().unwrap_or(0) as usize;
             at += 40;
             for _ in 0..n_depths {
                 let visuals = u16_at(&r, at + 2) as usize;
@@ -156,10 +207,8 @@ impl X11 {
         if x.root == 0 || x.width == 0 {
             return Err(format!("the X display :{} has no screen {}", num, screen));
         }
+        // (a pixel format grab() does not read leaves the mouse and keyboard to work: can_grab)
         x.bpp = (0..formats).map(|i| fmts + i * 8).find(|&f| r.get(f) == Some(&depth)).and_then(|f| r.get(f + 1).copied()).unwrap_or(32);
-        if x.bpp != 32 {
-            return Err(format!("the X display :{} has {} bits a pixel, which this program does not read", num, x.bpp));
-        }
         // XTEST
         let mut q = alloc::vec![98, 0];
         q.extend_from_slice(&((2 + 5u16.div_ceil(4)) as u16).to_le_bytes());
@@ -192,8 +241,8 @@ impl X11 {
         Ok(())
     }
 
-    /// Send a request; with `reply`, wait for its answer (an error the server sent for it, or
-    /// for one before it, is Err).
+    /// Send a request; with `reply`, wait for its answer -- an error the server sent for it, or
+    /// for one before it that wanted none, is Err (the first of them; all are read).
     fn request(&mut self, req: &[u8], reply: bool) -> Result<Option<Vec<u8>>, String> {
         unix::send(&self.sock, req, &[])?;
         self.seq = self.seq.wrapping_add(1);
@@ -202,24 +251,41 @@ impl X11 {
         }
         let want = self.seq;
         let end = bb_core::util::tick_ms() + 10_000;
+        let mut earlier: Option<String> = None;
         loop {
             self.fill_to(32, end)?;
-            match self.inbuf[0] {
+            match self.inbuf[0] & 0x7f {
                 0 => {
                     let (code, seq) = (self.inbuf[1], u16_at(&self.inbuf, 2));
                     self.inbuf.drain(..32);
-                    return Err(format!("the X display refused a request (error {}, request {} of {})", code, seq, want));
+                    let e = format!("the X display refused a request (error {}, request {} of {})", code, seq, want);
+                    if seq == want {
+                        return Err(earlier.unwrap_or(e));
+                    }
+                    earlier.get_or_insert(e);
                 }
                 1 => {
                     let len = 32 + u32_at(&self.inbuf, 4) as usize * 4;
                     self.fill_to(len, end)?;
                     let r: Vec<u8> = self.inbuf.drain(..len).collect();
                     if u16_at(&r, 2) == want {
-                        return Ok(Some(r));
+                        return match earlier {
+                            Some(e) => Err(e),
+                            None => Ok(Some(r)),
+                        };
                     }
                 }
-                // an event (MappingNotify after a change of the keyboard map): not ours
-                _ => {
+                // a GenericEvent: longer than 32 bytes (none is asked for; read past it)
+                35 => {
+                    let len = 32 + u32_at(&self.inbuf, 4) as usize * 4;
+                    self.fill_to(len, end)?;
+                    self.inbuf.drain(..len);
+                }
+                code => {
+                    // (MappingNotify of the keyboard: the map read before is no more)
+                    if code == 34 && self.inbuf[4] == 1 {
+                        self.map.clear();
+                    }
                     self.inbuf.drain(..32);
                 }
             }
@@ -231,7 +297,20 @@ impl X11 {
         self.request(&[43, 0, 1, 0], true).map(|_| ())
     }
 
-    pub fn grab(&mut self) -> Result<Grab, String> {
+    /// the root window's size now (GetGeometry): a screen added or changed makes it another
+    fn size(&mut self) -> Result<(), String> {
+        let mut q = alloc::vec![14, 0, 2, 0];
+        q.extend_from_slice(&self.root.to_le_bytes());
+        let r = self.request(&q, true)?.ok_or("the X display did not say the size of its screen")?;
+        let (w, h) = (u16_at(&r, 16), u16_at(&r, 18));
+        if w > 0 && h > 0 {
+            (self.width, self.height) = (w, h);
+        }
+        Ok(())
+    }
+
+    /// GetImage of the whole root window -> its pixels (as the server writes them)
+    fn image(&mut self) -> Result<Vec<u8>, String> {
         let (w, h) = (self.width, self.height);
         let mut q = alloc::vec![73, 2];
         q.extend_from_slice(&5u16.to_le_bytes());
@@ -241,10 +320,60 @@ impl X11 {
         q.extend_from_slice(&h.to_le_bytes());
         q.extend_from_slice(&u32::MAX.to_le_bytes());
         let r = self.request(&q, true)?.ok_or("the X display sent no picture")?;
-        let (w, h) = (w as usize, h as usize);
-        let data = r.get(32..32 + w * h * 4).ok_or("the X display sent less of the picture than asked for")?;
-        let px = if self.msb { data.chunks_exact(4).flat_map(|p| [p[3], p[2], p[1], 255]).collect() } else { data.to_vec() };
-        Ok(Grab { width: w as u32, height: h as u32, px })
+        let n = w as usize * h as usize * 4;
+        r.get(32..32 + n).map(|d| d.to_vec()).ok_or_else(|| String::from("the X display sent less of the picture than asked for"))
+    }
+
+    /// whether grab() reads this display's pixels (32 bits each)
+    pub fn can_grab(&self) -> bool {
+        self.bpp == 32
+    }
+
+    pub fn grab(&mut self) -> Result<Grab, String> {
+        if !self.can_grab() {
+            return Err(format!("the X display has {} bits a pixel, which this program does not read", self.bpp));
+        }
+        self.size()?;
+        let data = match self.image() {
+            Ok(d) => d,
+            Err(e) => {
+                // (the screen may have changed its size meanwhile: once more with the new one)
+                let before = (self.width, self.height);
+                self.size()?;
+                if (self.width, self.height) == before {
+                    return Err(e);
+                }
+                self.image()?
+            }
+        };
+        let (w, h) = (self.width as u32, self.height as u32);
+        let word = |p: &[u8]| if self.msb { u32::from_be_bytes([p[0], p[1], p[2], p[3]]) } else { u32::from_le_bytes([p[0], p[1], p[2], p[3]]) };
+        let px = match self.masks {
+            // (eight bits a colour, as nearly every X server has it: B, G, R, x in memory)
+            (0xff0000, 0xff00, 0xff) | (0, 0, 0) => {
+                if self.msb {
+                    data.chunks_exact(4).flat_map(|p| [p[3], p[2], p[1], 255]).collect()
+                } else {
+                    data
+                }
+            }
+            // (others, ten bits a colour of a depth of 30: each colour by its mask)
+            (rm, gm, bm) => {
+                let ch = |p: u32, m: u32| -> u8 {
+                    if m == 0 {
+                        return 0;
+                    }
+                    let shift = m.trailing_zeros();
+                    let max = (m >> shift) as u64;
+                    (((p & m) >> shift) as u64 * 255 / max) as u8
+                };
+                data.chunks_exact(4).flat_map(|p| {
+                    let v = word(p);
+                    [ch(v, bm), ch(v, gm), ch(v, rm), 255]
+                }).collect()
+            }
+        };
+        Ok(Grab { width: w, height: h, px })
     }
 
     fn fake(&mut self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
@@ -271,13 +400,19 @@ impl X11 {
     }
 
     fn load_map(&mut self) -> Result<(), String> {
-        let count = (self.max_kc as usize + 1).saturating_sub(self.min_kc as usize).min(255) as u8;
+        let count = (self.max_kc as usize + 1).saturating_sub(self.min_kc as usize).min(255);
         let mut q = alloc::vec![101, 0];
         q.extend_from_slice(&2u16.to_le_bytes());
-        q.extend_from_slice(&[self.min_kc, count, 0, 0]);
+        q.extend_from_slice(&[self.min_kc, count as u8, 0, 0]);
         let r = self.request(&q, true)?.ok_or("the X display sent no keyboard map")?;
-        self.kpk = r.get(1).copied().unwrap_or(0) as usize;
-        self.map = r.get(32..).unwrap_or(&[]).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let kpk = r.get(1).copied().unwrap_or(0) as usize;
+        let words: Vec<u32> = r.get(32..).unwrap_or(&[]).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // (exactly the keycodes asked for: one more would be a keycode past max_kc)
+        if kpk == 0 || words.len() < count * kpk {
+            return Err(String::from("the X display sent a keyboard map this program does not read"));
+        }
+        self.kpk = kpk;
+        self.map = words[..count * kpk].to_vec();
         Ok(())
     }
 
@@ -289,9 +424,10 @@ impl X11 {
         let kpk = self.kpk.max(1);
         let mut best: Option<(u8, usize)> = None;
         for (i, syms) in self.map.chunks(kpk).enumerate() {
+            let Ok(kc) = u8::try_from(self.min_kc as usize + i) else { break };
             for (col, &s) in syms.iter().enumerate() {
                 if s == sym && [0, 1, 4, 5].contains(&col) && best.is_none_or(|b| col < b.1) {
-                    best = Some((self.min_kc + i as u8, col));
+                    best = Some((kc, col));
                 }
             }
         }
@@ -308,29 +444,85 @@ impl X11 {
         self.find(sym)?.map(|k| k.0).ok_or_else(|| format!("the keyboard map of the X display has no key {:#x}", sym))
     }
 
-    /// Press and let go of the key that types `sym`, with Shift / AltGr for its level; one the
-    /// map has not goes on a spare keycode for that moment.
-    fn tap(&mut self, sym: u32) -> Result<(), String> {
-        if let Some((kc, level)) = self.find(sym)? {
-            let mut mods = Vec::new();
-            if level & 1 != 0 {
-                mods.push(self.keycode(keys::SHIFT_L)?);
+    /// the keysyms of keycode `kc`'s first two columns (a letter's small and capital one)
+    fn pair(&self, kc: u8) -> (u32, u32) {
+        let at = (kc as usize).saturating_sub(self.min_kc as usize) * self.kpk;
+        (self.map.get(at).copied().unwrap_or(0), if self.kpk > 1 { self.map.get(at + 1).copied().unwrap_or(0) } else { 0 })
+    }
+
+    /// whether Caps Lock is on (QueryPointer's mask: Lock)
+    fn caps_lock(&mut self) -> Result<bool, String> {
+        let mut q = alloc::vec![38, 0, 2, 0];
+        q.extend_from_slice(&self.root.to_le_bytes());
+        Ok(self.request(&q, true)?.is_some_and(|r| u16_at(&r, 24) & 2 != 0))
+    }
+
+    /// the keycodes the level of a key needs held (Shift, AltGr), besides `mods`
+    fn level_keys(&mut self, level: usize, mods: &mut Vec<u8>) -> Result<(), String> {
+        if level & 1 != 0 {
+            let shift = self.keycode(keys::SHIFT_L)?;
+            if !mods.contains(&shift) {
+                mods.push(shift);
             }
-            if level >= 4 {
-                mods.push(self.keycode(keys::LEVEL3)?);
-            }
-            for &m in &mods {
-                self.fake(2, m, 0, 0)?;
-            }
-            self.fake(2, kc, 0, 0)?;
-            self.fake(3, kc, 0, 0)?;
-            for &m in mods.iter().rev() {
-                self.fake(3, m, 0, 0)?;
-            }
-            return Ok(());
         }
+        if level >= 4 {
+            let altgr = self.keycode(keys::LEVEL3)?;
+            if !mods.contains(&altgr) {
+                mods.push(altgr);
+            }
+        }
+        Ok(())
+    }
+
+    /// Press `mods`, press and let go of `kc`, let go of `mods` (the last first) -- every
+    /// modifier pressed is let go of whatever fails; the first error is said.
+    fn chord(&mut self, mods: &[u8], kc: u8) -> Result<(), String> {
+        let mut pressed = 0;
+        let mut r = Ok(());
+        for &m in mods {
+            r = self.fake(2, m, 0, 0);
+            if r.is_err() {
+                break;
+            }
+            pressed += 1;
+        }
+        if r.is_ok() {
+            r = self.fake(2, kc, 0, 0).and_then(|_| self.fake(3, kc, 0, 0));
+        }
+        for &m in mods[..pressed].iter().rev() {
+            let up = self.fake(3, m, 0, 0);
+            if r.is_ok() {
+                r = up;
+            }
+        }
+        r
+    }
+
+    /// Type the character of the keysyms `syms` (the first one the map has), with Shift /
+    /// AltGr for its level -- Shift undone for a letter while Caps Lock (`lock`) is on; one the
+    /// map has not goes on a spare keycode for that moment.
+    fn tap(&mut self, syms: [u32; 2], lock: bool) -> Result<(), String> {
+        let mut found = None;
+        for s in syms.into_iter().filter(|&s| s != 0) {
+            if let Some(f) = self.find(s)? {
+                found = Some(f);
+                break;
+            }
+        }
+        if let Some((kc, mut level)) = found {
+            if lock && level <= 1 {
+                let (small, capital) = self.pair(kc);
+                if cases(small, capital) {
+                    level ^= 1;
+                }
+            }
+            let mut mods = Vec::new();
+            self.level_keys(level, &mut mods)?;
+            return self.chord(&mods, kc);
+        }
+        let sym = syms[0];
         let kpk = self.kpk.max(1);
-        let spare = self.map.chunks(kpk).position(|s| s.iter().all(|&k| k == 0)).map(|i| self.min_kc + i as u8).ok_or("the keyboard map of the X display has no spare key for a character it lacks")?;
+        let spare = self.map.chunks(kpk).position(|s| s.iter().all(|&k| k == 0)).and_then(|i| u8::try_from(self.min_kc as usize + i).ok()).ok_or("the keyboard map of the X display has no spare key for a character it lacks")?;
         let change = |x: &mut X11, s: u32| -> Result<(), String> {
             let mut q = alloc::vec![100, 1];
             q.extend_from_slice(&((2 + kpk) as u16).to_le_bytes());
@@ -344,11 +536,11 @@ impl X11 {
             plat::sleep_ms(30);
             Ok(())
         };
-        change(self, sym)?;
-        let r = self.fake(2, spare, 0, 0).and_then(|_| self.fake(3, spare, 0, 0)).and_then(|_| self.sync());
+        // (the spare key is emptied again whatever failed after its change may have gone out)
+        let r = change(self, sym).and_then(|_| self.chord(&[], spare)).and_then(|_| self.sync());
         plat::sleep_ms(30);
-        change(self, 0)?;
-        r
+        let back = change(self, 0);
+        r.and(back)
     }
 
     /// Let go of the buttons this pressed and did not let go of (the session ends).
@@ -365,6 +557,7 @@ impl X11 {
     }
 
     pub fn input(&mut self, acts: &[Act]) -> Result<(), String> {
+        self.size()?;
         for a in acts {
             match a {
                 Act::Move { x, y } => self.to(*x, *y)?,
@@ -402,19 +595,15 @@ impl X11 {
                             held.push(self.keycode(s)?);
                         }
                     }
-                    let kc = self.keycode(sym)?;
-                    for &m in &held {
-                        self.fake(2, m, 0, 0)?;
-                    }
-                    self.fake(2, kc, 0, 0)?;
-                    self.fake(3, kc, 0, 0)?;
-                    for &m in held.iter().rev() {
-                        self.fake(3, m, 0, 0)?;
-                    }
+                    // (with the level the key has: "1" on a French layout is Shift and the & key)
+                    let (kc, level) = self.find(sym)?.ok_or_else(|| format!("the keyboard map of the X display has no key {}", key))?;
+                    self.level_keys(level, &mut held)?;
+                    self.chord(&held, kc)?;
                 }
                 Act::Text(t) => {
+                    let lock = self.caps_lock()?;
                     for c in t.chars().filter(|&c| c != '\r') {
-                        self.tap(keys::char_keysym(c))?;
+                        self.tap(keys::char_keysyms(c), lock)?;
                     }
                 }
             }

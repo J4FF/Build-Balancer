@@ -38,7 +38,7 @@ pub fn capture(path: &str) -> Result<(u32, u32), String> {
         let held = crate::desk::held();
         if let Some(g) = crate::desk::grab() {
             if !held {
-                crate::desk::release();
+                crate::desk::close();
             }
             let g = g?;
             return if bb_core::util::put_file(path, &png(g.width, g.height, &g.px)) { Ok((g.width, g.height)) } else { Err(format!("{} cannot be written", path)) };
@@ -122,6 +122,15 @@ pub fn release() {
     crate::desk::release();
 }
 
+/// Whether whoever sits at the machine ended the desktop's session of the live view (GNOME's
+/// "Stop"; it let go of the buttons the session held then).  Elsewhere never.
+pub fn stopped_here() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::desk::stopped();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 /// Whether pictures of the screen come quickly here: Windows; Linux while the desktop's own
 /// session is held (no program is run for each picture, as on macOS or with the tools).
 pub fn quick() -> bool {
@@ -148,6 +157,8 @@ fn take(path: &str) -> Result<(), String> {
         ("scrot", &["-o"], false),
         ("scrot", &[], false),
     ];
+    // (a desktop with a way of its own that gave no session just now: said, too)
+    let why = crate::desk::why_not();
     let mut tried = alloc::vec::Vec::new();
     for (tool, args, on_wayland) in tools {
         if (wayland && !on_wayland) || plat::process::find(tool).is_none() {
@@ -163,13 +174,17 @@ fn take(path: &str) -> Result<(), String> {
         plat::delete(path);
     }
     if tried.is_empty() {
-        return Err(String::from(if wayland {
-            "this desktop has no way of its own for pictures of the screen, and no program for them is installed: grim (sway, Hyprland), for example"
-        } else {
-            "no program for pictures of the screen is installed: for example scrot, or ImageMagick's import"
-        }));
+        return Err(match why {
+            Some(w) => format!("{} -- and no program for pictures of the screen is installed", w),
+            None if wayland => String::from("this desktop has no way of its own for pictures of the screen, and no program for them is installed: grim (sway, Hyprland), for example"),
+            None => String::from("no program for pictures of the screen is installed: for example scrot, or ImageMagick's import"),
+        });
     }
-    Err(format!("no picture of the screen could be taken: {}", tried.join(", ")))
+    let e = format!("no picture of the screen could be taken: {}", tried.join(", "));
+    Err(match why {
+        Some(w) => format!("{} -- and {}", w, e),
+        None => e,
+    })
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

@@ -1,10 +1,12 @@
 // desk -- the screen and its mouse and keyboard on Linux, through what the desktop itself has:
 // no program needs to be installed for it
 //
-//   grab() -> Option<Grab>        a picture of the screen (None: no way of its own here, the
-//                                 tools of screen.rs are tried then)
+//   grab() -> Option<Grab>        a picture of the screen (None: no way of its own here, or
+//                                 one that gave no session just now -- the tools of screen.rs
+//                                 are tried then, and why_not() says why beside what they say)
 //   input(acts) -> Option<()>     the mouse and keyboard (None: as grab)
 //   release()                     the desktop's session ends (the live view is over)
+//   close()                       the session of a single picture ends
 //   desktop_files()               what this leaves on the machine (cleanup.rs)
 //
 //   GNOME on Wayland   Mutter's remote desktop and screen cast (gnome.rs; the pictures by
@@ -16,11 +18,13 @@
 // One session at a time, kept between the calls of a live view (making one takes a moment and
 // shows GNOME's sharing sign anew).  A picture that fails drops it (the buttons it pressed let
 // go), and the next call makes a new one -- unless whoever sits at the machine ended it
-// (GNOME's "Stop"): then none until release(), the end of the view.  A failed step of the
-// mouse and keyboard keeps it, unless the desktop's session is gone with it.  A desktop that
-// refused a session, or whose session failed, is asked again after RETRY_MS (on GNOME every
-// try shows the sharing sign for a moment).
-// unix.rs holds the system calls, dbus.rs the session bus, keys.rs the names of keys.
+// (GNOME's "Stop", also while it starts): then none until release(), the end of the view, and
+// no tool either.  A failed step of the mouse and keyboard keeps it, unless the desktop's
+// session is gone with it.  A desktop that gave no session, or whose session failed, is asked
+// again after RETRY_MS (on GNOME every try shows the sharing sign for a moment); the system's
+// tools are tried meanwhile.
+// unix.rs holds the system calls, dbus.rs the session bus, keys.rs the names of keys, xkb.rs
+// the keyboard layout a Wayland desktop gives its programs.
 
 pub mod dbus;
 pub mod gnome;
@@ -30,6 +34,7 @@ pub mod pw;
 pub mod unix;
 pub mod wl;
 pub mod x11;
+pub mod xkb;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -79,14 +84,15 @@ fn wayland() -> bool {
     plat::env("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) || plat::env("XDG_SESSION_TYPE").as_deref() == Some("wayland")
 }
 
-/// the way this desktop offers (None: none of its own)
+/// the way this desktop offers (None: none of its own; Err: one that gave no session, or a
+/// session bus that is not there -- which desktop it is cannot be told then)
 fn open() -> Result<Option<Desk>, String> {
     if wayland() {
         let mut bus = dbus::Bus::session()?;
-        if gnome::here(&mut bus) {
+        if gnome::here(&mut bus)? {
             return gnome::Gnome::open(bus).map(|g| Some(Desk::Gnome(g)));
         }
-        if kde::here(&mut bus) {
+        if kde::here(&mut bus)? {
             return kde::Kde::open(bus).map(|k| Some(Desk::Kde(k)));
         }
         return Ok(None);
@@ -98,17 +104,18 @@ fn open() -> Result<Option<Desk>, String> {
 }
 
 /// Do `f` with the session (made first if there is none) -> None when this desktop has no way
-/// of its own.  An error drops the session with `drop_on_error` (or when it was ended at the
-/// machine).
-fn with<T>(f: impl FnOnce(&mut Desk) -> Result<T, String>, drop_on_error: bool) -> Option<Result<T, String>> {
+/// of its own, or gave no session (why_not() says why), or `f` says it is not its to do (the
+/// session stays then).  An error drops the session with `drop_on_error` (or when it was ended
+/// at the machine).
+fn with<T>(f: impl FnOnce(&mut Desk) -> Option<Result<T, String>>, drop_on_error: bool) -> Option<Result<T, String>> {
     let mut s = DESK.lock();
     if let Some(why) = &s.stopped {
         return Some(Err(why.clone()));
     }
     if s.desk.is_none() {
-        if let Some((at, why)) = &s.failed {
+        if let Some((at, _)) = &s.failed {
             if bb_core::util::tick_ms() < at + RETRY_MS {
-                return Some(Err(why.clone()));
+                return None;
             }
         }
         match open() {
@@ -116,14 +123,19 @@ fn with<T>(f: impl FnOnce(&mut Desk) -> Result<T, String>, drop_on_error: bool) 
                 s.desk = Some(desk);
                 s.failed = None;
             }
-            Err(e) => {
-                s.failed = Some((bb_core::util::tick_ms(), e.clone()));
+            // (ended at the machine while it started: as later)
+            Err(e) if e == gnome::STOPPED => {
+                s.stopped = Some(e.clone());
                 return Some(Err(e));
+            }
+            Err(e) => {
+                s.failed = Some((bb_core::util::tick_ms(), e));
+                return None;
             }
         }
     }
     let desk = s.desk.as_mut()?.as_mut()?;
-    let r = f(desk);
+    let r = f(desk)?;
     if let Err(e) = &r {
         let stopped = desk.stopped();
         if drop_on_error || stopped {
@@ -142,9 +154,12 @@ fn with<T>(f: impl FnOnce(&mut Desk) -> Result<T, String>, drop_on_error: bool) 
 pub fn grab() -> Option<Result<Grab, String>> {
     with(
         |d| match d {
-            Desk::Gnome(g) => g.grab(),
-            Desk::Kde(k) => k.grab(),
-            Desk::X11(x) => x.grab(),
+            Desk::Gnome(g) => Some(g.grab()),
+            Desk::Kde(k) => Some(k.grab()),
+            // (pixels of a kind this does not read: the tools take the pictures, and the
+            // session stays for the mouse and keyboard)
+            Desk::X11(x) if !x.can_grab() => None,
+            Desk::X11(x) => Some(x.grab()),
         },
         true,
     )
@@ -154,17 +169,19 @@ pub fn grab() -> Option<Result<Grab, String>> {
 /// desktop cannot take keeps the session; a gone one shows at the next picture.)
 pub fn input(acts: &[Act]) -> Option<Result<(), String>> {
     with(
-        |d| match d {
-            Desk::Gnome(g) => g.input(acts),
-            Desk::Kde(k) => k.input(acts),
-            Desk::X11(x) => x.input(acts),
+        |d| {
+            Some(match d {
+                Desk::Gnome(g) => g.input(acts),
+                Desk::Kde(k) => k.input(acts),
+                Desk::X11(x) => x.input(acts),
+            })
         },
         false,
     )
 }
 
-/// End the session (the live view is over; a single picture is taken): the buttons it pressed
-/// let go, and a new one may be made again.
+/// End the session (the live view is over): the buttons it pressed let go, and a new one may
+/// be made again at once.
 pub fn release() {
     let mut s = DESK.lock();
     if let Some(Some(desk)) = s.desk.as_mut() {
@@ -173,6 +190,34 @@ pub fn release() {
     s.desk = None;
     s.stopped = None;
     s.failed = None;
+}
+
+/// End the session made for a single picture: as release(), but a desktop whose session
+/// failed is still left alone until RETRY_MS are over.
+pub fn close() {
+    let mut s = DESK.lock();
+    if let Some(Some(desk)) = s.desk.as_mut() {
+        desk.let_go();
+    }
+    s.desk = None;
+    s.stopped = None;
+}
+
+/// Why the desktop's own way is not used just now: it gave no session (the system's tools are
+/// tried meanwhile, and this is said beside what they said).  None: it is used, or there is
+/// none.
+pub fn why_not() -> Option<String> {
+    let s = DESK.lock();
+    if s.desk.is_some() {
+        return None;
+    }
+    s.failed.as_ref().map(|f| f.1.clone())
+}
+
+/// whether whoever sits at the machine ended the session (GNOME's "Stop": it let go of what
+/// the session held, too)
+pub fn stopped() -> bool {
+    DESK.lock().stopped.is_some()
 }
 
 /// whether a session is held right now (or one ended at the machine stays ended: a live view

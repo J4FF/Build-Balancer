@@ -1,13 +1,14 @@
 // dbus -- a connection to the session bus, enough to talk with the desktop (Mutter, KWin)
 //
-//   Bus::session() -> Bus           $DBUS_SESSION_BUS_ADDRESS (unix:path= / unix:abstract=;
-//                                   else /run/user/<uid>/bus), SASL EXTERNAL, descriptor
-//                                   passing asked for, Hello
+//   Bus::session() -> Bus           $DBUS_SESSION_BUS_ADDRESS (the first of its unix:path= /
+//                                   unix:abstract= sockets that answers; else
+//                                   /run/user/<uid>/bus), SASL EXTERNAL, descriptor passing
+//                                   asked for, Hello
 //   Bus::call(dest, path, iface, member, args, fds) -> Msg   a method call and its answer (an
 //                                   error answer is Err "name: text"); signals that come
 //                                   meanwhile are kept for signal()
 //   Bus::signal(ms) -> Option<Msg>  the next signal (after add_match)
-//   Bus::prop(dest, path, iface, name), has_owner(name), add_match(rule)
+//   Bus::prop(dest, path, iface, name), has_owner(name), owner(name), add_match(rule)
 //   V                               a value: y b i u x t d s o g h, arrays, structs, dict entries,
 //                                   variants; dict(&[(key, V)]) builds an a{sv}, V::get reads one
 //
@@ -366,8 +367,9 @@ pub struct Bus {
     pub unique: String,
 }
 
-/// the bus's socket from an address ("unix:path=/run/user/1000/bus,guid=..;...")
-fn socket_of(address: &str) -> Option<String> {
+/// the bus's sockets an address names, in its order ("unix:path=/run/user/1000/bus,guid=..;...")
+fn sockets_of(address: &str) -> Vec<String> {
+    let mut out = Vec::new();
     for entry in address.split(';') {
         let Some(rest) = entry.strip_prefix("unix:") else { continue };
         for kv in rest.split(',') {
@@ -389,24 +391,38 @@ fn socket_of(address: &str) -> Option<String> {
                 String::from_utf8_lossy(&out).into_owned()
             };
             if let Some(p) = kv.strip_prefix("path=") {
-                return Some(unescape(p));
+                out.push(unescape(p));
+                break;
             }
             if let Some(p) = kv.strip_prefix("abstract=") {
-                return Some(format!("@{}", unescape(p)));
+                out.push(format!("@{}", unescape(p)));
+                break;
             }
         }
     }
-    None
+    out
 }
 
 impl Bus {
-    /// the session bus of whoever is logged in on this display
+    /// the session bus of whoever is logged in on this display: the first of the sockets its
+    /// address names that answers (none named: the one in the runtime folder)
     pub fn session() -> Result<Bus, String> {
-        let path = plat::env("DBUS_SESSION_BUS_ADDRESS")
-            .and_then(|a| socket_of(&a))
-            .or_else(|| plat::env("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(|d| format!("{}/bus", d)))
-            .unwrap_or_else(|| format!("/run/user/{}/bus", unix::uid()));
-        let fd = unix::connect(&path).map_err(|e| format!("the session bus is not there: {}", e))?;
+        let mut paths = plat::env("DBUS_SESSION_BUS_ADDRESS").map(|a| sockets_of(&a)).unwrap_or_default();
+        if paths.is_empty() {
+            paths.push(plat::env("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(|d| format!("{}/bus", d)).unwrap_or_else(|| format!("/run/user/{}/bus", unix::uid())));
+        }
+        let mut last = String::new();
+        let mut fd = None;
+        for p in &paths {
+            match unix::connect(p) {
+                Ok(f) => {
+                    fd = Some(f);
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+        let fd = fd.ok_or_else(|| format!("the session bus is not there: {}", last))?;
         let mut bus = Bus { fd, serial: 0, inbuf: Vec::new(), infds: Vec::new(), signals: Vec::new(), fds_ok: false, unique: String::new() };
         bus.auth()?;
         let hello = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", &[], &[])?;
@@ -613,12 +629,17 @@ impl Bus {
         self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", &[V::S(rule.into())], &[]).map(|_| ())
     }
 
-    /// whether a program owns the bus name `name`
-    pub fn has_owner(&mut self, name: &str) -> bool {
-        self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", &[V::S(name.into())], &[])
-            .ok()
-            .and_then(|m| m.body.first().cloned())
-            == Some(V::B(true))
+    /// whether a program owns the bus name `name` (a question the bus did not answer: Err)
+    pub fn has_owner(&mut self, name: &str) -> Result<bool, String> {
+        let m = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", &[V::S(name.into())], &[])?;
+        Ok(m.body.first() == Some(&V::B(true)))
+    }
+
+    /// the connection that owns the bus name `name` (its unique name, ":1.42"): what its
+    /// signals come from
+    pub fn owner(&mut self, name: &str) -> Result<String, String> {
+        let m = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", &[V::S(name.into())], &[])?;
+        m.body.first().and_then(|v| v.str()).map(String::from).ok_or_else(|| format!("the session bus names no owner of {}", name))
     }
 
     /// the property `name` of `iface` at `path` of `dest`

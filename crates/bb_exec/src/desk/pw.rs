@@ -505,7 +505,13 @@ impl Client {
                     None => {}
                 }
                 while let Some((id, op, body, fds)) = self.message() {
+                    let before = self.format;
                     self.handle(id, op, &body, fds)?;
+                    if self.format != before {
+                        // (another format, or none: the picture of the one before is no more --
+                        // latest() waits for one of the new)
+                        *shared.frame.lock() = None;
+                    }
                 }
             }
             if set & 2 != 0 && wake >= 0 {
@@ -788,6 +794,10 @@ fn picture(b: &Buffer, (fmt, w, h): (u32, u32, u32)) -> Option<Grab> {
     }
     let start = offset % b.max;
     let need = stride * (h - 1) + w * 4;
+    // (no more than the chunk says it holds, nor than its plane has)
+    if need > size || start + need > b.max {
+        return None;
+    }
     let bytes = match &b.data {
         Some(m) => m.bytes(start, need)?,
         None => b.block.bytes(b.data_at + start, need)?,
