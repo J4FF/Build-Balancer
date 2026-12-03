@@ -325,6 +325,24 @@ check "... and none where its owner keeps that to themselves" 1 "$(grep -c "keep
 check "... which lends what it did" 1 "$(grep -c '"jobs": 3' "$work/worker/worker.json")"
 "$bin/bb-worker$ext" config --data "$work/worker" --main-may-set yes >/dev/null
 
+# a picture of the worker's screen: there, or why not (a test machine may have no screen),
+# nothing of it left on the worker -- and none where its owner said no
+"$bb" screenshot smoke-worker -o "$work/screen.png" >"$work/shot.out" 2>&1
+if [ $? = 0 ]; then
+    check "bb screenshot brings a PNG file" PNG "$(head -c 4 "$work/screen.png" | tail -c 3)"
+else
+    check "bb screenshot says why there is no picture" 1 "$(grep -c "took no picture" "$work/shot.out")"
+fi
+rm -f "$work/screen.png"
+check "... and leaves no picture on the worker" 0 "$(ls "$work/worker/shots" 2>/dev/null | wc -l | tr -d ' ')"
+"$bin/bb-worker$ext" config --data "$work/worker" --screenshots no >/dev/null
+no_shots() { "$bb" workers --json | grep -q '"screenshots": false' && echo yes; }
+wait_for 30 no_shots >/dev/null || die "the worker did not say that it takes no pictures of its screen" "$work/worker.out"
+"$bb" screenshot smoke-worker -o "$work/none.png" >"$work/shot.out" 2>&1
+check "... none where its owner said no" 1 "$(grep -c "switched pictures of its screen off" "$work/shot.out")"
+check "... and no file then" no "$([ -f "$work/none.png" ] && echo yes || echo no)"
+"$bin/bb-worker$ext" config --data "$work/worker" --screenshots yes >/dev/null
+
 # the worker's machine as a task manager shows it: its load and the programs that take the
 # most -- a job's among them, told apart from everything else that runs there
 if [ "$win" = 1 ]; then spin='for /l %%i in (0,0,1) do @rem'; else spin='while :; do :; done'; fi

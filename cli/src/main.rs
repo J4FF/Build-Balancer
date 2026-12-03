@@ -8,6 +8,7 @@
 //                                 what a worker lends, set from here (where its owner lets this machine);
 //                                 --auto yes: it lends by itself what the machine has free
 //   bb top WORKER [-f]            the worker's machine as a task manager shows it
+//   bb screenshot WORKER [-o FILE]  a picture of the worker's screen, as a PNG file here
 //   bb init                       make the current folder a project (writes buildbalancer.ini)
 //   bb run [options] COMMAND..    send the project to a worker, run COMMAND there, bring the outputs back
 //   bb task NAME.. | --all        run tasks of buildbalancer.ini, several at once on different workers
@@ -77,6 +78,8 @@ fn usage() -> String {
          \x20                             without getting in the way of whoever sits at it\n\
          bb top WORKER [-f]                    the worker's machine as a task manager shows it: how busy processors,\n\
          \x20                                     memory and graphics are, and which programs take the most (-f: go on)\n\
+         bb screenshot WORKER [-o FILE.png]    a picture of the worker's screen, as a PNG file here (where its owner\n\
+         \x20                                     lets it: bb-worker config --screenshots)\n\
          \n\
          bb init [--name NAME]                 make this folder a project\n\
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
@@ -139,6 +142,7 @@ fn main_cmd() -> i32 {
         "unpair" => unpair(rest),
         "limits" => limits(rest),
         "top" => top(rest, json),
+        "screenshot" | "screen" => screenshot(rest),
         "init" => init(rest),
         "relay" => relay_cmd(rest),
         "run" => run::run(rest, json),
@@ -441,6 +445,26 @@ fn top(args: &[String], json: bool) -> CmdResult {
         }
         out(&format!("{}\n", text));
     }
+}
+
+/// bb screenshot WORKER [-o FILE]: a picture of the worker's screen, as a PNG file here
+/// (default: NAME-screen-TIME.png in this folder)
+fn screenshot(args: &[String]) -> CmdResult {
+    let cli = parse(args, &["--out"], &[], &[("-o", "--out")], false)?;
+    let ctx = ctx(&cli)?;
+    let name = cli.pos.first().ok_or("bb screenshot WORKER [-o FILE.png]")?;
+    let w = ctx.worker(name)?.clone();
+    let shot = ops::take_shot(&ctx, &w, 90)?;
+    let file = match cli.value("--out") {
+        Some(f) => bb_core::util::abs_path(f),
+        None => {
+            let safe: String = w.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+            plat::fs::join(&plat::cwd(), &format!("{}-screen-{}.png", safe, shot.time))
+        }
+    };
+    ops::fetch_shot(&ctx, &shot, &file)?;
+    let doc = j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("file", j::s(&file)), ("width", j::n(shot.width as u64)), ("height", j::n(shot.height as u64)), ("time", j::n(shot.time.max(0) as u64))]);
+    Ok(Reply::ok(format!("\"{}\"'s screen ({} x {}): {}\n", w.name, shot.width, shot.height, file), doc))
 }
 
 fn unpair(args: &[String]) -> CmdResult {

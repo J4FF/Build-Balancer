@@ -389,6 +389,7 @@ bb-worker config --store E:=off                  # given up: what lies there is 
 bb-worker config --disk 0 --store E:=200G        # on that drive only
 bb-worker config --leave-running yes             # jobs may start programs that go on after them
 bb-worker config --auto yes                      # lend by itself what the machine has free (see below)
+bb-worker config --screenshots no                # the main machine takes no pictures of this screen
 bb-worker top                                    # how busy this machine is, and with what
 bb-worker config                # show
 bb-worker tools                 # the build tools jobs can use here
@@ -445,6 +446,33 @@ bb-worker top           # on the machine itself (also what it would lend by itse
 
 The list goes to the main machine only, sealed like everything a worker sends: the relay
 passes it on and cannot read it.
+
+### A picture of its screen
+
+To see what a machine shows -- a dialog a job waits for, an app it started -- **Screen ...**
+in its card under **Machines** fetches a picture of its screen and shows it in the card: the
+wheel scrolls it, Ctrl + wheel zooms, a double click switches between 100 % and the whole
+picture, **Save as ...** keeps it as a PNG file. The machine notes every picture in its log.
+Whoever sits there can say no: the switch "... may fetch pictures of this screen" on its page
+**This machine**, or `bb-worker config --screenshots no` -- the main machine cannot switch it
+on again.
+
+![A machine's card with a picture of its screen, below it its size and the buttons to take a new one and to save it](docs/img/machine-screen.png)
+
+```sh
+bb screenshot tower                  # tower-screen-<time>.png in this folder
+bb screenshot tower -o tower.png     # ... or where you say
+```
+
+| | How the picture is taken |
+| --- | --- |
+| Windows | all screens together, in their own pixels; a worker that runs as a service has no screen |
+| macOS | `screencapture`; the worker needs the right "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
+| Linux | the first of `grim` (sway, Hyprland), `gnome-screenshot`, `spectacle` (KDE), `xfce4-screenshooter`, `import` (ImageMagick), `scrot` that is there; only on the display the worker was started in -- the app in the background has it, a service or a session over ssh has none |
+
+The picture travels like a job's output: sealed with the key only the main machine and the
+worker have, so the relay cannot read it; on the worker it is gone once it is sent. A
+machine before 0.1.10 takes none.
 
 ### Lending by itself
 
@@ -627,8 +655,8 @@ main machine and worker on the one runner:
   meanwhile runs after the restart), a worker whose programs someone else's update replaced, an update that was
   cut short (it is taken back at the next start; where a program is in the way, what it
   kept stays until it can be), a download that does not match its checksum.
-- The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing --
-  without a display.
+- The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing, a
+  picture of another machine's screen -- without a display.
 - Linux only, `tools/service-test.sh`, with systemd and root for real: a relay first started
   by hand keeps its data folder and its setup line when it is installed as a service; the
   worker's service runs jobs as the person who installed it, with that person's PATH, in

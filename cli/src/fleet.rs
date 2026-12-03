@@ -217,6 +217,8 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("drives", Value::Array(s.drives.iter().map(|d| d.to_json()).collect()));
     // whether `bb limits` can change what it lends (false: too old, or its owner keeps it to itself)
     o.insert("main_may_set", Value::Bool(s.offer_settable()));
+    // whether `bb screenshot` can fetch a picture of its screen (false: too old, or its owner said no)
+    o.insert("screenshots", Value::Bool(s.knows_shots() && s.shots));
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
     o.insert("tools", Value::Object(s.tools.iter().map(|t| (t.name.clone(), j::s(&t.version))).collect()));

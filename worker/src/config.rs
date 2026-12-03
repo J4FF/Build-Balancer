@@ -85,6 +85,10 @@ record! {
         /// the tool cache and their job folder.  Off by default: what a job writes elsewhere
         /// is counted nowhere and can fill the disk (bb-worker config --write-anywhere).
         pub write_anywhere: bool,
+        /// The main machine may not take pictures of this machine's screen (bb screenshot,
+        /// the app's button).  Only its owner here says so: the main machine cannot change it
+        /// (bb-worker config --screenshots no).
+        pub no_screenshots: bool,
     }
 }
 
@@ -227,6 +231,9 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
     if let Some(v) = cli.value("--leave-running") {
         c.leave_running = yes_no(v).ok_or("--leave-running takes yes or no")?;
     }
+    if let Some(v) = cli.value("--screenshots") {
+        c.no_screenshots = !yes_no(v).ok_or("--screenshots takes yes or no")?;
+    }
     if let Some(v) = cli.value("--write-anywhere") {
         c.write_anywhere = yes_no(v).ok_or("--write-anywhere takes yes or no")?;
     }
@@ -310,7 +317,7 @@ pub fn offer_text(c: &Config) -> String {
     let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
     let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  set by       {}\n",
         lends,
         set(format!("{} of {}", c.cpu, plat::cpu_count())),
         set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
@@ -325,6 +332,7 @@ pub fn offer_text(c: &Config) -> String {
             (false, "") => String::from("into their own folders, where their temporary files and tools' caches are put -- but this machine cannot hold them to that: the free-space reserve guards its disk"),
             (false, how) => format!("into their own folders only: workspace, tool cache, job folder ({})", how),
         },
+        if c.no_screenshots { "no: the main machine takes no pictures of this screen (--screenshots yes allows it)" } else { "the main machine may take a picture of this screen (bb screenshot; --screenshots no)" },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )
 }

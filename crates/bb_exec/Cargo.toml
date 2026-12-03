@@ -16,3 +16,4 @@ rt.workspace = true
 plat.workspace = true
 agent_core.workspace = true
 bb_core.workspace = true
+img_core.workspace = true

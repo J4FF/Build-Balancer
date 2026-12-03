@@ -490,6 +490,17 @@ dropped fails with a message that says so, and sending the project again repairs
   sliders on the main machine start from; a worker before 0.1.7 has no `drives` and is not
   sent the order. `Config::offer_locked` (`--main-may-set no`, the switch in the app) has
   the worker refuse every such change, and its status says so beforehand.
+- **A picture of the screen** (`worker/src/shot.rs`, `bb_exec::screen`). The order
+  `screenshot` names an id. The worker takes the picture on a thread of its own, one at a
+  time (Windows: GDI over all screens, written as PNG by the worker itself; macOS:
+  `screencapture`; Linux: the first screenshot program there is), puts it into
+  `<data>/shots/screen.png`, uploads it as a tree of that one file -- sealed with the data
+  key, as a job's outputs are -- deletes the file, and names the tree in its status
+  (`shot`: id, time, width, height, or the error). The main machine (`ops::take_shot`)
+  waits for that id in the status and fetches the tree. `Config::no_screenshots`
+  (`--screenshots no`, the switch in the app) has the worker answer with an error instead,
+  and its status says so beforehand (`shots`); a worker before 0.1.10 is not sent the
+  order. Every picture taken, and every one refused, is noted in the worker's log.
 
 ## Built on JFLib
 

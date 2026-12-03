@@ -9,6 +9,7 @@
 //   WorkerStatus    what a worker offers and does right now, to the main machine
 //   JobSpec         a job, main machine -> worker (the worker's inbox channel)
 //   OfferChange     what a worker is to lend from now on, main machine -> worker (its inbox)
+//   Shot            a picture of a worker's screen, asked for by the main machine (its status)
 //   Event           what happens to a job, worker -> main machine (the job's channel)
 //
 // Channel names: "<worker id>/in" is a worker's inbox, "<main id>/job/<job id>" a job's
@@ -278,6 +279,10 @@ record! {
         /// not take it ("": it did)
         pub offer_change: String,
         pub offer_error: String,
+        /// it takes a picture of its screen when the main machine asks (ORDER_SHOT; false: its
+        /// owner switched that off, or a worker before 0.1.10), and the last one it took
+        pub shots: bool,
+        pub shot: Shot,
         /// how each limit is held: "affinity", "job-object", "watchdog", "quota", "none"
         pub enforce_cpu: String,
         pub enforce_ram: String,
@@ -321,6 +326,11 @@ impl WorkerStatus {
             (Some(a), Some(b), Some(c)) => (a, b, c) >= (major, minor, patch),
             _ => false,
         }
+    }
+
+    /// whether it knows the order to take a picture of its screen: a worker from 0.1.10 on
+    pub fn knows_shots(&self) -> bool {
+        self.since(0, 1, 10)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -398,6 +408,24 @@ record! {
         pub bytes: u64,
     }
 }
+
+record! {
+    /// A picture of a worker's screen (PNG), asked for by the main machine: as a tree of one
+    /// file, screen.png, sealed and stored at the relay like a job's outputs.
+    pub struct Shot {
+        /// the id the main machine gave the order ("": none taken yet)
+        pub id: String,
+        pub time: i64,
+        pub picture: TreeRef,
+        pub width: u32,
+        pub height: u32,
+        /// why there is no picture ("": there is)
+        pub error: String,
+    }
+}
+
+/// the file of a Shot's tree
+pub const SHOT_FILE: &str = "screen.png";
 
 impl TreeRef {
     pub fn is_empty(&self) -> bool {
@@ -494,6 +522,9 @@ pub const ORDER_OFFER: &str = "offer.set";
 /// WATCH_SECS (asked again while the look lasts), instead of every ten.
 pub const ORDER_WATCH: &str = "watch";
 pub const WATCH_SECS: u64 = 30;
+/// Take a picture of the screen: {"id": the picture's id}.  The worker answers in its status
+/// (WorkerStatus::shot, with that id) -- where its owner lets it (WorkerStatus::shots).
+pub const ORDER_SHOT: &str = "screenshot";
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet

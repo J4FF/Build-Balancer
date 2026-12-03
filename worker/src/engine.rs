@@ -26,7 +26,7 @@ use bb_core::client::Relay;
 use bb_core::crypt::{self, DataKey};
 use bb_core::j::{self, Json, Value};
 use agent_core::record;
-use bb_core::proto::{self, DriveOffer, Event, JobBrief, JobSpec, Offer, OfferChange, Tool, WorkerStatus};
+use bb_core::proto::{self, DriveOffer, Event, JobBrief, JobSpec, Offer, OfferChange, Shot, Tool, WorkerStatus};
 use bb_core::util::{now, size_text, tick_ms};
 use bb_exec::sys::Gpu;
 use bb_exec::{Cores, CpuMeter};
@@ -118,6 +118,8 @@ pub struct Worker {
     /// the last change of the main machine's to what is lent: its id, and why it was not
     /// taken ("": it was) -- told back in the status
     pub offer_reply: Mutex<(String, String)>,
+    /// the last picture of the screen the main machine asked for (shot.rs)
+    pub shot: Mutex<Shot>,
     /// the machine as a task manager shows it, as the load thread last saw it
     pub load: Mutex<Snapshot>,
     /// the graphics processors, and what each process takes of them (process id, percent),
@@ -335,6 +337,7 @@ impl Engine {
             unpaired: AtomicBool::new(false),
             relay_error: Mutex::new(String::new()),
             offer_reply: Mutex::new((String::new(), String::new())),
+            shot: Mutex::new(Shot::default()),
             load: Mutex::new(Snapshot::default()),
             gpu: Mutex::new((Vec::new(), Vec::new())),
             auto: Mutex::new((0, 0)),
@@ -964,6 +967,8 @@ fn status(w: &Worker) -> WorkerStatus {
         offer_locked: c.offer_locked,
         offer_change,
         offer_error,
+        shots: !c.no_screenshots,
+        shot: w.shot.lock().clone(),
         disk_used: workspaces.iter().map(|x| x.bytes).sum(),
         enforce_cpu: String::from(if s.cores.pinning() { "affinity" } else { "hint" }),
         enforce_ram: String::from("watchdog"),
@@ -1187,6 +1192,12 @@ fn order(w: &Arc<Worker>, v: &Value) {
         proto::ORDER_OFFER => {
             let Some(change) = v.get("change").and_then(OfferChange::from_json) else { return };
             set_offer(w, &change);
+        }
+        proto::ORDER_SHOT => {
+            let (w2, id) = (w.clone(), String::from(j::str_of(v, "id")));
+            if plat::thread_spawn(0, Box::new(move || crate::shot::take(&w2, &id))).is_none() {
+                plat::log_warn("worker", "no picture of the screen: no thread for it");
+            }
         }
         other => plat::log_warn("worker", &format!("an order of unknown kind \"{}\" was dropped (a newer main machine?)", other)),
     }

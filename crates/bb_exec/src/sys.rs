@@ -76,6 +76,7 @@ pub struct Gpu {
 #[cfg(windows)]
 mod imp {
     use super::{Gpu, ProcInfo, Task};
+    use alloc::format;
     use alloc::string::String;
     use alloc::vec::Vec;
     use core::sync::atomic::AtomicIsize;
@@ -149,6 +150,107 @@ mod imp {
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" {
         fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+    }
+
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn GetDC(window: isize) -> isize;
+        fn ReleaseDC(window: isize, dc: isize) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+
+    #[link(name = "gdi32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(dc: isize) -> isize;
+        fn CreateCompatibleBitmap(dc: isize, w: i32, h: i32) -> isize;
+        fn SelectObject(dc: isize, object: isize) -> isize;
+        fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
+        fn GetDIBits(dc: isize, bitmap: isize, start: u32, lines: u32, bits: *mut u8, info: *mut u32, usage: u32) -> i32;
+        fn DeleteObject(object: isize) -> i32;
+        fn DeleteDC(dc: isize) -> i32;
+    }
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    static USER32: AtomicIsize = AtomicIsize::new(0);
+
+    /// A picture of all screens together (the virtual desktop), in its own pixels whatever
+    /// the scaling -> width, height, the pixels as B, G, R, x from the top row down.
+    pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
+        const SM_XVIRTUALSCREEN: i32 = 76;
+        const SRCCOPY_CAPTUREBLT: u32 = 0x00CC_0020 | 0x4000_0000;
+        let mut session = 0u32;
+        // SAFETY: values and a live u32.
+        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } != 0 && session == 0 {
+            return Err(String::from("it runs as a system service, which has no screen (the app, or bb-worker run in a terminal, has the one of whoever is logged in)"));
+        }
+        // the screen's own pixels, not what a program unaware of the scaling is shown: for this
+        // thread while it takes the picture (Windows 10 1607 on; before it, as it is)
+        type SetAwareness = unsafe extern "system" fn(isize) -> isize;
+        let user32 = system_library("user32.dll", &USER32);
+        // SAFETY: the name ends with NUL; a function of that name has this signature.
+        let set: Option<SetAwareness> = unsafe {
+            let f = if user32 == 0 { 0 } else { GetProcAddress(user32, b"SetThreadDpiAwarenessContext\0".as_ptr()) };
+            if f == 0 { None } else { Some(core::mem::transmute::<usize, SetAwareness>(f)) }
+        };
+        // (-4: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        // SAFETY: a value the function knows.
+        let before = set.map(|f| unsafe { f(-4) });
+        // SAFETY: GDI handles made here are given back below, each once; the buffer is as long
+        // as the rows GetDIBits is asked for.
+        let r = unsafe {
+            let (x, y, w, h) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_XVIRTUALSCREEN + 1), GetSystemMetrics(SM_XVIRTUALSCREEN + 2), GetSystemMetrics(SM_XVIRTUALSCREEN + 3));
+            if w <= 0 || h <= 0 {
+                Err(String::from("there is no screen"))
+            } else {
+                let screen = GetDC(0);
+                let mem = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, w, h);
+                let r = if screen == 0 || mem == 0 || bitmap == 0 {
+                    Err(format!("the screen cannot be read (system error {})", GetLastError()))
+                } else {
+                    let old = SelectObject(mem, bitmap);
+                    let copied = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY_CAPTUREBLT) != 0;
+                    let err = GetLastError();
+                    SelectObject(mem, old);
+                    if !copied {
+                        Err(format!("the screen cannot be read -- is the machine locked? (system error {})", err))
+                    } else {
+                        // BITMAPINFOHEADER: 32 bits, top row first (negative height), no colour table
+                        let mut info = [0u32; 11];
+                        info[0] = 40;
+                        info[1] = w as u32;
+                        info[2] = (-h) as u32;
+                        info[3] = 1 | (32 << 16);
+                        let mut px = alloc::vec![0u8; w as usize * h as usize * 4];
+                        if GetDIBits(mem, bitmap, 0, h as u32, px.as_mut_ptr(), info.as_mut_ptr(), 0) == h {
+                            Ok((w as u32, h as u32, px))
+                        } else {
+                            Err(format!("the picture of the screen cannot be read (system error {})", GetLastError()))
+                        }
+                    }
+                };
+                if bitmap != 0 {
+                    DeleteObject(bitmap);
+                }
+                if mem != 0 {
+                    DeleteDC(mem);
+                }
+                if screen != 0 {
+                    ReleaseDC(0, screen);
+                }
+                r
+            }
+        };
+        if let (Some(f), Some(b)) = (set, before) {
+            // SAFETY: the context this thread had.
+            unsafe { f(b) };
+        }
+        r
     }
 
     /// a value of type T at `off` bytes behind `p`, wherever that lies
@@ -1273,6 +1375,13 @@ pub fn landlock_version() -> u32 {
 #[cfg(target_os = "linux")]
 pub fn landlock(folders: &[String]) -> Result<u32, String> {
     imp::landlock(folders)
+}
+
+/// Windows: a picture of all screens together -> width, height, pixels (B, G, R, x; top row
+/// first)
+#[cfg(windows)]
+pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
+    imp::screen()
 }
 
 /// End every process of a process group at once (Linux, macOS: a job's process is the leader

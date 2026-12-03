@@ -301,3 +301,23 @@ Beim Anmelden im Hintergrund starten (ohne Fenster)	Start in the background at l
 startet …	starting …
 Autostart nicht geändert	Autostart not changed
 Noch da: dort läuft gerade ein Auftrag.	Still there: a job runs in it.
+Bildschirm …	Screen …
+Bildschirm ausblenden	Hide the screen
+Das Gerät ist gerade nicht erreichbar.	The machine cannot be reached right now.
+Erst ab Version 0.1.10: vorher dort das Update einspielen.	From version 0.1.10 on only: install the update there first.
+Wer an diesem Gerät sitzt, hat Bilder vom Bildschirm ausgeschaltet.	Whoever sits at this machine switched pictures of the screen off.
+Ein Bild ist gerade unterwegs.	A picture is on its way.
+Ein Bild von dem, was dort gerade auf dem Bildschirm ist. Das Gerät vermerkt es in seinem Protokoll.	A picture of what is on the screen there right now. The machine notes it in its log.
+{} × {} Pixel, aufgenommen {}	{} × {} pixels, taken {}
+Neu aufnehmen	Take a new one
+Speichern unter …	Save as …
+Ein neues Bild kommt …	A new picture is coming …
+Das Gerät nimmt seinen Bildschirm auf …	The machine takes a picture of its screen …
+Kein Bild	No picture
+png=PNG-Bild	png=PNG image
+Bildschirm von „{}“	Screen of “{}”
+In der Demo wird nichts gespeichert.	The demo saves nothing.
+Gespeichert	Saved
+{} lässt sich nicht schreiben.	{} cannot be written.
+„{}“ darf Bilder von diesem Bildschirm holen (das Protokoll vermerkt jedes)	“{}” may fetch pictures of this screen (the log notes each one)
+Noch einmal versuchen	Try again
