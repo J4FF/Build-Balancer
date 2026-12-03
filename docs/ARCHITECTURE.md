@@ -539,14 +539,17 @@ dropped fails with a message that says so, and sending the project again repairs
   shows in GNOME's top bar while the session lasts, and its "Stop" ends the view (no new
   session until the next one, also when it comes while the session starts). KDE on
   Wayland: KWin's `ScreenShot2` (`CaptureWorkspace`, or `CaptureArea` of all screens on
-  Plasma 5.27) and `org_kde_kwin_fake_input` (`kde.rs`), both allowed by a desktop file the
-  worker writes for its own program
+  Plasma 5.27) and `org_kde_kwin_fake_input` (`kde.rs`), allowed by a desktop file the
+  worker writes for its own program (with `org_kde_kwin_keystate`, Caps Lock and Num Lock)
   (`~/.local/share/applications/buildbalancer-remote-<program>.desktop`, removed by
   `leave --purge`). Text on both goes by the keyboard layout the compositor gives every
-  Wayland program (`wl_keyboard.keymap`, read by `xkb.rs`): KWin gets the key and its level
-  (Shift, AltGr), GNOME the keysym the layout has; a character no layout has is refused
-  before a key goes. X11: `GetImage` of the root window and XTEST, with the cookie of
-  `$XAUTHORITY` sent only to an X server of the user's or root's (`x11.rs`). One session at
+  Wayland program (`wl_keyboard.keymap`, read by `xkb.rs`): KWin gets the key and the
+  modifiers its type wants (Shift, AltGr; with Caps Lock and Num Lock as they are), GNOME
+  the keysym the layout has; a character no layout has is refused before a key goes. X11:
+  `GetImage` of the root window and XTEST in the layout in use, with the cookie of
+  `$XAUTHORITY` sent only to an X server of the user's or root's (`x11.rs`); a character
+  the layout has not goes on a spare keycode, changed under a grab of the server and kept
+  until the session ends. One session at
   a time, held for a live view and ended with it (`screen::release`); a single picture makes
   one for itself. Other Wayland compositors (sway, Hyprland) have none of these: there the
   tools are used as before (`grim`, `ydotool`) -- and on GNOME or KDE while they give no

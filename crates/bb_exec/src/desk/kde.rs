@@ -14,18 +14,22 @@
 //   Kde::input(acts)     authenticate once, then pointer_motion_absolute (the workspace's
 //                        logical pixels: the picture's, as it is not taken at native
 //                        resolution), button (evdev codes), axis (15 a notch), keyboard_key
-//                        (version 4, Plasma 5.27 on): keys and text by the key and level the
-//                        layout in use has for them (xkb.rs; the layout's number from
-//                        org.kde.keyboard), Shift and AltGr pressed for the level.  A layout
-//                        that cannot be read: keys by keyboard_keysym (version 6, Plasma 6.5)
-//                        or as on a US layout, and no text (KWin would leave out what it
-//                        lacks without a word)
+//                        (version 4, Plasma 5.27 on): keys and text by the key the layout in
+//                        use has for them and the modifiers its type wants (xkb.rs; the
+//                        layout's number from org.kde.keyboard), Shift and AltGr pressed for
+//                        them.  Text also by Caps Lock and Num Lock as they are
+//                        (org_kde_kwin_keystate); keys go as a key pressed there would, the
+//                        locks as they are.  A layout that cannot be read: keys by
+//                        keyboard_keysym (version 6, Plasma 6.5) or as on a US layout, and no
+//                        text (KWin would leave out what it lacks without a word)
 //
-// What cannot be done (a key or character the layout has not) is said before any step goes,
-// and the connection stays.  One that breaks is made anew -- the buttons it held stay noted,
-// and let_go() lets go of them through the new one (KWin 5.27 keeps what a gone device
-// pressed).  A button counts as let go once a roundtrip after its release came back; one that
-// is not when the session ends, the next session takes over (desk/ adopt()).
+// What cannot be done (a key or character the layout has not, a layout of several whose
+// one in use KWin does not say, a character the locks decide when KWin does not say how they
+// are) is said before any step goes, and the connection stays.  One that breaks is made anew
+// -- the buttons it held stay noted, and let_go() lets go of them through the new one (KWin
+// 5.27 keeps what a gone device pressed).  A button counts as let go once a roundtrip after
+// its release came back; one that is not when the session ends, the next session takes over
+// (adopt()), and lets go of it before it does anything else.
 
 use alloc::format;
 use alloc::string::String;
@@ -41,6 +45,7 @@ use crate::sys::{Act, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 const KWIN: &str = "org.kde.KWin";
 const SHOT: &str = "org.kde.KWin.ScreenShot2";
 const FAKE: &str = "org_kde_kwin_fake_input";
+const KEYSTATE: &str = "org_kde_kwin_keystate";
 
 pub struct Kde {
     bus: Bus,
@@ -48,6 +53,8 @@ pub struct Kde {
     input: Option<(Wl, u32, u32)>,
     /// the buttons pressed and not let go of (bit n: button n), whichever connection sent them
     held: u8,
+    /// buttons a session before could not let go of: let go of before anything else is sent
+    adopted: u8,
     /// whether KWin has CaptureWorkspace (Plasma 6), and where the picture's top left corner
     /// lies on the workspace
     workspace: bool,
@@ -111,7 +118,7 @@ fn allow() -> Result<(), String> {
         exe.clone()
     };
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=Build Balancer remote control\nComment=Lets the main machine of Build Balancer see this screen and use its mouse and keyboard\nExec={}\nNoDisplay=true\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n",
+        "[Desktop Entry]\nType=Application\nName=Build Balancer remote control\nComment=Lets the main machine of Build Balancer see this screen and use its mouse and keyboard\nExec={}\nNoDisplay=true\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input,org_kde_kwin_keystate\n",
         exec
     );
     if plat::read_file(&path).is_some_and(|b| b == text.as_bytes()) {
@@ -126,7 +133,7 @@ fn allow() -> Result<(), String> {
 impl Kde {
     pub fn open(bus: Bus) -> Result<Kde, String> {
         allow()?;
-        Ok(Kde { bus, input: None, held: 0, workspace: true, origin: (0, 0) })
+        Ok(Kde { bus, input: None, held: 0, adopted: 0, workspace: true, origin: (0, 0) })
     }
 
     pub fn grab(&mut self) -> Result<Grab, String> {
@@ -232,6 +239,22 @@ impl Kde {
 
     pub fn input(&mut self, acts: &[Act]) -> Result<(), String> {
         self.device()?;
+        // (buttons a session before left down go up first: what follows is not to drag them)
+        if self.adopted != 0 {
+            let ops: Vec<Op> = (0..3u8).filter(|n| self.adopted & (1 << n) != 0).map(|n| Op::Button(n, false)).collect();
+            let mut released = 0u8;
+            let r = self.send(&ops, &mut released);
+            let done = match self.input.as_mut() {
+                Some((wl, _, _)) => wl.roundtrip(),
+                None => Ok(()),
+            };
+            if let Err(e) = r.and(done) {
+                self.input = None;
+                return Err(format!("a button a session before left down could not be let go of: {}", e));
+            }
+            self.held &= !released;
+            self.adopted = 0;
+        }
         // (what cannot be done is said before any step goes: the device stays -- unless its
         // connection broke meanwhile, which is said then, and it is made anew next time)
         let ops = match self.plan(acts) {
@@ -262,9 +285,11 @@ impl Kde {
         r.and(done)
     }
 
-    /// Take over buttons a session before could not let go of.
+    /// Take over buttons a session before could not let go of: they are let go of before the
+    /// first step of this one.
     pub fn adopt(&mut self, held: u8) {
         self.held |= held;
+        self.adopted |= held;
     }
 
     /// Let go of the buttons this pressed and did not let go of (the session ends) -- through a
@@ -284,16 +309,19 @@ impl Kde {
                 }
             }
         }
+        self.adopted = 0;
         core::mem::take(&mut self.held)
     }
 
     /// the layout KWin types with now (read anew for each batch of keys: it may have changed),
-    /// and which of its layouts is in use (org.kde.keyboard; 0 when it does not say)
-    fn layout(&mut self) -> Option<(xkb::Keymap, usize)> {
+    /// and which of its layouts is in use (org.kde.keyboard; the only one of a layout that has
+    /// one; None when KWin does not say which of several)
+    fn layout(&mut self) -> Option<(xkb::Keymap, Option<usize>)> {
         let (wl, _, _) = self.input.as_mut()?;
         let keymap = xkb::Keymap::read(wl).ok()?;
-        let group = self.bus.call("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout", &[], &[]).ok().and_then(|m| m.body.first().and_then(|v| v.u32())).unwrap_or(0);
-        Some((keymap, group as usize))
+        let said = self.bus.call("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout", &[], &[]).ok().and_then(|m| m.body.first().and_then(|v| v.u32()));
+        let group = said.map(|g| g as usize).or((keymap.groups() <= 1).then_some(0));
+        Some((keymap, group))
     }
 
     /// The requests `acts` are -> Err for what this KWin cannot do (nothing is sent then).
@@ -301,6 +329,7 @@ impl Kde {
         let v = self.input.as_ref().map_or(0, |d| d.2);
         let keyboard = acts.iter().any(|a| matches!(a, Act::Key { .. } | Act::Text(_)));
         let layout = if keyboard { self.layout() } else { None };
+        let locks = if acts.iter().any(|a| matches!(a, Act::Text(_))) { locks() } else { None };
         let (ox, oy) = (self.origin.0 as f64, self.origin.1 as f64);
         let mut ops = Vec::new();
         for a in acts {
@@ -328,9 +357,10 @@ impl Kde {
                         .collect();
                     match &layout {
                         Some((k, g)) => {
-                            let (code, level) = k.find(sym, *g).or_else(|| keys::evdev(name).map(|c| (c, 0))).ok_or_else(|| format!("the keyboard layout in use here has no key {}", name))?;
-                            let mut held: Vec<u32> = wanted.iter().map(|&(s, c)| k.find(s, *g).map_or(c, |f| f.0)).collect();
-                            level_keys(k, *g, level, &mut held).map_err(|e| format!("{} (for the key {})", e, name))?;
+                            // (as a key pressed there: the locks as they are)
+                            let (code, level, g) = typing(k, *g, sym, Some(0)).map_err(|e| format!("{} (for the key {})", e, name))?.ok_or_else(|| format!("the keyboard layout in use here has no key {}", name))?;
+                            let mut held: Vec<u32> = wanted.iter().map(|&(s, c)| k.find(s, g).map_or(c, |f| f.0)).collect();
+                            level_keys(k, g, level, &mut held).map_err(|e| format!("{} (for the key {})", e, name))?;
                             tap(&mut ops, code, &held);
                         }
                         None if v >= 6 => {
@@ -350,9 +380,22 @@ impl Kde {
                         let syms = keys::char_keysyms(c);
                         match &layout {
                             Some((k, g)) => {
-                                let (code, level) = syms.into_iter().filter(|&s| s != 0).find_map(|s| k.find(s, *g)).ok_or_else(|| format!("the keyboard layout in use here has no {:?}", c))?;
+                                let mut found = None;
+                                for s in syms.into_iter().filter(|&s| s != 0) {
+                                    found = typing(k, *g, s, locks).map_err(|e| format!("{} (for {:?})", e, c))?;
+                                    if found.is_some() {
+                                        break;
+                                    }
+                                }
+                                let Some((code, level, g)) = found else {
+                                    // (one the layout has, at a level the locks decide)
+                                    if locks.is_none() && syms.iter().any(|&s| s != 0 && k.find(s, g.unwrap_or(0)).is_some()) {
+                                        return Err(format!("KWin did not say whether Caps Lock and Num Lock are on, which decide how {:?} is typed with this layout", c));
+                                    }
+                                    return Err(format!("the keyboard layout in use here has no {:?} (at a level Shift and AltGr reach)", c));
+                                };
                                 let mut held = Vec::new();
-                                level_keys(k, *g, level, &mut held).map_err(|e| format!("{} (for {:?})", e, c))?;
+                                level_keys(k, g, level, &mut held).map_err(|e| format!("{} (for {:?})", e, c))?;
                                 tap(&mut ops, code, &held);
                             }
                             // (keyboard_keysym would leave out a character KWin's layout has not,
@@ -398,8 +441,53 @@ impl Kde {
     }
 }
 
-/// Add the keys a level needs to `held` (Shift for 1 and 3, AltGr for 2 and 3), each once.
-fn level_keys(k: &xkb::Keymap, group: usize, level: usize, held: &mut Vec<u32>) -> Result<(), String> {
+/// The key and modifiers (xkb::SHIFT, xkb::LEVEL3) that type `sym` in the layout `group` while
+/// the locks `locks` are on, and the layout -> None when it has none; Err when the layout in use
+/// is not known (None) and its layouts type `sym` in different ways.
+fn typing(k: &xkb::Keymap, group: Option<usize>, sym: u32, locks: Option<u8>) -> Result<Option<(u32, u8, usize)>, String> {
+    if let Some(g) = group {
+        return Ok(k.typing(sym, g, locks).map(|(code, mods)| (code, mods, g)));
+    }
+    let first = k.typing(sym, 0, locks);
+    // (the same key and modifiers in each: whichever is in use, it types `sym`)
+    if (1..k.groups()).all(|g| k.typing(sym, g, locks) == first) {
+        return Ok(first.map(|(code, mods)| (code, mods, 0)));
+    }
+    Err(String::from("KWin did not say which of its keyboard layouts is in use"))
+}
+
+/// Caps Lock and Num Lock as they are now (org_kde_kwin_keystate, on a connection of its own:
+/// KWin may have read the desktop file that allows it only after the device's was made) ->
+/// xkb::LOCK, xkb::NUM; None when KWin does not say, or one of them is latched.
+fn locks() -> Option<u8> {
+    let mut wl = Wl::connect().ok()?;
+    let (ks, _) = wl.bind(KEYSTATE, 1)?;
+    wl.request(ks, 0, &[]).ok()?;
+    wl.roundtrip().ok()?;
+    let (mut caps, mut num) = (None, None);
+    // stateChanged(key: 0 Caps Lock, 1 Num Lock, 2 Scroll Lock; state: 0 unlocked, 1 latched,
+    // 2 locked)
+    for (op, args) in wl.events(ks) {
+        let word = |i: usize| args.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if let (0, Some(key), Some(state)) = (op, word(0), word(1)) {
+            match key {
+                0 => caps = Some(state),
+                1 => num = Some(state),
+                _ => {}
+            }
+        }
+    }
+    let on = |s: Option<u32>, bit: u8| match s? {
+        0 => Some(0),
+        2 => Some(bit),
+        _ => None,
+    };
+    Some(on(caps, xkb::LOCK)? | on(num, xkb::NUM)?)
+}
+
+/// Add the keys the modifiers `mods` (xkb::SHIFT, xkb::LEVEL3) need to `held`, each once.
+fn level_keys(k: &xkb::Keymap, group: usize, mods: u8, held: &mut Vec<u32>) -> Result<(), String> {
+    let level = (mods & xkb::SHIFT != 0) as usize | if mods & xkb::LEVEL3 != 0 { 2 } else { 0 };
     if level & 1 != 0 {
         let shift = k.find(keys::SHIFT_L, group).map_or(keys::EVDEV_SHIFT, |f| f.0);
         if !held.contains(&shift) {

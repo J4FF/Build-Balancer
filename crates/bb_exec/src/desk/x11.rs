@@ -8,18 +8,25 @@
 //                      ~/.Xauthority for it, the setup (root window, its size, the pixel format
 //                      and the root visual's colour masks, the keycodes), XTEST
 //   X11::grab()        GetGeometry of the root window (the screen may have grown), GetImage of
-//                      it (ZPixmap): every screen together.  32 bits a pixel only (can_grab();
-//                      the tools take the pictures of others)
+//                      it (ZPixmap): every screen together.  32 bits a pixel of a TrueColor
+//                      visual only (can_grab(); the tools take the pictures of others)
 //   X11::input(acts)   XTestFakeInput: motion to a place of the root window, buttons 1-3, the
 //                      wheel as buttons 4-7, keys by the keycode the keyboard map gives the
-//                      keysym (Shift or AltGr held for its level, Shift undone for a letter
-//                      while Caps Lock is on); a character the layout has not is put on a
-//                      spare keycode for a moment, as xdotool does it
+//                      keysym in the layout in use (XKB's group in QueryPointer's mask; the
+//                      map has the first two: a third or fourth is refused), Shift or AltGr
+//                      held for its level, Shift undone for a letter while Caps Lock is on; a
+//                      character the layout has not is put on a spare keycode, as xdotool does
+//                      it -- under a grab of the server, so that no other program's change of
+//                      the map comes between, and kept there until the session ends or SPARES
+//                      other characters came after it (a program reads the new map when it
+//                      gets to the key: it still finds the character then)
 //
 // Requests that want no answer (the fake input) are checked at the next one that does: an
 // error of any of them is that one's.  A button counts as let go once that check came back
-// after its release; one that is not when the session ends, the next one takes over.  The keyboard map is read again after the server said it
-// changed (MappingNotify).  Modifiers pressed are let go of whatever fails after them.
+// after its release; one that is not when the session ends, the next one takes over and lets
+// go of before anything else.  The keyboard map is read again after the server said it
+// changed (MappingNotify).  Modifiers pressed are let go of whatever fails after them.  A
+// spare keycode is emptied again only while it still has what this put there.
 
 use alloc::format;
 use alloc::string::String;
@@ -42,6 +49,9 @@ pub struct X11 {
     bpp: u8,
     msb: bool,
     masks: (u32, u32, u32),
+    /// the root visual's class (4 TrueColor; 5 DirectColor, whose pixels are places in a
+    /// colour map, grab() does not read)
+    class: u8,
     min_kc: u8,
     max_kc: u8,
     xtest: u8,
@@ -50,7 +60,14 @@ pub struct X11 {
     kpk: usize,
     map: Vec<u32>,
     held: u8,
+    /// buttons a session before could not let go of: let go of before anything else is sent
+    adopted: u8,
+    /// the spare keycodes this put a character on, and the keysym (the last used last)
+    spares: Vec<(u8, u32)>,
 }
+
+/// how many spare keycodes hold characters at most
+const SPARES: usize = 4;
 
 /// the display number and screen of $DISPLAY (":0.0", "unix:1"); None for one over the network
 fn display() -> Option<(u32, u32)> {
@@ -116,6 +133,9 @@ pub fn here() -> bool {
     display().is_some()
 }
 
+/// the keyboard map's columns of the layouts 1 and 2: their levels 1, 2 (Shift), 3 (AltGr), 4
+const COLUMNS: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
+
 /// whether `small` and `capital` are a letter's two cases (Latin-1)
 fn cases(small: u32, capital: u32) -> bool {
     ((0x61..=0x7a).contains(&small) || ((0xe0..=0xfe).contains(&small) && small != 0xf7)) && (capital == small - 0x20 || capital == 0)
@@ -157,7 +177,7 @@ impl X11 {
         setup.extend_from_slice(&data);
         pad4(&mut setup);
         unix::send(&sock, &setup, &[])?;
-        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), min_kc: 8, max_kc: 255, xtest: 0, kpk: 0, map: Vec::new(), held: 0 };
+        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), class: 4, min_kc: 8, max_kc: 255, xtest: 0, kpk: 0, map: Vec::new(), held: 0, adopted: 0, spares: Vec::new() };
         let end = bb_core::util::tick_ms() + 5_000;
         x.fill_to(8, end)?;
         let extra = u16_at(&x.inbuf, 6) as usize * 4;
@@ -192,6 +212,7 @@ impl X11 {
                     for v in 0..visuals {
                         let t = d + 8 + v * 24;
                         if u32_at(&r, t) == visual {
+                            x.class = r.get(t + 4).copied().unwrap_or(4);
                             x.masks = (u32_at(&r, t + 8), u32_at(&r, t + 12), u32_at(&r, t + 16));
                         }
                     }
@@ -325,14 +346,15 @@ impl X11 {
         r.get(32..32 + n).map(|d| d.to_vec()).ok_or_else(|| String::from("the X display sent less of the picture than asked for"))
     }
 
-    /// whether grab() reads this display's pixels (32 bits each)
+    /// whether grab() reads this display's pixels (32 bits each, their colours in them: a
+    /// TrueColor visual)
     pub fn can_grab(&self) -> bool {
-        self.bpp == 32
+        self.bpp == 32 && self.class == 4
     }
 
     pub fn grab(&mut self) -> Result<Grab, String> {
         if !self.can_grab() {
-            return Err(format!("the X display has {} bits a pixel, which this program does not read", self.bpp));
+            return Err(format!("the X display has {} bits a pixel of a visual of class {}, which this program does not read", self.bpp, self.class));
         }
         self.size()?;
         let data = match self.image() {
@@ -417,45 +439,63 @@ impl X11 {
         Ok(())
     }
 
-    /// the keycode and the level (0, 1 Shift, 4 AltGr, 5 AltGr and Shift) that give `sym`
-    fn find(&mut self, sym: u32) -> Result<Option<(u8, usize)>, String> {
+    /// the columns of the layout `group` in the keyboard map (a map of two columns has one)
+    fn columns(&self, group: usize) -> Result<[usize; 4], String> {
+        match group {
+            0 => Ok(COLUMNS[0]),
+            1 if self.kpk <= 2 => Ok(COLUMNS[0]),
+            1 => Ok(COLUMNS[1]),
+            _ => Err(String::from("the X display types with its third or fourth keyboard layout, whose keys its keyboard map does not tell (the first two work)")),
+        }
+    }
+
+    /// the keycode and the level (0, 1 Shift, 4 AltGr, 5 AltGr and Shift) that give `sym` in
+    /// the layout `group`
+    fn find(&mut self, sym: u32, group: usize) -> Result<Option<(u8, usize)>, String> {
         if self.map.is_empty() {
             self.load_map()?;
         }
+        let cols = self.columns(group)?;
         let kpk = self.kpk.max(1);
         let mut best: Option<(u8, usize)> = None;
         for (i, syms) in self.map.chunks(kpk).enumerate() {
             let Ok(kc) = u8::try_from(self.min_kc as usize + i) else { break };
-            for (col, &s) in syms.iter().enumerate() {
-                if s == sym && [0, 1, 4, 5].contains(&col) && best.is_none_or(|b| col < b.1) {
-                    best = Some((kc, col));
+            for (level, col) in [0, 1, 4, 5].into_iter().zip(cols) {
+                if syms.get(col) == Some(&sym) && best.is_none_or(|b| level < b.1) {
+                    best = Some((kc, level));
                 }
             }
         }
         // a capital letter where the map lists only the small one (the core rule)
         if best.is_none() && (0x41..=0x5a).contains(&sym) {
-            if let Some((kc, 0)) = self.find(sym + 0x20)? {
+            if let Some((kc, 0)) = self.find(sym + 0x20, group)? {
                 return Ok(Some((kc, 1)));
             }
         }
         Ok(best)
     }
 
+    /// the keycode of a modifier (Shift, Control, AltGr ...: the same key in every layout)
     fn keycode(&mut self, sym: u32) -> Result<u8, String> {
-        self.find(sym)?.map(|k| k.0).ok_or_else(|| format!("the keyboard map of the X display has no key {:#x}", sym))
+        self.find(sym, 0)?.map(|k| k.0).ok_or_else(|| format!("the keyboard map of the X display has no key {:#x}", sym))
     }
 
-    /// the keysyms of keycode `kc`'s first two columns (a letter's small and capital one)
-    fn pair(&self, kc: u8) -> (u32, u32) {
+    /// the keysyms of keycode `kc`'s first two levels in the layout `group` (a letter's small
+    /// and capital one)
+    fn pair(&self, kc: u8, group: usize) -> (u32, u32) {
         let at = (kc as usize).saturating_sub(self.min_kc as usize) * self.kpk;
-        (self.map.get(at).copied().unwrap_or(0), if self.kpk > 1 { self.map.get(at + 1).copied().unwrap_or(0) } else { 0 })
+        let cols = self.columns(group).unwrap_or(COLUMNS[0]);
+        let get = |col: usize| if col < self.kpk { self.map.get(at + col).copied().unwrap_or(0) } else { 0 };
+        (get(cols[0]), get(cols[1]))
     }
 
-    /// whether Caps Lock is on (QueryPointer's mask: Lock)
-    fn caps_lock(&mut self) -> Result<bool, String> {
+    /// whether Caps Lock is on, and the layout in use (QueryPointer's mask: Lock, and XKB's
+    /// group in its bits 13 and 14)
+    fn state(&mut self) -> Result<(bool, usize), String> {
         let mut q = alloc::vec![38, 0, 2, 0];
         q.extend_from_slice(&self.root.to_le_bytes());
-        Ok(self.request(&q, true)?.is_some_and(|r| u16_at(&r, 24) & 2 != 0))
+        let mask = self.request(&q, true)?.map_or(0, |r| u16_at(&r, 24));
+        Ok((mask & 2 != 0, (mask >> 13 & 3) as usize))
     }
 
     /// the keycodes the level of a key needs held (Shift, AltGr), besides `mods`
@@ -499,20 +539,20 @@ impl X11 {
         r
     }
 
-    /// Type the character of the keysyms `syms` (the first one the map has), with Shift /
-    /// AltGr for its level -- Shift undone for a letter while Caps Lock (`lock`) is on; one the
-    /// map has not goes on a spare keycode for that moment.
-    fn tap(&mut self, syms: [u32; 2], lock: bool) -> Result<(), String> {
+    /// Type the character of the keysyms `syms` (the first one the layout `group` has), with
+    /// Shift / AltGr for its level -- Shift undone for a letter while Caps Lock (`lock`) is on;
+    /// one the layout has not goes on a spare keycode.
+    fn tap(&mut self, syms: [u32; 2], lock: bool, group: usize) -> Result<(), String> {
         let mut found = None;
         for s in syms.into_iter().filter(|&s| s != 0) {
-            if let Some(f) = self.find(s)? {
+            if let Some(f) = self.find(s, group)? {
                 found = Some(f);
                 break;
             }
         }
         if let Some((kc, mut level)) = found {
             if lock && level <= 1 {
-                let (small, capital) = self.pair(kc);
+                let (small, capital) = self.pair(kc, group);
                 if cases(small, capital) {
                     level ^= 1;
                 }
@@ -521,32 +561,98 @@ impl X11 {
             self.level_keys(level, &mut mods)?;
             return self.chord(&mods, kc);
         }
-        let sym = syms[0];
-        let kpk = self.kpk.max(1);
-        let spare = self.map.chunks(kpk).position(|s| s.iter().all(|&k| k == 0)).and_then(|i| u8::try_from(self.min_kc as usize + i).ok()).ok_or("the keyboard map of the X display has no spare key for a character it lacks")?;
-        let change = |x: &mut X11, s: u32| -> Result<(), String> {
-            let mut q = alloc::vec![100, 1];
-            q.extend_from_slice(&((2 + kpk) as u16).to_le_bytes());
-            q.extend_from_slice(&[spare, kpk as u8, 0, 0]);
-            for col in 0..kpk {
-                q.extend_from_slice(&(if col < 2 { s } else { 0 }).to_le_bytes());
-            }
-            x.request(&q, false)?;
-            x.sync()?;
-            // (the programs read the new map first)
-            plat::sleep_ms(30);
-            Ok(())
-        };
-        // (the spare key is emptied again whatever failed after its change may have gone out)
-        let r = change(self, sym).and_then(|_| self.chord(&[], spare)).and_then(|_| self.sync());
-        plat::sleep_ms(30);
-        let back = change(self, 0);
-        r.and(back)
+        let spare = self.spare(syms[0])?;
+        // (a key of a single layout: whichever is in use, it types its one)
+        self.chord(&[], spare)
     }
 
-    /// Let go of the buttons this pressed and did not let go of (the session ends) -> those
-    /// whose release was not confirmed (the next session takes them over).
+    /// Do `f` while the server serves this program only (GrabServer ... UngrabServer: no other
+    /// program's request comes between; a connection that breaks ends the grab, too).
+    fn grabbed<T>(&mut self, f: impl FnOnce(&mut X11) -> Result<T, String>) -> Result<T, String> {
+        self.request(&[36, 0, 1, 0], false)?;
+        let r = f(self);
+        let ungrab = self.request(&[37, 0, 1, 0], false).and_then(|_| self.sync());
+        r.and_then(|v| ungrab.map(|_| v))
+    }
+
+    /// the keysyms of keycode `kc` in the map read last
+    fn row(&self, kc: u8) -> &[u32] {
+        let at = (kc as usize).saturating_sub(self.min_kc as usize) * self.kpk;
+        self.map.get(at..at + self.kpk).unwrap_or(&[])
+    }
+
+    /// whether keycode `kc` still gives only `sym` (what this put there), as the map read last
+    /// says
+    fn holds(&self, kc: u8, sym: u32) -> bool {
+        let row = self.row(kc);
+        row.first() == Some(&sym) && row.iter().all(|&k| k == 0 || k == sym)
+    }
+
+    /// keycode `kc` to give `sym` (0: nothing) in the first two levels of its one layout
+    fn change(&mut self, kc: u8, sym: u32) -> Result<(), String> {
+        let kpk = self.kpk.max(1);
+        let mut q = alloc::vec![100, 1];
+        q.extend_from_slice(&((2 + kpk) as u16).to_le_bytes());
+        q.extend_from_slice(&[kc, kpk as u8, 0, 0]);
+        for col in 0..kpk {
+            q.extend_from_slice(&(if col < 2 { sym } else { 0 }).to_le_bytes());
+        }
+        self.request(&q, false).map(|_| ())
+    }
+
+    /// A keycode that gives `sym` -> one of the spare ones (empty in the map), changed to it
+    /// while the server serves only this (a spare another program took meanwhile is not
+    /// taken).  It keeps `sym` until the session ends or SPARES other characters came after
+    /// it: a program that reads the map only when it gets to the key still finds it.
+    fn spare(&mut self, sym: u32) -> Result<u8, String> {
+        let kc = self.grabbed(|x| {
+            x.load_map()?;
+            // (this one's that another program changed are no longer this one's)
+            let spares = core::mem::take(&mut x.spares);
+            x.spares = spares.into_iter().filter(|&(kc, s)| x.holds(kc, s)).collect();
+            let free = (0..x.map.len() / x.kpk.max(1)).filter_map(|i| u8::try_from(x.min_kc as usize + i).ok()).find(|&kc| x.row(kc).iter().all(|&k| k == 0));
+            let kc = match free {
+                Some(kc) if x.spares.len() < SPARES => kc,
+                // (the one used longest ago)
+                _ if !x.spares.is_empty() => x.spares.remove(0).0,
+                Some(kc) => kc,
+                None => return Err(String::from("the keyboard map of the X display has no spare key for a character it lacks")),
+            };
+            x.change(kc, sym)?;
+            x.spares.push((kc, sym));
+            Ok(kc)
+        })?;
+        // (the map read is old now; the programs read the new one before the key, as the
+        // server tells them of it first -- a moment for them all the same)
+        self.map.clear();
+        plat::sleep_ms(30);
+        Ok(kc)
+    }
+
+    /// Empty the spare keycodes this put characters on -- those that still have what this put
+    /// there (another program's change of one stays).
+    fn restore(&mut self) -> Result<(), String> {
+        if self.spares.is_empty() {
+            return Ok(());
+        }
+        let r = self.grabbed(|x| {
+            x.load_map()?;
+            let mine: Vec<u8> = x.spares.iter().filter(|&&(kc, s)| x.holds(kc, s)).map(|s| s.0).collect();
+            for kc in mine {
+                x.change(kc, 0)?;
+            }
+            Ok(())
+        });
+        self.spares.clear();
+        self.map.clear();
+        r
+    }
+
+    /// Let go of the buttons this pressed and did not let go of, and empty the spare keycodes
+    /// (the session ends) -> the buttons whose release was not confirmed (the next session
+    /// takes them over).
     pub fn let_go(&mut self) -> u8 {
+        let _ = self.restore();
         let mut sent = true;
         for n in 0..3usize {
             if self.held & (1 << n) != 0 {
@@ -556,16 +662,31 @@ impl X11 {
         if self.held != 0 && sent && self.sync().is_ok() {
             self.held = 0;
         }
+        self.adopted = 0;
         core::mem::take(&mut self.held)
     }
 
-    /// Take over buttons a session before could not let go of.
+    /// Take over buttons a session before could not let go of: they are let go of before the
+    /// first step of this one.
     pub fn adopt(&mut self, held: u8) {
         self.held |= held;
+        self.adopted |= held;
     }
 
     pub fn input(&mut self, acts: &[Act]) -> Result<(), String> {
         self.size()?;
+        // (buttons a session before left down go up first: what follows is not to drag them)
+        if self.adopted != 0 {
+            let mut sent = Ok(());
+            for n in 0..3usize {
+                if self.adopted & (1 << n) != 0 && sent.is_ok() {
+                    sent = self.fake(5, [1, 3, 2][n], 0, 0);
+                }
+            }
+            sent.and_then(|_| self.sync()).map_err(|e| format!("a button a session before left down could not be let go of: {}", e))?;
+            self.held &= !self.adopted;
+            self.adopted = 0;
+        }
         let mut released = 0u8;
         let r = self.steps(acts, &mut released).and_then(|_| self.sync());
         // (the releases count once the server read them)
@@ -576,6 +697,8 @@ impl X11 {
     }
 
     fn steps(&mut self, acts: &[Act], released: &mut u8) -> Result<(), String> {
+        // (Caps Lock and the layout in use, read once for the keys of these steps)
+        let mut state = None;
         for a in acts {
             match a {
                 Act::Move { x, y } => self.to(*x, *y)?,
@@ -616,19 +739,34 @@ impl X11 {
                             held.push(self.keycode(s)?);
                         }
                     }
-                    // (with the level the key has: "1" on a French layout is Shift and the & key)
-                    let (kc, level) = self.find(sym)?.ok_or_else(|| format!("the keyboard map of the X display has no key {}", key))?;
+                    // (with the level the key has in the layout in use: "1" on a French layout
+                    // is Shift and the & key)
+                    let (_, group) = match state {
+                        Some(s) => s,
+                        None => *state.insert(self.state()?),
+                    };
+                    let (kc, level) = self.find(sym, group)?.ok_or_else(|| format!("the keyboard layout in use on the X display has no key {}", key))?;
                     self.level_keys(level, &mut held)?;
                     self.chord(&held, kc)?;
                 }
                 Act::Text(t) => {
-                    let lock = self.caps_lock()?;
+                    let (lock, group) = match state {
+                        Some(s) => s,
+                        None => *state.insert(self.state()?),
+                    };
                     for c in t.chars().filter(|&c| c != '\r') {
-                        self.tap(keys::char_keysyms(c), lock)?;
+                        self.tap(keys::char_keysyms(c), lock, group)?;
                     }
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        // (spare keycodes a session that ended without let_go() left)
+        let _ = self.restore();
     }
 }

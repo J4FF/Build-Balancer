@@ -142,8 +142,8 @@ window() { # display, output file
     env -i HOME="$work/home" PATH="$PATH" XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY="$1" stdbuf -oL wev >"$2" 2>&1 &
     started $!
     # (the window is there once the compositor told it of a size)
-    there() { grep -q configure "$2" 2>/dev/null && echo yes; }
-    wait_for 10 there >/dev/null
+    there() { grep -q configure "$1" 2>/dev/null && echo yes; }
+    wait_for 10 there "$2" >/dev/null
 }
 saw_in() { grep -q -- "$2" "$1" && echo yes; }
 # What a window saw: the click, and the text typed (H with Shift, and !), in that order.

@@ -21,7 +21,8 @@
 // and lets go of whatever it held down.  Whoever sits at the machine can end it, too (the
 // sign's "Stop"), also while it starts: stopped() is true then (open() says STOPPED), and
 // desk/ makes no new one until the view is over.  Only Mutter's own signals count (their
-// sender is checked).
+// sender is checked).  Mutter ends the stream before it says Closed: a picture or a start
+// that failed waits CLOSED_MS for it, and one that comes is the Stop, not the error.
 
 use alloc::format;
 use alloc::string::String;
@@ -57,6 +58,23 @@ pub struct Gnome {
 /// what grab and input say once whoever sits at the machine ended the sharing
 pub const STOPPED: &str = "whoever sits at this machine stopped the sharing of its screen (GNOME's sign in the top bar): the live view shares it again when it is opened anew";
 
+/// how long a picture or a start that failed waits for GNOME's Closed
+const CLOSED_MS: u64 = 1_000;
+
+/// Whether Mutter (`mutter`) said Closed of `session`, or says it within `ms` (the signals
+/// before it are read, too).
+fn closed_within(bus: &mut Bus, mutter: &str, session: &str, ms: u64) -> bool {
+    let end = bb_core::util::tick_ms() + ms;
+    loop {
+        let left = end.saturating_sub(bb_core::util::tick_ms());
+        match bus.signal(left) {
+            Ok(Some(m)) if m.member == "Closed" && m.path == session && m.sender == mutter => return true,
+            Ok(Some(_)) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// whether this is GNOME on Wayland (Mutter's remote desktop is on the bus)
 pub fn here(bus: &mut Bus) -> Result<bool, String> {
     Ok(bus.has_owner(RD)? && bus.has_owner(SC)?)
@@ -72,11 +90,10 @@ impl Gnome {
         let stream = first(bus.call(SC, &cast, "org.gnome.Mutter.ScreenCast.Session", "RecordMonitor", &[V::S(String::new()), dict(&[("cursor-mode", V::U(1))])], &[])?)?;
         bus.add_match(&format!("type='signal',sender='{}',interface='org.gnome.Mutter.ScreenCast.Stream',member='PipeWireStreamAdded',path='{}'", caster, stream))?;
         bus.add_match(&format!("type='signal',sender='{}',interface='{}',member='Closed',path='{}'", mutter, RD_SESSION, session))?;
-        // (a Stop at the machine that came before an error of the start is the stop, not the
+        // (a Stop at the machine that came with an error of the start is the stop, not the
         // error: no new session until the view is over)
-        let stop_said = |bus: &mut Bus| bus.drain().is_ok_and(|s| s.iter().any(|m| m.member == "Closed" && m.path == session && m.sender == mutter));
         if let Err(e) = bus.call(RD, &session, RD_SESSION, "Start", &[], &[]) {
-            return Err(if stop_said(&mut bus) { String::from(STOPPED) } else { format!("GNOME's remote desktop did not start: {}", e) });
+            return Err(if closed_within(&mut bus, &mutter, &session, CLOSED_MS) { String::from(STOPPED) } else { format!("GNOME's remote desktop did not start: {}", e) });
         }
         let end = bb_core::util::tick_ms() + 5_000;
         let node = loop {
@@ -92,7 +109,7 @@ impl Gnome {
         };
         let capture = match pw::start(node) {
             Ok(c) => c,
-            Err(e) => return Err(if stop_said(&mut bus) { String::from(STOPPED) } else { e }),
+            Err(e) => return Err(if closed_within(&mut bus, &mutter, &session, CLOSED_MS) { String::from(STOPPED) } else { e }),
         };
         Ok(Gnome { bus, mutter, session, stream, capture, held: 0, unsure: 0, closed: false })
     }
@@ -109,8 +126,11 @@ impl Gnome {
     pub fn grab(&mut self) -> Result<Grab, String> {
         self.check()?;
         self.capture.latest(5_000).map_err(|e| {
-            // (the stream ends with the session: the Closed signal may come just after)
-            let _ = self.check();
+            // (the stream ends with the session, and the Closed signal comes after it: waited
+            // for a moment)
+            if !self.closed && closed_within(&mut self.bus, &self.mutter, &self.session, CLOSED_MS) {
+                self.closed = true;
+            }
             if self.closed { String::from(STOPPED) } else { e }
         })
     }

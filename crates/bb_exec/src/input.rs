@@ -17,6 +17,8 @@
 //            no session just now (not after GNOME's "Stop"): ydotool (its service ydotoold has
 //            to run, and the pointer lands where it should only with the display at 100 % and
 //            no pointer acceleration: ydotool moves it by relative steps) or xdotool on X11.
+//            A button one of them pressed is let go of through it, too: a session of the
+//            desktop's own made meanwhile did not press it, and would pass its release over.
 
 use alloc::format;
 use alloc::string::String;
@@ -107,6 +109,22 @@ pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let _ = pic;
+        // (a release of a button the tools pressed goes through them: step by step then, each
+        // through the way that pressed what it lets go of)
+        if acts.iter().any(linux::tools_pressed) {
+            for a in acts {
+                let one = core::slice::from_ref(a);
+                if linux::tools_pressed(a) {
+                    linux::send(one)?;
+                } else {
+                    match crate::desk::input(one) {
+                        Some(r) => r?,
+                        None => linux::send(one)?,
+                    }
+                }
+            }
+            return Ok(());
+        }
         match crate::desk::input(acts) {
             Some(r) => r,
             None => linux::send(acts),
@@ -123,6 +141,14 @@ mod linux {
 
     /// how long one call of a tool may take
     const TOOL_MS: u64 = 10_000;
+
+    /// the buttons a tool pressed and did not let go of (bit n: button n)
+    static TOOL_HELD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+    /// whether `a` lets go of a button a tool pressed
+    pub fn tools_pressed(a: &Act) -> bool {
+        matches!(a, Act::Button { down: false, button, .. } if TOOL_HELD.load(core::sync::atomic::Ordering::Relaxed) & (1 << (*button).min(2)) != 0)
+    }
 
     pub fn send(acts: &[Act]) -> Result<(), String> {
         // (a desktop with a way of its own that gave no session just now: said, too)
@@ -157,7 +183,16 @@ mod linux {
                 "no program for the mouse and keyboard is installed: xdotool"
             }));
         };
+        use core::sync::atomic::Ordering::Relaxed;
         for a in acts {
+            // (a button counts as the tool's before its press goes, and until its release went)
+            let button = match a {
+                Act::Button { button, down, .. } => Some((1u8 << (*button).min(2), *down)),
+                _ => None,
+            };
+            if let Some((bit, true)) = button {
+                TOOL_HELD.fetch_or(bit, Relaxed);
+            }
             for args in if tool == "xdotool" { xdotool(a) } else { ydotool(a)? } {
                 let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 match run_brief(tool, &refs, TOOL_MS) {
@@ -165,6 +200,9 @@ mod linux {
                     Some((code, out)) => return Err(format!("{} failed ({}{}{})", tool, code, if out.trim().is_empty() { "" } else { ": " }, out.trim().lines().next().unwrap_or(""))),
                     None => return Err(format!("{} did not answer", tool)),
                 }
+            }
+            if let Some((bit, false)) = button {
+                TOOL_HELD.fetch_and(!bit, Relaxed);
             }
         }
         Ok(())
