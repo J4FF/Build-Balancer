@@ -414,7 +414,9 @@ dropped fails with a message that says so, and sending the project again repairs
   and the caches pointing into the counted folders, and the reserve, are what there is. The
   status says how (`limits_held_by.disk`: `landlock`, `sandbox` or `quota`). A held job that
   fails and whose output tells of a refused write gets a last line that says where it may
-  write.
+  write. Not held: a program left running (`leave_running` starts it through
+  `plat::process::launch`, not through a host -- its owner allowed it), and truncation before
+  Landlock 3 (Linux 6.2), which can cut a file short but takes no room.
 - **Drives.** Besides the data folder (`Config::disk`) a worker can keep projects on other
   drives (`Config::stores`: a drive or folder and what is lent there), each in a folder of
   its own, `DRIVE/BuildBalancer/<worker id>/ws/`, and each with its own limit -- the limits

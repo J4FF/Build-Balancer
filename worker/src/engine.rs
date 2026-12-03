@@ -501,6 +501,22 @@ pub fn stop_request(dir: &str) -> String {
     plat::fs::join(dir, "stop.request")
 }
 
+/// the app's settings file whose switch "lend power" this worker follows ("": none)
+static SWITCH: Mutex<String> = Mutex::new(String::new());
+
+/// The app without a window (--background): follow the switch in the app's settings, too.
+/// A window that switched lending off while this worker was starting found no worker to
+/// tell (stop.request) -- the setting says it all the same.
+pub fn follow_switch(app_ini: &str) {
+    *SWITCH.lock() = String::from(app_ini);
+}
+
+/// whether the app's switch says to lend no more (lend=0)
+fn switched_off() -> bool {
+    let path = SWITCH.lock().clone();
+    !path.is_empty() && base::Ini::load(&path).get("worker", "lend") == Some("0")
+}
+
 /// The file that names the process that lends on a data folder (while worker.lock is held:
 /// one left behind by a worker that was ended hard names nobody).
 pub fn pid_file(dir: &str) -> String {
@@ -583,10 +599,16 @@ pub fn run(dir: &str) -> i32 {
     let (mut tries, mut not_before) = (0u32, RESTARTS_NOT_BEFORE.load(Relaxed));
     // (one left from a stop that came while no worker ran is no word to this one)
     plat::delete(&stop_request(dir));
+    let mut next_switch = 0u64;
     while !plat::service::stop_requested() {
         plat::sleep_ms(300);
-        // the app's switch: lend no more
-        if plat::file_exists(&stop_request(dir)) == 1 {
+        // the app's switch: lend no more (a file from the window, or the app's setting --
+        // looked at every two seconds, the first time right after the data folder was taken)
+        let off = tick_ms() >= next_switch && {
+            next_switch = tick_ms() + 2000;
+            switched_off()
+        };
+        if off || plat::file_exists(&stop_request(dir)) == 1 {
             plat::delete(&stop_request(dir));
             plat::log_info("worker", "asked to stop (the app's switch)");
             break;

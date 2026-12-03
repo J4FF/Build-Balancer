@@ -118,6 +118,11 @@ pub fn run(dir: &str) -> i32 {
     if out.file.is_none() {
         return fail("the job's output file (stream.bin) cannot be written");
     }
+    // (the worker gave up on this host before it came up -- it waited too long, or it was
+    // started again and declared the job ended: the command does not start any more)
+    if plat::file_exists(&path(dir, "stop")) == 1 {
+        return fail("the job was stopped before its command started");
+    }
     let mut p = match bb_exec::spawn(&run) {
         Ok(p) => p,
         Err(e) => return fail(&e),

@@ -165,6 +165,7 @@ fn run() -> i32 {
             plat::log_warn("worker", &alloc::format!("lending at login could not be set up: {}", e));
         }
         let again: alloc::vec::Vec<alloc::string::String> = plat::args().iter().skip(1).cloned().collect();
+        bb_worker::engine::follow_switch(&plat::fs::join(&main_dir, "app.ini"));
         return bb_worker::engine::run_again(&dir, &again);
     }
     // Started by the app itself after an update: the window that started this one is closing.

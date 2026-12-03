@@ -402,7 +402,11 @@ fn cargo_settings(cache: &str) {
     let to = plat::fs::join(cache, "cargo");
     for name in ["config.toml", "config", "credentials.toml", "credentials"] {
         let (src, dst) = (plat::fs::join(&from, name), plat::fs::join(&to, name));
-        let Some(s) = plat::fs::stat(&src) else { continue };
+        let Some(s) = plat::fs::stat(&src) else {
+            // (a setting or a registry token its owner removed is no longer the jobs')
+            plat::delete(&dst);
+            continue;
+        };
         if plat::fs::stat(&dst).is_some_and(|d| d.mtime_ns >= s.mtime_ns) {
             continue;
         }
@@ -730,6 +734,12 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
         low_priority,
         writable,
     };
+    // (the reserve is watched while the job runs; a short one would end before the first look)
+    if let Some((free, total)) = plat::fs::free_space(&wsd)
+        && free < reserve(total)
+    {
+        return Err(format!("the disk of {} is nearly full: {} are left, {} stay free whatever a job does", place_name(place), size_text(free), size_text(reserve(total))));
+    }
     let h = start_host(w, r, jd, &host_spec)?;
     let log = LogBuf::new(jd, Emitter::new(w, &spec.main, &spec.id));
     if watch(w, r, jd, place, &wsd, done, &mut info, &h, log) == Flow::HandedOver {
@@ -766,7 +776,15 @@ fn start_host(w: &Worker, r: &Running, jd: &str, spec: &HostSpec) -> Result<Host
             host_id = host::read_id(jd, "host.pid");
         }
         match host_id {
-            None if tick_ms() > since + 30_000 => return Err(String::from("the job's host process did not start")),
+            None if tick_ms() > since + 30_000 => {
+                // (one that comes up after all starts nothing)
+                bb_core::util::put_file(&host::path(jd, "stop"), b"1");
+                return Err(String::from("the job's host process did not start"));
+            }
+            Some(_) if tick_ms() > since + 120_000 => {
+                bb_core::util::put_file(&host::path(jd, "stop"), b"1");
+                return Err(String::from("the job's host process started, but did not start the command within two minutes"));
+            }
             Some((pid, start)) if !bb_exec::sys::alive(pid, start) => {
                 // (its last word may have come just before its end)
                 plat::sleep_ms(200);
@@ -832,13 +850,7 @@ fn watch(w: &Worker, r: &Running, jd: &str, place: &Place, wsd: &str, done: &mut
             break code;
         }
         let t = tick_ms();
-        // the worker starts again with newer programs: the job runs on, the next one takes it over
-        if w.stopping() && w.handover.load(Relaxed) {
-            log.finish();
-            save(info, &stream, &log);
-            r.rss.store(0, Relaxed);
-            return Flow::HandedOver;
-        }
+        let handing_over = w.stopping() && w.handover.load(Relaxed);
         if info.stop_state.is_empty() {
             let stop: Option<(&str, String)> = if r.cancel.load(Relaxed) {
                 Some((proto::ST_CANCELLED, String::from("cancelled")))
@@ -850,7 +862,7 @@ fn watch(w: &Worker, r: &Running, jd: &str, place: &Place, wsd: &str, done: &mut
                 } else {
                     format!("time limit of {} reached", bb_core::util::dur_text(info.limit * 1000))
                 }))
-            } else if w.stopping() {
+            } else if w.stopping() && !handing_over {
                 Some((proto::ST_CANCELLED, String::from("the worker was stopped")))
             } else if t >= next_disk {
                 next_disk = t + 5000;
@@ -879,6 +891,15 @@ fn watch(w: &Worker, r: &Running, jd: &str, place: &Place, wsd: &str, done: &mut
         if !info.stop_state.is_empty() && stop_at.is_none() {
             bb_core::util::put_file(&host::path(jd, "stop"), b"1");
             stop_at = Some(t);
+        }
+        // The worker starts again with newer programs: the job runs on, the next one takes it
+        // over -- with a stop that was asked for before (a cancel that came just then is not
+        // lost: the order is read once).
+        if handing_over {
+            log.finish();
+            save(info, &stream, &log);
+            r.rss.store(0, Relaxed);
+            return Flow::HandedOver;
         }
         // a host that does not end its job (it hangs): the job's processes go from here
         if let Some(at) = stop_at
@@ -1052,6 +1073,8 @@ pub fn recover(dir: &str, main_id: &str) -> (Vec<JobSpec>, Vec<(JobSpec, RunInfo
                     {
                         bb_exec::sys::kill_group(pid);
                     }
+                    // (and a host that was started but has not come up yet does not start it now)
+                    bb_core::util::put_file(&host::path(&jd, "stop"), b"1");
                     let d = Done { state: String::from(proto::ST_ERROR), exit: -1, error: String::from("the worker stopped while the job ran, and its process did not run on (power cut, the machine started again); run it again"), time: now(), ..Done::default() };
                     bb_core::util::put_file(&plat::fs::join(&jd, "done.json"), j::pretty(&d.to_json()).as_bytes());
                 }

@@ -371,7 +371,9 @@ fails that way is told so at the end of its output. On **Windows** jobs are not 
 one way to do it without administrator rights stops every program of Git Bash and MSYS2
 (`bash`, `sh`, `make`, `perl`). Everywhere, a job is ended when the disk gets close to full:
 a fiftieth of it (1 to 20 GiB) stays free whatever jobs do. `bb-worker config
---write-anywhere yes` lets jobs write anywhere their user may.
+--write-anywhere yes` lets jobs write anywhere their user may. Two things are not held: a
+program left running (`--leave-running`, which the worker's owner has to allow), and, before
+Linux 6.2 (Landlock 3), cutting a file outside short (`truncate`), which takes no room.
 
 The command runs in a process of its own, outside the worker's: when the worker starts
 again for an update, the job runs on, and the new worker takes it over.

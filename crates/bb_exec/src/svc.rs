@@ -124,12 +124,26 @@ fn need_admin() -> Result<(), String> {
 /// (worker/src/host.rs).  It does wherever the program was started by hand or by the app,
 /// and in a Windows or macOS service (a host is a program on its own: a session of its own on
 /// macOS, out of launchd's process group).  A systemd service ends everything in its control
-/// group when its program ends -- unless its unit says KillMode=process, as the units do
-/// that `service install` writes from 0.1.9 on.
+/// group when its program ends -- unless the unit says KillMode=process, as the units do
+/// that `service install` writes from 0.1.9 on.  What counts is what systemd uses (a drop-in
+/// can say otherwise than the unit's file): when it cannot be asked, the jobs are waited for.
 pub fn jobs_outlive_worker() -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
+    // (asked once: a worker that waits for its restart asks every few tenths of a second)
+    static KNOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match KNOWN.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let outlive = outlive_here();
+    KNOWN.store(if outlive { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
+    outlive
+}
+
+fn outlive_here() -> bool {
     // "0::/system.slice/buildbalancer-worker.service": the unit this program runs in, if any
     let Some(cgroup) = plat::read_file("/proc/self/cgroup") else { return true };
     let cgroup = String::from_utf8_lossy(&cgroup);
@@ -138,7 +152,32 @@ pub fn jobs_outlive_worker() -> bool {
     if cgroup.lines().any(|l| l.ends_with(".scope")) || unit.starts_with("user@") {
         return true;
     }
-    ["/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system"].iter().filter_map(|d| plat::read_file(&format!("{}/{}", d, unit))).any(|t| String::from_utf8_lossy(&t).lines().any(|l| l.trim() == "KillMode=process"))
+    // Only the unit's main process ending ends the unit: a worker that something else in
+    // it started (a terminal, a CI runner) leaves its jobs where they are.
+    let Some(show) = systemctl_show(unit, &["MainPID", "KillMode"]) else { return false };
+    let value = |key: &str| show.lines().find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('='))).map(str::trim);
+    if value("MainPID").and_then(|p| p.parse::<u32>().ok()) != Some(crate::sys::own_pid()) {
+        return true;
+    }
+    value("KillMode") == Some("process")
+}
+
+/// what systemd says of a unit's properties now, "NAME=VALUE" a line (None: it cannot be asked)
+fn systemctl_show(unit: &str, names: &[&str]) -> Option<String> {
+    let props: Vec<String> = names.iter().map(|n| format!("--property={}", n)).collect();
+    let mut args: Vec<&str> = alloc::vec!["show"];
+    args.extend(props.iter().map(String::as_str));
+    args.push(unit);
+    match crate::tools::run_brief("systemctl", &args, 15_000) {
+        Some((0, out)) => Some(out),
+        _ => None,
+    }
+}
+
+/// the KillMode systemd uses for a unit now (None: it cannot be asked)
+#[cfg(target_os = "linux")]
+fn kill_mode(unit: &str) -> Option<String> {
+    systemctl_show(unit, &["KillMode"]).and_then(|s| s.trim().strip_prefix("KillMode=").map(String::from))
 }
 
 /// the unit of a service: JFLib's, with the user, home and PATH added
@@ -194,6 +233,12 @@ pub fn keep_jobs(name: &str) -> Result<bool, String> {
     let Some(text) = plat::read_file(&path) else { return Ok(false) };
     let text = String::from_utf8_lossy(&text).into_owned();
     if text.lines().any(|l| l.trim().starts_with("KillMode=")) || !text.contains("[Service]\n") {
+        // (written before, but systemd was not told: a reload that failed then)
+        if text.lines().any(|l| l.trim() == "KillMode=process") && kill_mode(&format!("{}.service", name)).is_some_and(|m| m != "process") {
+            need_admin()?;
+            systemctl(&["daemon-reload"])?;
+            return Ok(true);
+        }
         return Ok(false);
     }
     need_admin()?;
