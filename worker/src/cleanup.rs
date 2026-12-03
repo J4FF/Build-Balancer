@@ -257,7 +257,7 @@ pub fn purge(dir: &str) -> Result<(), String> {
             }
         }
     }
-    for part in ["ws", "jobs", "requests", "logs"] {
+    for part in ["ws", "jobs", "requests", "logs", "shots"] {
         let p = plat::fs::join(dir, part);
         if !remove_tree(&p) {
             left.push(p);
@@ -270,6 +270,14 @@ pub fn purge(dir: &str) -> Result<(), String> {
     for file in ["worker.json", "state.json", "worker.lock", config::LOCK_FILE] {
         let p = plat::fs::join(dir, file);
         if plat::file_exists(&p) != 0 && !plat::delete(&p) {
+            left.push(p);
+        }
+    }
+    // (Linux: the desktop files that let KWin hand over the screen and take the mouse and
+    // keyboard, bb_exec's desk/kde.rs)
+    #[cfg(target_os = "linux")]
+    for p in bb_exec::desk::desktop_files() {
+        if !plat::delete(&p) {
             left.push(p);
         }
     }

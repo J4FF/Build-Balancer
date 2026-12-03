@@ -2,19 +2,19 @@
 // keyboard in it (proto::ORDER_LIVE)
 //
 // One view at a time: an order of another session takes over from the one before.  Its
-// thread takes a picture of the screen every PACE_BUSY ms while something happens (every
-// PACE_IDLE ms when nothing has for a while), compares it tile by tile with the last one it
-// sent, and sends a LiveFrame to the main machine's live channel when something changed --
-// LIVE_AHEAD frames at most beyond the last one the main machine said it has, and for
-// LIVE_SECS after its last order.  The tiles that changed go to the relay as blobs of the
-// fleet's data key, sealed as a job's files are: the relay sees neither the screen nor what
-// is typed.  An order's mouse and keyboard come first (where the owner lets the main machine:
-// Config::no_control), and a frame after them comes at once.  They are used once: only by the
-// run of the view the order names (an order read again after a restart names one that is
-// gone), each step while the view is held (none after its stop), and a button the view holds
-// down is let go at its end.  Pictures of the screen switched off here end the view.  Every
-// view is noted in the worker's log: when it starts and ends, and whether the mouse and
-// keyboard were refused.
+// thread takes a picture of the screen every 100 ms while something happens (pace(): every
+// 400 ms when nothing has for a while; slower where a system program takes each picture),
+// compares it tile by tile with the last one it sent, and sends a LiveFrame to the main
+// machine's live channel when something changed -- LIVE_AHEAD frames at most beyond the last
+// one the main machine said it has, and for LIVE_SECS after its last order.  The tiles that
+// changed go to the relay as blobs of the fleet's data key, sealed as a job's files are: the
+// relay sees neither the screen nor what is typed.  An order's mouse and keyboard come first
+// (where the owner lets the main machine: Config::no_control), and a frame after them comes
+// at once.  They are used once: only by the run of the view the order names (an order read
+// again after a restart names one that is gone), each step while the view is held (none after
+// its stop), and a button the view holds down is let go at its end.  Pictures of the screen
+// switched off here end the view.  Every view is noted in the worker's log: when it starts and
+// ends, and whether the mouse and keyboard were refused.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -32,16 +32,17 @@ use bb_exec::screen::{self, Grab};
 
 use crate::engine::Worker;
 
-/// how often the screen is looked at while something happens on it, and when nothing has
-/// for IDLE_AFTER ms (a system tool takes the picture on macOS and Linux: slower there)
-#[cfg(windows)]
-const PACE_BUSY: u64 = 100;
-#[cfg(windows)]
-const PACE_IDLE: u64 = 400;
-#[cfg(not(windows))]
-const PACE_BUSY: u64 = 300;
-#[cfg(not(windows))]
-const PACE_IDLE: u64 = 1000;
+/// how often the screen is looked at (ms) while something happens on it, or when nothing has
+/// for IDLE_AFTER ms -- less often where a system program takes each picture (macOS, Linux
+/// without a way of the desktop's own: screen::quick)
+fn pace(busy: bool) -> u64 {
+    match (screen::quick(), busy) {
+        (true, true) => 100,
+        (true, false) => 400,
+        (false, true) => 300,
+        (false, false) => 1000,
+    }
+}
 const IDLE_AFTER: u64 = 3000;
 /// how long the screen gets to show what the mouse and keyboard did before its picture
 const SETTLE_MS: u32 = 120;
@@ -176,6 +177,8 @@ fn run(w: &Arc<Worker>) {
     let mut s = Sent::default();
     // a button whose release did not go out keeps this thread until then (tick_ms; 0: none)
     let mut retry_until = 0u64;
+    // whether this thread served a view before the one it serves now
+    let mut served = false;
     loop {
         // what the view asks for now
         let (session, events, seen, run) = {
@@ -208,6 +211,9 @@ fn run(w: &Arc<Worker>) {
                     }
                     plat::log_warn("worker", "a mouse button the main machine pressed here is still held down: it is let go when the next live view starts");
                 }
+                // (the desktop's session for the view ends: GNOME's sharing sign goes, and
+                // GNOME and KDE let go of what it still held)
+                screen::release();
                 v.running = false;
                 break;
             }
@@ -219,6 +225,13 @@ fn run(w: &Arc<Worker>) {
                 release(&mut s, &mut w.live.lock());
                 ended(&s);
             }
+            // (the desktop's session of a view before ends, after its buttons were let go --
+            // also of one this thread stayed after for a button: a "Stop" at the machine held
+            // for that view only)
+            if served {
+                screen::release();
+            }
+            served = true;
             s = Sent { session: session.clone(), owed: true, busy_at: tick_ms(), ..Sent::default() };
             let control = !w.cfg.lock().no_control;
             plat::log_info("worker", if control { "the main machine watches this screen live, and may use its mouse and keyboard (bb-worker config --control no stops that)" } else { "the main machine watches this screen live" });
@@ -274,7 +287,7 @@ fn run(w: &Arc<Worker>) {
             }
         }
         // a frame, if the main machine keeps up and something is to be seen
-        let pace = if tick_ms() - s.busy_at < IDLE_AFTER { PACE_BUSY } else { PACE_IDLE };
+        let pace = pace(tick_ms() - s.busy_at < IDLE_AFTER);
         if s.n < seen + LIVE_AHEAD {
             match frame(w, &relay, &scratch, &mut s, &session, run) {
                 Ok(Some(f)) => match relay.ch_append(&channel, &crypt::seal(&w.pair, &aad, j::text(&f.to_json()).as_bytes())) {
@@ -375,11 +388,12 @@ fn retry_stuck(v: &mut View) {
     }
 }
 
-/// let go of the buttons `b.mask` -> those whose release did not go out
+/// let go of the buttons `b.mask` -> those whose release did not go out (none when whoever sits
+/// at the machine ended the desktop's session: it let go of them itself)
 fn let_go(b: Stuck) -> u8 {
     let mut left = 0;
     for n in 0..3u8 {
-        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic).is_err() {
+        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic).is_err() && !screen::stopped_here() {
             left |= 1 << n;
         }
     }

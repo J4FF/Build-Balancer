@@ -13,12 +13,12 @@
 //   volumes()                         the drives files can be kept on, with their free space
 //   signals_default() / signals_restore(set)   Linux, macOS: the ending signals this process
 //                                     ignores, at their default for the moment a child starts
-//   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: input.rs
-//                                     runs xdotool or ydotool)
+//   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: desk/,
+//                                     or input.rs runs ydotool)
 //
-// The only file of Build Balancer with `unsafe`: Windows calls through raw-dylib imports (no
-// import libraries), Linux through the system calls of rt::os and the files of /proc, macOS
-// through libSystem.
+// With desk/unix.rs the only file of Build Balancer with `unsafe`: Windows calls through
+// raw-dylib imports (no import libraries), Linux through the system calls of rt::os and the
+// files of /proc, macOS through libSystem.
 #![allow(unsafe_code)]
 
 use alloc::format;

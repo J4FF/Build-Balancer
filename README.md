@@ -470,7 +470,7 @@ bb screenshot tower -o tower.png     # ... or where you say
 | --- | --- |
 | Windows | all screens together, in their own pixels; a worker that runs as a service has no screen |
 | macOS | `screencapture`; the worker needs the right "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
-| Linux | the first of `grim` (sway, Hyprland), `gnome-screenshot`, `spectacle` (KDE), `xfce4-screenshooter`, `import` (ImageMagick), `scrot` that is there; only on the display the worker was started in -- the app in the background has it, a service or a session over ssh has none |
+| Linux | by the desktop itself, with nothing to install: GNOME on Wayland through its remote desktop (its main screen; the sign for a shared screen shows in the top bar while the main machine looks, and its "Stop" ends the view), KDE Plasma on Wayland through KWin (the worker writes the desktop file that allows it, `~/.local/share/applications/buildbalancer-remote-*.desktop`), any X11 desktop through the X protocol. Other Wayland compositors (sway, Hyprland): `grim`, or another tool for it that is there. Only on the display the worker was started in -- the app in the background has it, a service or a session over ssh has none |
 
 The picture travels like a job's output: sealed with the key only the main machine and the
 worker have, so the relay cannot read it; on the worker it is gone once it is sent. A
@@ -506,11 +506,11 @@ remote control either.
 | --- | --- |
 | Windows | as if the person who is logged in used them; not in windows of programs run as administrator, not on the lock screen or in a "User Account Control" question (Windows lets no ordinary program reach them); a worker that runs as a service has no screen |
 | macOS | the worker needs the right "Accessibility" besides "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
-| Linux | `xdotool` (X11), or `ydotool` with its `ydotoold` running (Wayland: 1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner); on the display the worker was started in |
+| Linux | as the pictures, with nothing to install: GNOME's remote desktop, KWin's input for programs (Plasma 5.27 and later), XTEST on X11. On GNOME and KDE text is typed with the keyboard layout in use: a character it has not is refused before anything is typed (GNOME leaves out one that only another of its layouts has; KDE also refuses a letter while KWin does not say whether Caps Lock is on); X11 types any character, in the first two layouts. Other Wayland compositors, and GNOME or KDE when they give no session: `ydotool` with its `ydotoold` running (1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner) |
 
 The screen travels in pieces of 256 × 256 pixels, and only the ones that changed: several
-pictures a second on Windows, about three on macOS and Linux, where a system program takes
-each one. Pieces, clicks and keys are sealed like a job's files, so the relay sees neither
+pictures a second on Windows and Linux, about three on macOS (and with a Linux tool such as
+`grim`), where a system program takes each one. Pieces, clicks and keys are sealed like a job's files, so the relay sees neither
 the screen nor what is typed. It is meant for the dialog that waits, not for a day's work:
 no sound, no clipboard, no files dragged across. A machine before 0.1.11 has no remote
 control.
@@ -775,8 +775,9 @@ too much is ended on both systems), tasks at once in separate slots, worker choi
   as root: jobs have that account's rights there and do not see tools installed for your user
   only (rustup in your profile). On those systems the app, or `bb-worker run` in a terminal,
   is the better choice for now.
-- The remote control has been used on Windows; on macOS and Linux it is built the same way,
-  but not yet tried on a real desktop there.
+- The remote control has been used on Windows. On Linux the CI tries it against GNOME, KDE
+  and X11 desktops that run without a screen (with a window that tells what reached it); on
+  macOS it is built the same way. Neither has been tried on a real desktop yet.
 - Releases have programs for Linux and Windows on x86-64 and for macOS on Apple silicon. Other
   systems (a Raspberry Pi, an Intel Mac) build from the source.
 

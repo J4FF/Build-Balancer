@@ -11,10 +11,14 @@
 //            nothing from a program that is not; a system service has no screen.
 //   macOS    Quartz events (sys.rs).  The program needs the right "Accessibility" (System
 //            Settings, Privacy & Security), which the system asks whoever sits there for once.
-//   Linux    xdotool (X11), ydotool (Wayland; its service ydotoold has to run, and the pointer
-//            lands where it should only with the display at 100 % and no pointer acceleration:
-//            ydotool moves it from the top left corner by relative steps) -- on the display
-//            this program was started in, as screen.rs's tools.
+//   Linux    what the desktop has itself (desk/): GNOME's remote desktop on Wayland, KWin's
+//            fake input on KDE, XTEST on X11 desktops -- on the display this program was
+//            started in, as screen.rs.  Other Wayland compositors, and those of them that gave
+//            no session just now (not after GNOME's "Stop"): ydotool (its service ydotoold has
+//            to run, and the pointer lands where it should only with the display at 100 % and
+//            no pointer acceleration: ydotool moves it by relative steps) or xdotool on X11.
+//            A button one of them pressed is let go of through it, too: a session of the
+//            desktop's own made meanwhile did not press it, and would pass its release over.
 
 use alloc::format;
 use alloc::string::String;
@@ -105,7 +109,26 @@ pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let _ = pic;
-        linux::send(acts)
+        // (a release of a button the tools pressed goes through them: step by step then, each
+        // through the way that pressed what it lets go of)
+        if acts.iter().any(linux::tools_pressed) {
+            for a in acts {
+                let one = core::slice::from_ref(a);
+                if linux::tools_pressed(a) {
+                    linux::send(one)?;
+                } else {
+                    match crate::desk::input(one) {
+                        Some(r) => r?,
+                        None => linux::send(one)?,
+                    }
+                }
+            }
+            return Ok(());
+        }
+        match crate::desk::input(acts) {
+            Some(r) => r,
+            None => linux::send(acts),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     crate::sys::input(acts, pic)
@@ -119,26 +142,57 @@ mod linux {
     /// how long one call of a tool may take
     const TOOL_MS: u64 = 10_000;
 
+    /// the buttons a tool pressed and did not let go of (bit n: button n)
+    static TOOL_HELD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+    /// whether `a` lets go of a button a tool pressed
+    pub fn tools_pressed(a: &Act) -> bool {
+        matches!(a, Act::Button { down: false, button, .. } if TOOL_HELD.load(core::sync::atomic::Ordering::Relaxed) & (1 << (*button).min(2)) != 0)
+    }
+
     pub fn send(acts: &[Act]) -> Result<(), String> {
+        // (a desktop with a way of its own that gave no session just now: said, too)
+        let why = crate::desk::why_not();
+        tools(acts, why.is_some()).map_err(|e| match why {
+            Some(w) => format!("{} -- and {}", w, e),
+            None => e,
+        })
+    }
+
+    /// the steps through ydotool or xdotool (`own`: the desktop has a way of its own, which
+    /// failed)
+    fn tools(acts: &[Act], own: bool) -> Result<(), String> {
         let wayland = plat::env("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
         let x11 = plat::env("DISPLAY").is_some_and(|d| !d.is_empty());
         if !wayland && !x11 {
             return Err(String::from("this worker has no display (DISPLAY, WAYLAND_DISPLAY): it runs as a service or was started over ssh -- the app in the background has the screen of whoever is logged in"));
         }
         let has = |tool: &str| plat::process::find(tool).is_some();
-        // (on Wayland xdotool only reaches the windows of X11 programs: ydotool first)
+        // (on Wayland xdotool only reaches the windows of X11 programs: ydotool first; X11
+        // desktops have their way of their own, desk/x11.rs, before)
         let tool = if wayland && has("ydotool") {
             "ydotool"
         } else if x11 && has("xdotool") {
             "xdotool"
         } else {
-            return Err(String::from(if wayland {
-                "no program for the mouse and keyboard is installed: ydotool (its service ydotoold has to run)"
+            return Err(String::from(if own {
+                "no program for the mouse and keyboard is installed"
+            } else if wayland {
+                "this desktop has no way of its own for the mouse and keyboard from elsewhere, and no program for them is installed: ydotool (its service ydotoold has to run)"
             } else {
                 "no program for the mouse and keyboard is installed: xdotool"
             }));
         };
+        use core::sync::atomic::Ordering::Relaxed;
         for a in acts {
+            // (a button counts as the tool's before its press goes, and until its release went)
+            let button = match a {
+                Act::Button { button, down, .. } => Some((1u8 << (*button).min(2), *down)),
+                _ => None,
+            };
+            if let Some((bit, true)) = button {
+                TOOL_HELD.fetch_or(bit, Relaxed);
+            }
             for args in if tool == "xdotool" { xdotool(a) } else { ydotool(a)? } {
                 let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                 match run_brief(tool, &refs, TOOL_MS) {
@@ -146,6 +200,9 @@ mod linux {
                     Some((code, out)) => return Err(format!("{} failed ({}{}{})", tool, code, if out.trim().is_empty() { "" } else { ": " }, out.trim().lines().next().unwrap_or(""))),
                     None => return Err(format!("{} did not answer", tool)),
                 }
+            }
+            if let Some((bit, false)) = button {
+                TOOL_HELD.fetch_and(!bit, Relaxed);
             }
         }
         Ok(())
