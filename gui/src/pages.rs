@@ -437,6 +437,16 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     let shots0 = (!c.no_screenshots) as i32;
     let mut shots = shots0;
     changed |= ui.switch(id::WORKER + 22, &tf("„{}“ darf Bilder von diesem Bildschirm holen (das Protokoll vermerkt jedes)", &[&c.main_name]), &mut shots) << 1;
+    // whether it may use the mouse and keyboard in its live view ("Fernsteuern", bb input)
+    let control0 = (!c.no_control) as i32;
+    let mut control = control0;
+    if shots == 0 {
+        ui.disabled_push();
+    }
+    changed |= ui.switch(id::WORKER + 23, &tf("„{}“ darf diesen Bildschirm fernsteuern: Maus und Tastatur benutzen", &[&c.main_name]), &mut control) << 1;
+    if shots == 0 {
+        ui.disabled_pop();
+    }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
     let (mut jobs, mut keep) = (c.jobs.max(1) as i32, c.keep_days as i32);
     let (jobs0, keep0) = (jobs, keep);
@@ -468,6 +478,9 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     }
     if shots != shots0 {
         c.no_screenshots = shots == 0;
+    }
+    if control != control0 {
+        c.no_control = control == 0;
     }
     if jobs != jobs0 {
         c.jobs = jobs as u32;
@@ -835,6 +848,26 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
         if ui.button(base + 27, t("Bildschirm ausblenden")) & EV_ACT != 0 {
             g.toggle_shot(ui, &v.paired);
         }
+    }
+    // its screen live in a window of its own, with the mouse and keyboard where its owner lets them
+    if let Some(s) = told {
+        let can = v.online && s.knows_live() && s.shots;
+        ui.next_flags(ST_COMPACT | if can { 0 } else { ST_DISABLED });
+        ui.next_icon(IC_POINTER);
+        if ui.button(base + 34, t("Fernsteuern")) & EV_ACT != 0 && can {
+            g.open_remote(ui, &v.paired);
+        }
+        ui.tooltip(if !v.online {
+            t("Das Gerät ist gerade nicht erreichbar.")
+        } else if !s.knows_live() {
+            t("Erst ab Version 0.1.11: vorher dort das Update einspielen.")
+        } else if !s.shots {
+            t("Wer an diesem Gerät sitzt, hat Bilder vom Bildschirm ausgeschaltet.")
+        } else if !s.control {
+            t("Den Bildschirm live ansehen. Maus und Tastatur hat, wer dort sitzt, für das Hauptgerät ausgeschaltet.")
+        } else {
+            t("Den Bildschirm live ansehen und mit Maus und Tastatur bedienen – in einem eigenen Fenster. Das Gerät vermerkt es in seinem Protokoll.")
+        });
     }
     if g.offer_waits(&v.paired.id) {
         busy_row(ui, base + 60, t("Wird übernommen …"));

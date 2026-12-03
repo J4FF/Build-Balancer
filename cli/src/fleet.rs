@@ -219,6 +219,8 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("main_may_set", Value::Bool(s.offer_settable()));
     // whether `bb screenshot` can fetch a picture of its screen (false: too old, or its owner said no)
     o.insert("screenshots", Value::Bool(s.knows_shots() && s.shots));
+    // whether `bb input` can use its mouse and keyboard (false: too old, or its owner said no)
+    o.insert("control", Value::Bool(s.knows_live() && s.shots && s.control));
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
     o.insert("tools", Value::Object(s.tools.iter().map(|t| (t.name.clone(), j::s(&t.version))).collect()));

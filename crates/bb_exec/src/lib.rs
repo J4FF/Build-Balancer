@@ -4,7 +4,8 @@
 //           list (the one file with `unsafe`: system calls JFLib's platform layer has no use for)
 //   confine a job may write only into its own folders (Linux: Landlock, macOS: the sandbox)
 //   load    what the programs of the machine take right now: a task manager's list
-//   screen  a picture of the screen (PNG)
+//   screen  a picture of the screen (PNG), and its tiles in the live view
+//   input   the mouse and keyboard, used from the main machine (the live view)
 //   run     find a program, write a script, start it on its processors, read its output,
 //           measure its memory, end it
 //   tools   which build tools a machine has
@@ -16,6 +17,7 @@
 extern crate alloc;
 
 pub mod confine;
+pub mod input;
 pub mod load;
 pub mod run;
 pub mod screen;

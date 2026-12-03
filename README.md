@@ -257,7 +257,8 @@ the next job sends the project again. **Unpair and remove everything** leaves th
 if Build Balancer had never run on it.
 
 **On the main machine** the app shows the workers with what they lend and do (**Machines**,
-also with a **Remove** per project and worker, and **Load** and **Set what it lends** for each), the jobs with their output (**Jobs**), and
+also with a **Remove** per project and worker, and **Load**, **Screen**, **Remote control**
+and **Set what it lends** for each), the jobs with their output (**Jobs**), and
 runs a project's tasks or a command (**Project**). It works on the same files as `bb`, so
 jobs an agent starts through `bb` show up in the window too.
 
@@ -390,6 +391,7 @@ bb-worker config --disk 0 --store E:=200G        # on that drive only
 bb-worker config --leave-running yes             # jobs may start programs that go on after them
 bb-worker config --auto yes                      # lend by itself what the machine has free (see below)
 bb-worker config --screenshots no                # the main machine takes no pictures of this screen
+bb-worker config --control no                    # ... and does not use its mouse and keyboard
 bb-worker top                                    # how busy this machine is, and with what
 bb-worker config                # show
 bb-worker tools                 # the build tools jobs can use here
@@ -473,6 +475,45 @@ bb screenshot tower -o tower.png     # ... or where you say
 The picture travels like a job's output: sealed with the key only the main machine and the
 worker have, so the relay cannot read it; on the worker it is gone once it is sent. A
 machine before 0.1.10 takes none.
+
+### Remote control
+
+When a picture is not enough -- a dialog wants an answer, a window has to be scrolled --
+**Remote control** in a machine's card opens its screen live in a window of its own: a
+click, the wheel and the keyboard go to that machine, and the top of the window says what
+went last. Ctrl + wheel zooms here without reaching the machine, **Whole** and **100 %**
+switch between the whole screen and its own pixels. Closing the window ends the view (and a
+machine whose main machine went quiet ends it by itself after 20 seconds).
+
+![The remote control window: the screen of the machine "laptop" live, above it what went there last and the buttons for the whole screen and 100 %](docs/img/machine-remote.png)
+
+```sh
+bb input tower click 640 400                  # a click there -- the pixels of bb screenshot's picture
+bb input tower click 640 400 double           # ... twice; or right, middle
+bb input tower scroll 640 400 -5              # the wheel there: five notches down
+bb input tower key enter                      # also ctrl+s, alt+f4, tab, escape, f5 ...
+bb input tower type "hello"
+bb input tower move 640 400 -o after.png      # one step and a picture of the screen after it
+```
+
+The machine notes every view in its log: when it starts, when it ends, and how many steps of
+its mouse and keyboard came. Whoever sits there can say no: the switch "... may control this
+screen remotely" on its page **This machine**, or `bb-worker config --control no` -- the
+main machine can still not switch it on again. Without pictures of the screen there is no
+remote control either.
+
+| | Mouse and keyboard |
+| --- | --- |
+| Windows | as if the person who is logged in used them; not in windows of programs run as administrator, not on the lock screen or in a "User Account Control" question (Windows lets no ordinary program reach them); a worker that runs as a service has no screen |
+| macOS | the worker needs the right "Accessibility" besides "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
+| Linux | `xdotool` (X11), or `ydotool` with its `ydotoold` running (Wayland: 1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner); on the display the worker was started in |
+
+The screen travels in pieces of 256 × 256 pixels, and only the ones that changed: several
+pictures a second on Windows, about three on macOS and Linux, where a system program takes
+each one. Pieces, clicks and keys are sealed like a job's files, so the relay sees neither
+the screen nor what is typed. It is meant for the dialog that waits, not for a day's work:
+no sound, no clipboard, no files dragged across. A machine before 0.1.11 has no remote
+control.
 
 ### Lending by itself
 
@@ -643,7 +684,9 @@ main machine and worker on the one runner:
   killed while one job runs and another waits (the first runs on and the next worker takes
   it over, the second runs after the restart), a job that writes outside its folders (refused
   on Linux and macOS, and told why; its temporary folder lies in the worker's folders on
-  Windows), and the hint for a machine that paired but never ran.
+  Windows), a picture of the worker's screen and one step of its mouse and keyboard (or, where
+  the runner has no screen or does not let a program use them, why not) -- both refused where
+  its owner said no --, and the hint for a machine that paired but never ran.
 - `tools/install-test.sh`: `install.sh` (Linux, macOS) and `install.ps1` (Windows) fetch a
   release that was packed on the spot, check it and install it; a download that does not
   match its checksum is refused.
@@ -656,7 +699,8 @@ main machine and worker on the one runner:
   cut short (it is taken back at the next start; where a program is in the way, what it
   kept stays until it can be), a download that does not match its checksum.
 - The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing, a
-  picture of another machine's screen -- without a display.
+  picture of another machine's screen, its remote control window with clicks, the wheel,
+  keys and zoom -- without a display.
 - Linux only, `tools/service-test.sh`, with systemd and root for real: a relay first started
   by hand keeps its data folder and its setup line when it is installed as a service; the
   worker's service runs jobs as the person who installed it, with that person's PATH, in
@@ -731,6 +775,8 @@ too much is ended on both systems), tasks at once in separate slots, worker choi
   as root: jobs have that account's rights there and do not see tools installed for your user
   only (rustup in your profile). On those systems the app, or `bb-worker run` in a terminal,
   is the better choice for now.
+- The remote control has been used on Windows; on macOS and Linux it is built the same way,
+  but not yet tried on a real desktop there.
 - Releases have programs for Linux and Windows on x86-64 and for macOS on Apple silicon. Other
   systems (a Raspberry Pi, an Intel Mac) build from the source.
 

@@ -34,7 +34,7 @@ pub enum Page {
     Settings,
 }
 
-type Outcome<T> = Option<Task<Result<T, String>>>;
+pub(crate) type Outcome<T> = Option<Task<Result<T, String>>>;
 
 /// what another machine lends, as the sliders of its card on the machines page say
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -264,6 +264,15 @@ pub struct Gui {
     /// its "Speichern unter …": the dialog, the file
     pub shot_save: Shared<i32>,
     pub shot_path: String,
+    /// "Fernsteuern": the live view of a worker's screen in its window (remote.rs), and its
+    /// tasks: the view opening, the next frame, the mouse and keyboard on their way, its end
+    pub remote: Option<crate::remote::Remote>,
+    pub remote_open: Outcome<bb_main::live::Live>,
+    pub remote_next: Outcome<(bb_main::live::Live, Option<proto::LiveFrame>, Option<gfx::Surface>)>,
+    pub remote_send: Outcome<(bb_main::live::LiveOrders, String)>,
+    pub remote_stops: Vec<Task<Result<(), String>>>,
+    /// views that were opening when the window went to another machine
+    pub remote_displaced: Vec<Task<Result<bb_main::live::Live, String>>>,
 
     pub jobs: Vec<JobRec>,
     jobs_task: Outcome<(Vec<JobRec>, String)>,
@@ -354,6 +363,12 @@ impl Gui {
             shot_ver: 0,
             shot_save: Shared::new(0),
             shot_path: String::new(),
+            remote: None,
+            remote_open: None,
+            remote_next: None,
+            remote_send: None,
+            remote_stops: Vec::new(),
+            remote_displaced: Vec::new(),
             jobs: Vec::new(),
             jobs_task: None,
             job_sel: String::new(),
@@ -696,7 +711,8 @@ impl Gui {
         let Some(c) = self.wcfg.as_mut() else { return };
         // a drive that was switched off and holds nothing any more is forgotten
         cleanup::forget_given_up(c);
-        if let Err(e) = config::save(&self.worker_dir, c) {
+        // (never in the middle of the running worker's own change: config::lock)
+        if let Err(e) = config::lock(&self.worker_dir).and_then(|_held| config::save(&self.worker_dir, c)) {
             ui.toast(IB_ERROR, t("Nicht gespeichert"), &e, 0);
             return;
         }
@@ -1286,6 +1302,7 @@ impl Gui {
 
     /// take what the background tasks finished
     pub fn poll_tasks(&mut self, ui: &mut Ui) {
+        self.poll_remote(ui);
         if let Some(r) = done(&mut self.upd_check) {
             match r {
                 Ok(c) => self.upd_found = Some(c),
@@ -1477,10 +1494,13 @@ impl Gui {
         if let Some(e) = self.engine.take() {
             e.stop();
         }
+        // (the worker would end the live view by itself a few seconds later)
+        if let Some(r) = self.remote.take() {
+            r.end_now();
+        }
     }
 }
 
-/// the result of a task that finished (the slot is free again)
 /// the demo's picture of a worker's screen: a desktop with a terminal and a window, drawn
 /// here (nothing of the machine the README's pictures are taken on)
 pub fn demo_screen() -> gfx::Surface {
@@ -1531,7 +1551,8 @@ fn fill(sf: &mut gfx::Surface, r: [i32; 4], rgb: u32) {
     }
 }
 
-fn done<T>(slot: &mut Outcome<T>) -> Option<Result<T, String>> {
+/// the result of a task that finished (the slot is free again)
+pub(crate) fn done<T>(slot: &mut Outcome<T>) -> Option<Result<T, String>> {
     if !slot.as_ref().is_some_and(|t| t.is_done()) {
         return None;
     }

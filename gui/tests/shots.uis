@@ -21,6 +21,16 @@ size 1040 900
 click #1127
 shot docs/img/machine-screen.png
 click #1127
+# ... and that screen live, its mouse and keyboard used from here (a click on it)
+click #1134
+wait 100
+window 9000
+click #9011
+wait 600
+shot docs/img/machine-remote.png window 9000
+close window 9000
+wait 50
+window main
 size 1040 760
 click #1002
 shot docs/img/pairing.png

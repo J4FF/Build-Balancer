@@ -21,6 +21,7 @@
 extern crate alloc;
 
 mod pages;
+mod remote;
 mod state;
 mod tr;
 
@@ -47,6 +48,8 @@ pub mod id {
     pub const TASK_ROW: u32 = 6100; // + 2 per task
     pub const DIALOG: u32 = 7000;
     pub const SETTINGS: u32 = 8000;
+    /// the window of the live view of a worker's screen ("Fernsteuern")
+    pub const REMOTE: u32 = 9000;
     pub const FILEDLG: u32 = 0x10000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
@@ -80,6 +83,7 @@ impl App for Gui {
         ui.box_end();
         pages::dialogs(self, ui);
         ui.toast_host();
+        remote::window(self, ui);
     }
 
     fn command(&mut self, ui: &mut Ui, id: u32, arg: u32) -> bool {

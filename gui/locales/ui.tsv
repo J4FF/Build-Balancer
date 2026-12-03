@@ -321,3 +321,35 @@ Gespeichert	Saved
 {} lässt sich nicht schreiben.	{} cannot be written.
 „{}“ darf Bilder von diesem Bildschirm holen (das Protokoll vermerkt jedes)	“{}” may fetch pictures of this screen (the log notes each one)
 Noch einmal versuchen	Try again
+Fernsteuern	Remote control
+Erst ab Version 0.1.11: vorher dort das Update einspielen.	From version 0.1.11 on only: install the update there first.
+Den Bildschirm live ansehen. Maus und Tastatur hat, wer dort sitzt, für das Hauptgerät ausgeschaltet.	Watch the screen live. Whoever sits there switched the mouse and keyboard off for the main machine.
+Den Bildschirm live ansehen und mit Maus und Tastatur bedienen – in einem eigenen Fenster. Das Gerät vermerkt es in seinem Protokoll.	Watch the screen live and use it with the mouse and keyboard – in a window of its own. The machine notes it in its log.
+„{}“ darf diesen Bildschirm fernsteuern: Maus und Tastatur benutzen	“{}” may control this screen remotely: use the mouse and keyboard
+Fernsteuerung: {}	Remote control: {}
+Verbinde mit „{}“ …	Connecting to “{}” …
+Nicht verbunden	Not connected
+Live · Klicks, Mausrad und Tastatur gehen an „{}“	Live · clicks, the wheel and the keyboard go to “{}”
+Live · nur ansehen	Live · watching only
+Zuletzt: {}	Last: {}
+{} × {} Pixel	{} × {} pixels
+Ganz	Whole
+Den ganzen Bildschirm zeigen. Strg + Mausrad vergrößert hier, ohne dass es dort ankommt.	Show the whole screen. Ctrl + wheel zooms here without it reaching the machine.
+In seinen eigenen Pixeln: die Leisten am Rand verschieben das Bild.	In its own pixels: the bars at the edges move the picture.
+Neu verbinden	Connect again
+Keine Verbindung	No connection
+Maus und Tastatur kamen nicht an	The mouse and keyboard did not arrive
+Nur ansehen	Watching only
+Wer an diesem Gerät sitzt, hat Maus und Tastatur für das Hauptgerät ausgeschaltet.	Whoever sits at this machine switched the mouse and keyboard off for the main machine.
+Das Gerät schickt seinen Bildschirm …	The machine sends its screen …
+Klick	Click
+Rechtsklick	Right click
+Mittelklick	Middle click
+Doppelklick bei {}, {}	Double click at {}, {}
+{} bei {}, {}	{} at {}, {}
+Mausrad bei {}, {}	Wheel at {}, {}
+Strg	Ctrl
+Umschalt	Shift
+Windows-Taste	Windows key
+Text „{}“	Text “{}”
+Dreifachklick bei {}, {}	Triple click at {}, {}

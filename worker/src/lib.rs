@@ -8,6 +8,8 @@
 //   host      a job's own process: starts it, holds it to its folders, outlives the worker
 //   load      the machine as a task manager shows it, and what it can lend by itself
 //   cleanup   remove a project's files, expire unused ones, forget everything
+//   shot      a picture of the screen for the main machine
+//   live      the live view of the screen, and the main machine's mouse and keyboard in it
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -19,6 +21,7 @@ pub mod engine;
 pub mod host;
 pub mod job;
 pub mod join;
+pub mod live;
 pub mod load;
 pub mod shot;
 

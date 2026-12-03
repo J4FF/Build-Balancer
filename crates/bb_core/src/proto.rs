@@ -10,6 +10,8 @@
 //   JobSpec         a job, main machine -> worker (the worker's inbox channel)
 //   OfferChange     what a worker is to lend from now on, main machine -> worker (its inbox)
 //   Shot            a picture of a worker's screen, asked for by the main machine (its status)
+//   Input           the mouse and keyboard on a worker's screen, main machine -> worker
+//   LiveFrame       the live view of a worker's screen, worker -> main machine
 //   Event           what happens to a job, worker -> main machine (the job's channel)
 //
 // Channel names: "<worker id>/in" is a worker's inbox, "<main id>/job/<job id>" a job's
@@ -283,6 +285,9 @@ record! {
         /// owner switched that off, or a worker before 0.1.10), and the last one it took
         pub shots: bool,
         pub shot: Shot,
+        /// the main machine may use its mouse and keyboard in the live view (ORDER_LIVE; false:
+        /// its owner switched that off, or a worker before 0.1.11)
+        pub control: bool,
         /// how each limit is held: "affinity", "job-object", "watchdog", "quota", "none"
         pub enforce_cpu: String,
         pub enforce_ram: String,
@@ -331,6 +336,12 @@ impl WorkerStatus {
     /// whether it knows the order to take a picture of its screen: a worker from 0.1.10 on
     pub fn knows_shots(&self) -> bool {
         self.since(0, 1, 10)
+    }
+
+    /// whether it shows its screen live and takes the mouse and keyboard (ORDER_LIVE): a
+    /// worker from 0.1.11 on
+    pub fn knows_live(&self) -> bool {
+        self.since(0, 1, 11)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -426,6 +437,107 @@ record! {
 
 /// the file of a Shot's tree
 pub const SHOT_FILE: &str = "screen.png";
+
+record! {
+    /// Something done with the mouse or the keyboard on a worker's screen (ORDER_LIVE).  A
+    /// place is a pixel of the picture the main machine got (LiveFrame), `w` x `h` its size
+    /// (0: the screen's own pixels, as in a full picture); the worker maps it onto its screen.
+    pub struct Input {
+        /// "move", "down", "up", "click" (down and up), "wheel", "key", "text"
+        pub kind: String,
+        pub x: i32,
+        pub y: i32,
+        pub w: u32,
+        pub h: u32,
+        /// "left" (also ""), "right", "middle"
+        pub button: String,
+        /// the click's number in a row (2: the second click of a double click; 0 counts as 1)
+        pub count: u32,
+        /// the wheel: 120 is one notch, upwards and to the right positive
+        pub dx: i32,
+        pub dy: i32,
+        /// "key": its name (KEYS, a letter, a digit), with the modifiers held for it
+        pub key: String,
+        /// "ctrl", "shift", "alt", "super" (the Windows key, Command on a Mac)
+        pub mods: Vec<String>,
+        /// "text": what to type
+        pub text: String,
+    }
+}
+
+/// the keys Input::key names besides letters and digits
+pub const KEYS: &[&str] = &[
+    "enter", "tab", "escape", "backspace", "delete", "insert", "space", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "f1", "f2", "f3",
+    "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "menu",
+];
+
+/// whether `key` is one Input::key may name: one of KEYS, a letter a-z or a digit
+pub fn key_known(key: &str) -> bool {
+    KEYS.contains(&key) || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// the modifiers Input::mods may name
+pub const MODS: &[&str] = &["ctrl", "shift", "alt", "super"];
+/// the most characters one Input may type
+pub const INPUT_TEXT_MAX: usize = 4096;
+
+record! {
+    /// A picture of a worker's screen in the live view, worker -> main machine (on the reply
+    /// channel ORDER_LIVE names): the screen in tiles of LIVE_TILE x LIVE_TILE pixels, row by
+    /// row, each a blob of the data key (live_tile_encode).  A tile that did not change keeps
+    /// its blob, so only what changed travels -- and is stored at the relay.
+    pub struct LiveFrame {
+        pub session: String,
+        /// counts the frames of the session, from 1
+        pub n: u64,
+        pub time: i64,
+        pub width: u32,
+        pub height: u32,
+        /// the tiles' blob ids, 64 hex digits each, one after the other
+        pub tiles: String,
+        /// the uses of the mouse and keyboard done before this picture, counted in the view
+        pub inputs: u64,
+        /// why the mouse and keyboard did nothing ("": they did, or nothing was asked)
+        pub input_error: String,
+        /// why there is no picture ("": there is)
+        pub error: String,
+        /// the worker's run of the view, a random number: the mouse and keyboard of an order
+        /// are used only when the order names it (ORDER_LIVE)
+        pub run: u64,
+    }
+}
+
+/// the side of a live view's tile (the last ones of a row and a column are smaller)
+pub const LIVE_TILE: u32 = 256;
+/// how long a live view goes on without hearing from the main machine (seconds)
+pub const LIVE_SECS: u64 = 20;
+/// frames a worker sends before the main machine says it has them
+pub const LIVE_AHEAD: u64 = 2;
+
+/// the channel a worker sends the live view of its screen to: an inbox of the main machine
+/// (the relay drops what was read of it), one per worker
+pub fn live_channel(main: &str, worker: &str) -> String {
+    format!("{}/live/{}/in", main, worker)
+}
+
+impl LiveFrame {
+    /// the tiles across and down
+    pub fn grid(&self) -> (u32, u32) {
+        (self.width.div_ceil(LIVE_TILE), self.height.div_ceil(LIVE_TILE))
+    }
+
+    /// the blob ids of the tiles (None: the record is damaged)
+    pub fn tile_ids(&self) -> Option<Vec<[u8; 32]>> {
+        let (gx, gy) = self.grid();
+        let b = self.tiles.as_bytes();
+        // (reckoned in u64 and checked: a size from far beyond any screen does not wrap round)
+        let want = (gx as u64).checked_mul(gy as u64).and_then(|n| n.checked_mul(64))?;
+        if b.len() as u64 != want {
+            return None;
+        }
+        b.chunks_exact(64).map(|h| core::str::from_utf8(h).ok().and_then(crate::crypt::key32)).collect()
+    }
+}
 
 impl TreeRef {
     pub fn is_empty(&self) -> bool {
@@ -525,6 +637,15 @@ pub const WATCH_SECS: u64 = 30;
 /// Take a picture of the screen: {"id": the picture's id}.  The worker answers in its status
 /// (WorkerStatus::shot, with that id) -- where its owner lets it (WorkerStatus::shots).
 pub const ORDER_SHOT: &str = "screenshot";
+/// The live view of the screen: {"session", "seen": the last frame the main machine has,
+/// "run": that frame's LiveFrame::run, "events": [Input], "stop": true at its end}.  The
+/// worker sends a LiveFrame to its live_channel whenever its screen changed, LIVE_AHEAD at
+/// most beyond `seen`, for LIVE_SECS after the last order of the session; it does what
+/// `events` say first (where its owner lets it: WorkerStatus::control, and only when `run`
+/// is its own: an order read again after the worker started anew uses nothing twice) and
+/// answers with a frame after them.  Pictures of the screen switched off there
+/// (WorkerStatus::shots) switch this off too.
+pub const ORDER_LIVE: &str = "screen.live";
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet
