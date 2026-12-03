@@ -5,7 +5,8 @@
 // file -- sealed with the fleet's data key, as a job's outputs are -- and named in the status
 // (WorkerStatus::shot), which goes out at once.  Then the file goes from here.  The worker's
 // owner can switch it off (bb-worker config --screenshots no, the switch in the app); the
-// main machine cannot switch it on again.  Every picture taken is noted in the worker's log.
+// main machine cannot switch it on again.  Every picture taken, and every one refused, is
+// noted in the worker's log.
 
 use alloc::format;
 use alloc::string::String;
@@ -25,6 +26,7 @@ pub fn take(w: &Arc<Worker>, id: &str) {
     let _one = BUSY.lock();
     let mut shot = Shot { id: String::from(id), time: now(), ..Shot::default() };
     if w.cfg.lock().no_screenshots {
+        plat::log_info("worker", "the main machine asked for a picture of the screen, and none was taken: they are switched off here");
         shot.error = String::from("pictures of the screen are switched off on this machine (there: bb-worker config --screenshots yes, or the switch in the app)");
     } else {
         let dir = plat::fs::join(&w.dir, "shots");
