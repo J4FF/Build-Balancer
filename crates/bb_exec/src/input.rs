@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 
 use bb_core::proto::{self, Input};
 
+pub use crate::screen::Place;
 pub use crate::sys::Act;
 use crate::sys::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
@@ -97,15 +98,34 @@ pub fn acts(events: &[Input], pic: (u32, u32)) -> Result<Vec<Act>, String> {
 /// Do what `events` say with this machine's mouse and keyboard; places are pixels of a
 /// picture of `pic` (width, height) as screen.rs takes it.
 pub fn send(events: &[Input], pic: (u32, u32)) -> Result<(), String> {
-    deliver(&acts(events, pic)?, pic)
+    deliver(&acts(events, pic)?, pic, Place::default())
 }
 
 /// Do the steps `acts` with this machine's mouse and keyboard; places are pixels of a
-/// picture of `pic` (width, height) as screen.rs takes it.
-pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
+/// picture of `pic` (width, height) as screen.rs takes it, which lies at `place` (that of the
+/// live view's picture they were made on: screen::grab_screen; a full picture: the default).
+pub fn deliver(acts: &[Act], pic: (u32, u32), place: Place) -> Result<(), String> {
     if acts.is_empty() {
         return Ok(());
     }
+    // (a picture of one screen of several: its places lie in the picture of all of them)
+    let shifted: Vec<Act>;
+    let (acts, pic) = match place.full {
+        (w, h) if w > 0 && h > 0 => {
+            let (dx, dy) = (place.x as f64, place.y as f64);
+            shifted = acts
+                .iter()
+                .map(|a| match a.clone() {
+                    Act::Move { x, y } => Act::Move { x: x + dx, y: y + dy },
+                    Act::Button { x, y, button, down, count } => Act::Button { x: x + dx, y: y + dy, button, down, count },
+                    Act::Wheel { x, y, dx: wx, dy: wy } => Act::Wheel { x: x + dx, y: y + dy, dx: wx, dy: wy },
+                    other => other,
+                })
+                .collect();
+            (&shifted[..], (w, h))
+        }
+        _ => (acts, pic),
+    };
     #[cfg(target_os = "linux")]
     {
         let _ = pic;
@@ -131,7 +151,7 @@ pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    crate::sys::input(acts, pic)
+    crate::sys::input(acts, pic, place.display)
 }
 
 #[cfg(target_os = "linux")]

@@ -7,7 +7,10 @@
 // the Live goes into the task and comes back with the frame (remote_next), and the orders
 // that carry the mouse and keyboard do the same (remote_send).  Closing the window ends the
 // view at the worker.  Where its owner switched the mouse and keyboard off, the window only
-// shows the screen.
+// shows the screen.  Above the picture: how many frames come a second, a button for each of
+// the machine's screens where it has several (and one for all of them, where its pictures
+// hold them together), and the keyboard row -- a line of text sent as a whole, with Enter
+// after it if wanted, and the keys a terminal needs most.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -18,7 +21,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
-use bb_core::proto::{self, Input, LiveFrame};
+use bb_core::proto::{self, Input, LiveFrame, LiveScreen};
 use bb_core::util::{now, tick_ms};
 use bb_main::conf::{Ctx, PairedWorker};
 use bb_main::live::{Live, LiveOrders};
@@ -40,6 +43,11 @@ const DRAG_MS: u64 = 60;
 const TYPED_MS: u64 = 2000;
 /// how long the app waits, when it closes, for the worker to be told that the view ends (ms)
 const END_MS: u64 = 2000;
+/// frames a second are told while one came this soon (ms), over this many
+const RATE_MS: u64 = 2000;
+const RATE_OVER: usize = 12;
+/// the keys of the keyboard row: what it says, the key, the modifiers
+const KEY_ROW: &[(&str, &str, &[&str])] = &[("Enter", "enter", &[]), ("Tab", "tab", &[]), ("Esc", "escape", &[]), ("↑", "up", &[]), ("↓", "down", &[]), ("Strg+C", "c", &["ctrl"]), ("Alt+Tab", "tab", &["alt"])];
 
 /// the view the window shows
 pub struct Remote {
@@ -74,6 +82,15 @@ pub struct Remote {
     pushed: bool,
     /// what was typed in a row (for people), and when last (ui.now)
     typed: (u64, String),
+    /// the line of text to send (the keyboard row), and whether Enter follows it
+    pub line: String,
+    pub with_enter: i32,
+    /// another screen to show, once the next order goes
+    want_screen: Option<u32>,
+    /// the worker showed all of its screens together (not where a picture holds one only)
+    all_screens: bool,
+    /// when the last frames came (tick_ms): how many come a second
+    times: Vec<u64>,
 }
 
 impl Remote {
@@ -103,7 +120,22 @@ impl Remote {
             focused: false,
             pushed: false,
             typed: (0, String::new()),
+            line: String::new(),
+            with_enter: 1,
+            want_screen: None,
+            all_screens: false,
+            times: Vec::new(),
         }
+    }
+
+    /// frames a second, over the last ones (None: none came lately -- a screen at rest sends
+    /// none)
+    pub fn rate(&self) -> Option<f64> {
+        let (first, last) = (*self.times.first()?, *self.times.last()?);
+        if self.times.len() < 3 || tick_ms().saturating_sub(last) > RATE_MS || last <= first {
+            return None;
+        }
+        Some((self.times.len() - 1) as f64 * 1000.0 / (last - first) as f64)
     }
 
     /// End the view at the worker (the app closes): on a thread of its own, waited for
@@ -184,7 +216,10 @@ impl Gui {
             r.ver = 1;
             r.control = true;
             r.live = true;
-            r.frame = LiveFrame { n: 1, time: now(), width: 1600, height: 900, ..LiveFrame::default() };
+            // (two screens side by side: the buttons for them show)
+            let half = |x: i32, name: &str, primary: bool| LiveScreen { x, y: 0, width: 800, height: 900, name: String::from(name), primary };
+            r.frame = LiveFrame { n: 1, time: now(), width: 1600, height: 900, screens: alloc::vec![half(0, "DISPLAY1", true), half(800, "DISPLAY2", false)], ..LiveFrame::default() };
+            r.all_screens = true;
             r.frames = 1;
             self.remote = Some(r);
             return;
@@ -260,6 +295,13 @@ impl Gui {
                                         None => rm.surface = Some(Rc::new(sf)),
                                     }
                                     rm.ver = rm.ver.wrapping_add(1);
+                                    rm.times.push(tick_ms());
+                                    if rm.times.len() > RATE_OVER {
+                                        rm.times.remove(0);
+                                    }
+                                }
+                                if f.screens.len() > 1 && f.screen == 0 {
+                                    rm.all_screens = true;
                                 }
                                 rm.error.clear();
                             } else {
@@ -333,14 +375,21 @@ impl Gui {
         if self.remote_send.is_some() {
             return;
         }
-        let Some(rm) = self.remote.as_mut().filter(|r| !r.queue.is_empty()) else { return };
+        let Some(rm) = self.remote.as_mut().filter(|r| !r.queue.is_empty() || r.want_screen.is_some()) else { return };
         if self.demo {
             rm.queue.clear();
+            if let Some(n) = rm.want_screen.take() {
+                rm.frame.screen = n;
+            }
             return;
         }
         let Some(orders) = rm.orders.take() else { return };
         let events = core::mem::take(&mut rm.queue);
+        let screen = rm.want_screen.take();
         self.remote_send = Some(ui.spawn(spawn_blocking(move || {
+            if let Some(n) = screen {
+                orders.set_screen(n);
+            }
             let error = orders.send(&events).err().unwrap_or_default();
             Ok((orders, error))
         })));
@@ -425,6 +474,35 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
         if r.frame.width > 0 {
             ui.text(TS_CAPTION | TX_SECONDARY, &tf("{} × {} Pixel", &[&format!("{}", r.frame.width), &format!("{}", r.frame.height)]));
         }
+        if let Some(rate) = r.rate() {
+            let shown = if rate >= 3.0 { format!("{}", (rate + 0.5) as u32) } else { format!("{:.1}", rate) };
+            ui.text(TS_CAPTION | TX_SECONDARY, &tf("{} Bilder/s", &[&shown]));
+        }
+        // the screens, where the machine has several
+        if r.live && r.frame.screens.len() > 1 {
+            if r.all_screens {
+                ui.next_flags(ST_COMPACT | if r.frame.screen == 0 { ST_CHECKED } else { 0 });
+                if ui.button(id::REMOTE + 50, t("Alle")) & EV_ACT != 0 && r.frame.screen != 0 {
+                    r.want_screen = Some(0);
+                }
+                ui.tooltip(t("Alle Bildschirme zusammen zeigen."));
+            }
+            for (i, s) in r.frame.screens.clone().iter().enumerate().take(9) {
+                let n = i as u32 + 1;
+                ui.next_flags(ST_COMPACT | if r.frame.screen == n { ST_CHECKED } else { 0 });
+                if ui.button(id::REMOTE + 51 + i as u32, &format!("{}", n)) & EV_ACT != 0 && r.frame.screen != n {
+                    r.want_screen = Some(n);
+                }
+                let mut about = tf("Bildschirm {}: {} × {}", &[&format!("{}", n), &format!("{}", s.width), &format!("{}", s.height)]);
+                if !s.name.is_empty() {
+                    about = format!("{} ({})", about, s.name);
+                }
+                if s.primary {
+                    about = format!("{} · {}", about, t("Hauptbildschirm"));
+                }
+                ui.tooltip(&about);
+            }
+        }
         if r.surface.is_some() {
             ui.next_flags(ST_COMPACT | if r.view.fit { ST_DISABLED } else { 0 });
             ui.next_icon(IC_FULL_SCREEN);
@@ -452,6 +530,9 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
             ui.infobar(id::REMOTE + 4, IB_WARNING, t("Maus und Tastatur kamen nicht an"), &r.frame.input_error.clone());
         } else if r.live && !r.control {
             ui.infobar(id::REMOTE + 5, IB_INFO, t("Nur ansehen"), t("Wer an diesem Gerät sitzt, hat Maus und Tastatur für das Hauptgerät ausgeschaltet."));
+        }
+        if r.live && r.control {
+            keyboard_row(ui, r);
         }
         // the screen, and over it what takes the mouse and keyboard
         match r.surface.clone() {
@@ -510,6 +591,51 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
     }
 }
 
+/// The keyboard row: a line of text typed here and sent as a whole (with Enter after it, as a
+/// command in a terminal wants it), and the keys a terminal needs most.
+fn keyboard_row(ui: &mut Ui, r: &mut Remote) {
+    ui.box_begin(0, BOX_H | BOX_XCENTER | pad(8), 6);
+    ui.next_size(-1, 0);
+    let ev = ui.textbox(id::REMOTE + 30, Some(&tf("Text für „{}“ – Enter schickt ihn ab", &[&r.worker.name])), &mut r.line, (proto::INPUT_TEXT_MAX * 4) as u32);
+    // (Enter in the line sends it: the box keeps the keyboard then -- Esc and a click elsewhere
+    // take it away)
+    let mut send = ev & EV_COMMIT != 0 && ui.focused() == id::REMOTE + 30;
+    // (a line longer than a worker takes is not cut short: it stays here, and says so)
+    let text: String = r.line.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
+    let long = text.chars().count() > proto::INPUT_TEXT_MAX;
+    ui.checkbox(id::REMOTE + 31, t("mit Enter"), &mut r.with_enter);
+    ui.tooltip(t("Nach dem Text die Eingabetaste drücken – so führt ein Terminal den Befehl aus."));
+    ui.next_flags(ST_COMPACT | if text.is_empty() || long { ST_DISABLED } else { 0 });
+    ui.next_icon(IC_FORWARD);
+    if ui.button(id::REMOTE + 32, t("Senden")) & EV_ACT != 0 {
+        send = true;
+    }
+    if send && !text.is_empty() && !long {
+        let shown: String = text.chars().take(24).collect();
+        let said = tf("Text „{}“", &[&shown]);
+        let queued = r.push(Input { kind: String::from("text"), text, ..Input::default() }, said.clone());
+        if queued && r.with_enter != 0 {
+            r.push(Input { kind: String::from("key"), key: String::from("enter"), ..Input::default() }, format!("{} + Enter", said));
+        }
+        if queued {
+            r.line.clear();
+        }
+    }
+    for (i, &(label, key, mods)) in KEY_ROW.iter().enumerate() {
+        ui.next_flags(ST_COMPACT | ST_SUBTLE);
+        if ui.button(id::REMOTE + 33 + i as u32, t(label)) & EV_ACT != 0 {
+            let names: Vec<String> = mods.iter().map(|m| String::from(*m)).collect();
+            let said = key_text(key, &names);
+            r.push(Input { kind: String::from("key"), key: String::from(key), mods: names, ..Input::default() }, said);
+        }
+    }
+    ui.box_end();
+    if long {
+        let max = format!("{}", proto::INPUT_TEXT_MAX);
+        ui.infobar(id::REMOTE + 45, IB_WARNING, t("Der Text ist zu lang"), &tf("Ein Gerät nimmt höchstens {} Zeichen auf einmal: bitte kürzen oder in Teilen schicken.", &[&max]));
+    }
+}
+
 /// Zoom the view by `f` about the point `dx`, `dy` px from its centre: what lies under the
 /// pointer stays there.
 fn zoom_at(v: &mut ImageViewState, f: f64, dx: f64, dy: f64) {
@@ -535,7 +661,11 @@ fn take_input(ui: &mut Ui, r: &mut Remote, sf: &gfx::Surface, area: [i32; 4], ev
     let px = (r.view.cx + (x as f64 + 0.5 - area[2] as f64 * 0.5) / z) as i32;
     let py = (r.view.cy + (y as f64 + 0.5 - area[3] as f64 * 0.5) / z) as i32;
     let inside = (0..w).contains(&px) && (0..h).contains(&py);
-    let at = |kind: &str| Input { kind: String::from(kind), x: px.clamp(0, w - 1), y: py.clamp(0, h - 1), w: w as u32, h: h as u32, ..Input::default() };
+    // (the screen the picture shows, and the layout of the screens it was taken with: the worker
+    // maps the place with that picture, also when it shows another one by then -- or passes it
+    // over when the screens changed meanwhile)
+    let (screen, layout) = (r.frame.screen, r.frame.layout);
+    let at = |kind: &str| Input { kind: String::from(kind), x: px.clamp(0, w - 1), y: py.clamp(0, h - 1), w: w as u32, h: h as u32, screen, layout, ..Input::default() };
     // (the window's clock: a script's virtual one in a test)
     let t_now = ui.now() as u64;
     for (bit, button, name) in [(1u32 << BTN_LEFT, "left", t("Klick")), (1 << BTN_RIGHT, "right", t("Rechtsklick")), (1 << BTN_MIDDLE, "middle", t("Mittelklick"))] {

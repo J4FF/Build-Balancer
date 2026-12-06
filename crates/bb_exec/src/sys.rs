@@ -397,7 +397,166 @@ mod imp {
         }
         // SAFETY: no arguments.
         let err = unsafe { GetLastError() };
-        Err(format!("Windows took the mouse and keyboard only in part (system error {}): the lock screen, the prompt of the user account control and the windows of programs run as administrator take none from a program that is not", err))
+        Err(refused(format!("Windows took the mouse and keyboard only in part (system error {})", err)))
+    }
+
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn EnumDisplayMonitors(dc: isize, clip: *const [i32; 4], each: unsafe extern "system" fn(isize, isize, *mut [i32; 4], isize) -> i32, data: isize) -> i32;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn SetForegroundWindow(window: isize) -> i32;
+        fn SwitchToThisWindow(window: isize, alt_tab: i32);
+        fn WindowFromPoint(at: Point) -> isize;
+        fn GetAncestor(window: isize, flags: u32) -> isize;
+        fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
+        fn GetWindowTextW(window: isize, text: *mut u16, max: i32) -> i32;
+    }
+
+    #[link(name = "advapi32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(token: isize, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+    }
+
+    /// MONITORINFOEXW
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: [i32; 4],
+        work: [i32; 4],
+        flags: u32,
+        device: [u16; 32],
+    }
+
+    /// POINT
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    unsafe extern "system" fn each_monitor(monitor: isize, _dc: isize, _rect: *mut [i32; 4], data: isize) -> i32 {
+        // SAFETY: `data` is the list screens() hands over, alive for the whole enumeration.
+        unsafe { (*(data as *mut Vec<isize>)).push(monitor) };
+        1
+    }
+
+    /// The screens, where they lie in screen()'s picture (none where there is one).
+    pub fn screens() -> Vec<bb_core::proto::LiveScreen> {
+        if in_service_session() {
+            return Vec::new();
+        }
+        per_monitor(|| {
+            let mut monitors: Vec<isize> = Vec::new();
+            // SAFETY: the callback only pushes into the list, which outlives the call.
+            unsafe { EnumDisplayMonitors(0, core::ptr::null(), each_monitor, &mut monitors as *mut Vec<isize> as isize) };
+            // SAFETY: values only.
+            let (vx, vy) = unsafe { (GetSystemMetrics(76), GetSystemMetrics(77)) };
+            let mut out = Vec::new();
+            for m in monitors {
+                let mut info = MonitorInfo { size: core::mem::size_of::<MonitorInfo>() as u32, monitor: [0; 4], work: [0; 4], flags: 0, device: [0; 32] };
+                // SAFETY: a monitor the system named, and a record of the size said.
+                if unsafe { GetMonitorInfoW(m, &mut info) } == 0 {
+                    continue;
+                }
+                let [l, t, r, b] = info.monitor;
+                if r <= l || b <= t {
+                    continue;
+                }
+                let len = info.device.iter().position(|&c| c == 0).unwrap_or(info.device.len());
+                let device = String::from_utf16_lossy(&info.device[..len]);
+                let name = String::from(device.trim_start_matches("\\\\.\\"));
+                out.push(bb_core::proto::LiveScreen { x: l - vx, y: t - vy, width: (r - l) as u32, height: (b - t) as u32, name, primary: info.flags & 1 != 0 });
+            }
+            out
+        })
+    }
+
+    /// whether a process runs elevated (as administrator); None: it cannot be told -- one
+    /// above this program, as a rule (another user's, the system's)
+    fn elevated(pid: u32) -> Option<bool> {
+        // SAFETY: handles opened here are closed here; the buffer is as long as said.
+        unsafe {
+            let p = if pid == GetCurrentProcessId() { GetCurrentProcess() } else { OpenProcess(0x1000, 0, pid) };
+            if p == 0 {
+                return None;
+            }
+            let mut token = 0isize;
+            let opened = OpenProcessToken(p, 8, &mut token) != 0;
+            if pid != GetCurrentProcessId() {
+                CloseHandle(p);
+            }
+            if !opened {
+                return None;
+            }
+            // (TokenElevation: a u32, not 0 when elevated)
+            let mut v = [0u8; 4];
+            let mut n = 0u32;
+            let ok = GetTokenInformation(token, 20, v.as_mut_ptr(), 4, &mut n) != 0;
+            CloseHandle(token);
+            ok.then_some(u32::from_le_bytes(v) != 0)
+        }
+    }
+
+    /// The window in front, when it belongs to a program above this one (run as administrator,
+    /// or another user's): Windows passes it nothing from here, and lets nothing past it while
+    /// it is in front -> its title.
+    fn front_above() -> Option<String> {
+        // SAFETY: no arguments.
+        if elevated(unsafe { GetCurrentProcessId() }) == Some(true) {
+            return None;
+        }
+        // SAFETY: values only; the buffer is as long as said.
+        unsafe {
+            let front = GetForegroundWindow();
+            let mut pid = 0u32;
+            if front == 0 || GetWindowThreadProcessId(front, &mut pid) == 0 || pid == 0 || elevated(pid) == Some(false) {
+                return None;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetWindowTextW(front, buf.as_mut_ptr(), buf.len() as i32).clamp(0, buf.len() as i32) as usize;
+            Some(String::from_utf16_lossy(&buf[..n]))
+        }
+    }
+
+    /// what is said when Windows refused the mouse and keyboard
+    fn refused(what: String) -> String {
+        match front_above() {
+            Some(title) => format!(
+                "{}: the window in front{} runs as administrator, and Windows lets a program that does not neither reach it nor click past it while it is in front -- close it or bring another window to the front at the machine, or run the worker as administrator",
+                what,
+                if title.is_empty() { String::new() } else { format!(" (\"{}\")", title) }
+            ),
+            None => format!("{}: the lock screen, the prompt of the user account control and the windows of programs run as administrator take none from a program that is not", what),
+        }
+    }
+
+    /// A press at (sx, sy) while a window of a program above this one is in front: the window
+    /// there is brought to the front first, as the press would -- Windows would let the press
+    /// itself go nowhere.  (Where Windows does not let it, the press fails as before.)
+    fn front_for_press(sx: i32, sy: i32) {
+        if front_above().is_none() {
+            return;
+        }
+        // SAFETY: values only.
+        unsafe {
+            let at = WindowFromPoint(Point { x: sx, y: sy });
+            // (GA_ROOT: the top window the place belongs to)
+            let top = if at == 0 { 0 } else { GetAncestor(at, 2) };
+            if top == 0 || top == GetForegroundWindow() {
+                return;
+            }
+            let mut pid = 0u32;
+            if GetWindowThreadProcessId(top, &mut pid) == 0 || elevated(pid) != Some(false) {
+                return;
+            }
+            if SetForegroundWindow(top) == 0 || GetForegroundWindow() != top {
+                SwitchToThisWindow(top, 1);
+            }
+        }
+        plat::sleep_ms(30);
     }
 
     /// Do what `acts` say with the mouse and the keyboard, places in the pixels of a picture
@@ -415,13 +574,14 @@ mod imp {
                 return Err(String::from("there is no screen"));
             }
             let (pw, ph) = (pic.0.max(1) as f64, pic.1.max(1) as f64);
+            let place = |x: f64, y: f64| (vx + ((x * vw as f64 / pw) as i32).clamp(0, vw - 1), vy + ((y * vh as f64 / ph) as i32).clamp(0, vh - 1));
             let to = |x: f64, y: f64| -> Result<(), String> {
-                let sx = vx + ((x * vw as f64 / pw) as i32).clamp(0, vw - 1);
-                let sy = vy + ((y * vh as f64 / ph) as i32).clamp(0, vh - 1);
+                let (sx, sy) = place(x, y);
                 // SAFETY: values only.
                 if unsafe { SetCursorPos(sx, sy) } == 0 {
                     // SAFETY: no arguments.
-                    return Err(format!("the pointer cannot be moved (system error {}): is the machine locked?", unsafe { GetLastError() }));
+                    let err = unsafe { GetLastError() };
+                    return Err(if err == 5 { refused(format!("the pointer cannot be moved (system error {})", err)) } else { format!("the pointer cannot be moved (system error {}): is the machine locked?", err) });
                 }
                 Ok(())
             };
@@ -429,6 +589,10 @@ mod imp {
                 match a {
                     Act::Move { x, y } => to(*x, *y)?,
                     Act::Button { x, y, button, down, .. } => {
+                        if *down {
+                            let (sx, sy) = place(*x, *y);
+                            front_for_press(sx, sy);
+                        }
                         to(*x, *y)?;
                         let flag = match (button, down) {
                             (1, true) => 0x08,
@@ -1222,6 +1386,9 @@ mod imp {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGMainDisplayID() -> u32;
+        fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
         fn CGDisplayBounds(display: u32) -> CgRect;
         fn CGEventCreateMouseEvent(source: *const c_void, kind: u32, at: CgPoint, button: u32) -> *mut c_void;
         fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> *mut c_void;
@@ -1247,6 +1414,40 @@ mod imp {
 
     /// the mouse buttons held (bit 0 left, 1 right, 2 middle): a move with one held is a drag
     static HELD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+    /// the active displays, the main one first (as screencapture -D counts them)
+    pub fn displays() -> Vec<(u32, bb_core::proto::LiveScreen)> {
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        // SAFETY: room for as many as said.
+        if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
+            return Vec::new();
+        }
+        // SAFETY: values only.
+        let main = unsafe { CGMainDisplayID() };
+        let mut out: Vec<(u32, bb_core::proto::LiveScreen)> = Vec::new();
+        for &id in &ids[..(n as usize).min(ids.len())] {
+            // SAFETY: values only.
+            let (b, w, h) = unsafe { (CGDisplayBounds(id), CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id)) };
+            // (in points, as the system places the displays: a Retina display's picture has
+            // more pixels, and tells its own size)
+            let s = bb_core::proto::LiveScreen { x: b.origin.x as i32, y: b.origin.y as i32, width: w as u32, height: h as u32, name: String::new(), primary: id == main };
+            out.push((id, s));
+        }
+        // (the main display first, the others as the system lists them)
+        out.sort_by_key(|d| !d.1.primary);
+        out
+    }
+
+    /// `id` while it is still there, else the main display
+    fn display_or_main(id: u32) -> u32 {
+        if id != 0 && displays().iter().any(|d| d.0 == id) {
+            return id;
+        }
+        // SAFETY: values only.
+        unsafe { CGMainDisplayID() }
+    }
+
     /// the system was asked once to let this program use the mouse and keyboard
     static ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -1321,15 +1522,16 @@ mod imp {
     }
 
     /// Do what `acts` say with the mouse and the keyboard, places in the pixels of a picture
-    /// of `pic` (width, height) of the main screen (what screencapture takes).
-    pub fn input(acts: &[super::Act], pic: (u32, u32)) -> Result<(), String> {
+    /// of `pic` (width, height) of `display` (what screencapture takes of it; 0, or one that is
+    /// gone: the main one).
+    pub fn input(acts: &[super::Act], pic: (u32, u32), display: u32) -> Result<(), String> {
         use super::Act;
         use core::sync::atomic::Ordering::Relaxed;
         if !trusted() {
             return Err(String::from("the worker needs the right \"Accessibility\" to use the mouse and keyboard (System Settings, Privacy & Security): the system asked whoever sits there"));
         }
         // SAFETY: values only.
-        let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let b = unsafe { CGDisplayBounds(display_or_main(display)) };
         let (pw, ph) = (pic.0.max(1) as f64, pic.1.max(1) as f64);
         let at = |x: f64, y: f64| CgPoint { x: b.origin.x + (x * b.size.w / pw).clamp(0.0, b.size.w - 1.0), y: b.origin.y + (y * b.size.h / ph).clamp(0.0, b.size.h - 1.0) };
         let null = core::ptr::null();
@@ -1852,15 +2054,33 @@ pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
     imp::screen()
 }
 
+/// Windows: where the screens lie in screen()'s picture (none where there is one)
+#[cfg(windows)]
+pub fn screens() -> Vec<bb_core::proto::LiveScreen> {
+    imp::screens()
+}
+
+/// macOS: the active displays, the main one first -- each one's id and where it lies (in
+/// points, as the system places them)
+#[cfg(target_os = "macos")]
+pub fn displays() -> Vec<(u32, bb_core::proto::LiveScreen)> {
+    imp::displays()
+}
+
 /// Do what `acts` say with this machine's mouse and keyboard, places in the pixels of a
 /// picture of `pic` (width, height) as screen.rs takes it (Windows, macOS; Linux has its tools
-/// in input.rs).
-pub fn input(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    return imp::input(acts, pic);
+/// in input.rs) -- on macOS of `display` (0: the main one).
+pub fn input(acts: &[Act], pic: (u32, u32), display: u32) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return imp::input(acts, pic, display);
+    #[cfg(windows)]
+    {
+        let _ = display;
+        imp::input(acts, pic)
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (acts, pic);
+        let _ = (acts, pic, display);
         Err(String::from("the mouse and keyboard are not used from here on this system"))
     }
 }

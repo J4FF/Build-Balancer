@@ -35,6 +35,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use bb_core::proto::LiveScreen;
+
 use super::dbus::{dict, Bus, V};
 use super::unix;
 use super::wl::{Arg, Wl};
@@ -148,13 +150,12 @@ impl Kde {
     }
 
     fn shot(&mut self) -> Result<Grab, String> {
-        if self.workspace {
-            // (the workspace's top left corner, where the pointer's places start: (0, 0) unless
-            // a screen lies left of or above the others -- looked at for every picture, as
-            // screens come and go; one not found keeps the last)
-            if let Ok(s) = screens() {
-                self.origin = (s.0, s.1);
-            }
+        // (the screens, and the workspace's top left corner, where the pointer's places start:
+        // (0, 0) unless a screen lies left of or above the others -- looked at for every
+        // picture, as screens come and go; one not found keeps the last)
+        let each = outputs().unwrap_or_default();
+        if self.workspace && !each.is_empty() {
+            self.origin = (each.iter().map(|s| s.x).min().unwrap_or(0), each.iter().map(|s| s.y).min().unwrap_or(0));
         }
         let (r, w) = unix::pipe()?;
         let opts = dict(&[("include-cursor", V::B(true)), ("native-resolution", V::B(false)), ("hide-caller-windows", V::B(false))]);
@@ -209,7 +210,11 @@ impl Kde {
                 px.extend_from_slice(row);
             }
         }
-        Ok(Grab { width: width as u32, height: height as u32, px })
+        // (a picture of another size than the screens together -- one in the screens' own
+        // pixels -- tells none of them: they could not be found in it)
+        let screens = in_picture(each, self.origin);
+        let fits = screens.iter().all(|s| s.x >= 0 && s.y >= 0 && s.x as i64 + s.width as i64 <= width as i64 && s.y as i64 + s.height as i64 <= height as i64);
+        Ok(Grab { width: width as u32, height: height as u32, px, screens: if fits { screens } else { Vec::new() } })
     }
 
     /// the fake input device (made the first time)
@@ -514,6 +519,19 @@ fn tap(ops: &mut Vec<Op>, code: u32, held: &[u32]) {
 /// where the screens are, all together: x, y, width, height in the workspace's logical pixels
 /// (what xdg-output says of each wl_output) -- for a KWin without CaptureWorkspace
 fn screens() -> Result<(i32, i32, u32, u32), String> {
+    let each = outputs()?;
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for s in &each {
+        (x0, y0, x1, y1) = (x0.min(s.x), y0.min(s.y), x1.max(s.x.saturating_add(s.width as i32)), y1.max(s.y.saturating_add(s.height as i32)));
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return Err(String::from("KWin names no screen"));
+    }
+    Ok((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// each screen in the workspace's logical pixels, with its name (xdg-output)
+fn outputs() -> Result<Vec<LiveScreen>, String> {
     let mut wl = Wl::connect()?;
     let (manager, _) = wl.bind("zxdg_output_manager_v1", 3).ok_or("this KWin tells no program where its screens are (xdg-output)")?;
     let mut xdg = Vec::new();
@@ -523,26 +541,40 @@ fn screens() -> Result<(i32, i32, u32, u32), String> {
         xdg.push(id);
     }
     wl.roundtrip()?;
-    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let mut out = Vec::new();
     for id in xdg {
-        let (mut at, mut size) = (None, None);
+        let (mut at, mut size, mut name) = (None, None, String::new());
         for (op, args) in wl.events(id) {
             let word = |i: usize| args.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            // logical_position (0), logical_size (1)
+            // logical_position (0), logical_size (1), name (3: a string -- its length with the
+            // closing NUL, then the bytes)
             match op {
                 0 => at = word(0).zip(word(1)),
                 1 => size = word(0).zip(word(1)),
+                3 => {
+                    let len = word(0).unwrap_or(0).max(0) as usize;
+                    if let Some(b) = args.get(4..4 + len.saturating_sub(1)) {
+                        name = String::from_utf8_lossy(b).into_owned();
+                    }
+                }
                 _ => {}
             }
         }
-        if let (Some((x, y)), Some((w, h))) = (at, size) {
-            if w > 0 && h > 0 {
-                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x.saturating_add(w)), y1.max(y.saturating_add(h)));
-            }
+        if let (Some((x, y)), Some((w, h))) = (at, size)
+            && w > 0
+            && h > 0
+        {
+            out.push(LiveScreen { x, y, width: w as u32, height: h as u32, name, primary: false });
         }
     }
-    if x0 >= x1 || y0 >= y1 {
-        return Err(String::from("KWin names no screen"));
+    Ok(out)
+}
+
+/// the screens in a picture of the workspace whose top left corner is `origin`: in its pixels
+/// (none where there is one)
+fn in_picture(each: Vec<LiveScreen>, origin: (i32, i32)) -> Vec<LiveScreen> {
+    if each.len() < 2 {
+        return Vec::new();
     }
-    Ok((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+    each.into_iter().map(|s| LiveScreen { x: s.x - origin.0, y: s.y - origin.1, ..s }).collect()
 }

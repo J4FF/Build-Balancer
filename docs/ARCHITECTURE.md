@@ -507,18 +507,38 @@ dropped fails with a message that says so, and sending the project again repairs
 - **The live view and remote control** (`worker/src/live.rs`, `bb_exec::screen`,
   `bb_exec::input`; main machine: `bb_main::live`, the app's `remote.rs`, `bb input`). The
   order `screen.live` names a session, the last frame the main machine has (`seen`), the
-  steps of the mouse and keyboard (`Input`) and `stop`. One view at a time on a thread of its
-  own: it takes the steps first (Windows: SendInput; macOS: CoreGraphics events, after the
-  "Accessibility" right; Linux: the desktop's own way, below), then looks at the screen
-  every 100 ms while something happens there (300 ms where a system program takes each
-  picture: macOS, a Linux tool; less often when nothing has for 3 s), compares it in tiles
-  of 256 × 256
-  pixels, uploads the changed ones as blobs sealed with the data key and sends a `LiveFrame`
-  -- its size, the ids of all tiles, how many steps it has taken and what failed -- into the
-  main machine's channel `<main>/live/<worker>/in`. It runs at most two frames ahead of
-  `seen` and ends 20 s after the last order, so a main machine that vanished costs nothing
-  for long. The main machine fetches only the tiles it does not have and answers every frame
-  (and every 8 s) with an order; a frame whose tiles did not all come is read again. Every
+  steps of the mouse and keyboard (`Input`), the screen to show (`screen`) and `stop`. One
+  view at a time on a thread of its own: it takes the steps first (Windows: SendInput;
+  macOS: CoreGraphics events, after the "Accessibility" right; Linux: the desktop's own way,
+  below), then looks at the screen every 100 ms from one look to the next while something
+  happens there (300 ms where a system program takes each picture: macOS, a Linux tool; less
+  often when nothing has for 3 s), compares it in tiles of 256 × 256 pixels and sends a
+  `LiveFrame` -- its size, the ids of all tiles, the machine's screens and the one shown, how
+  many steps it has taken and what failed -- into the main machine's channel
+  `<main>/live/<worker>/in`. The tiles the last frame did not have travel in the frame's own
+  message, sealed with it (`proto::live_message`; what does not fit into 900 KiB goes in
+  parts before it): the relay writes one message to its channel file, not a file with an
+  fsync for each tile, which had held a frame back for seconds. A main machine before 0.1.13
+  does not ask for that (`inline`) and gets the tiles as blobs sealed with the data key, as
+  before. It runs at most three frames ahead of `seen` and ends 20 s after the last order,
+  so a main machine that vanished costs nothing for long. The main machine reads every
+  message of a batch, keeps the tiles in place (a frame may name one again elsewhere),
+  fetches from the relay only what neither brought, and answers the newest frame at once
+  (and every 8 s) with an order; a frame whose tiles did not all come is read again. The
+  screens (`LiveScreen`) come from the system: Windows' monitors, XINERAMA on X11, KWin's
+  xdg-output; one of them is cut out of the picture of all of them. macOS takes one display a
+  picture (`screencapture -D`), the main one unless another is asked for; GNOME's screen cast
+  shows its main monitor only. Every picture carries where it lies (`screen::Place`: its
+  corner and the full picture's size, on macOS its display), and each step names the screen
+  of the picture it was made on (`Input::screen`): the worker maps it with the last picture
+  of that screen it showed, so a click made just before another screen came still lands
+  where it was aimed. A pointer step on a picture the view never showed, or showed before the
+  screens changed, is passed over: every frame names the layout of the screens it was taken
+  with (`LiveFrame::layout`, counted up in the view whenever they change), and every step the
+  layout of its picture. A release still goes, where the pointer is, and a held button is let
+  go where it was pressed. A main
+  machine before 0.1.13 (no `inline` in its order) names no screen: its steps go with the
+  picture shown last. Every
   frame names its view's `run`, a random number the worker draws when the view starts, and
   an order's steps are used only when it names that run: an order read again after the
   worker started anew uses nothing twice. The steps go one by one while the view is held, so

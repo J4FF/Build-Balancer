@@ -528,9 +528,9 @@ fn input_on(live: &mut bb_main::live::Live, step: &mut bb_core::proto::Input, ou
             }
         }
     };
-    // the places are pixels of the picture the worker sends
+    // the places are pixels of the picture the worker sends, of the screen it shows
     let first = frame(live, 0)?;
-    (step.w, step.h) = (first.width, first.height);
+    (step.w, step.h, step.screen, step.layout) = (first.width, first.height, first.screen, first.layout);
     live.orders().send(core::slice::from_ref(step))?;
     let after = frame(live, first.inputs + 1)?;
     if !after.input_error.is_empty() {

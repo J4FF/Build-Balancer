@@ -819,5 +819,5 @@ fn picture(b: &Buffer, (fmt, w, h): (u32, u32, u32)) -> Option<Grab> {
             _ => row.chunks_exact(4).for_each(|p| px.extend_from_slice(&[p[1], p[2], p[3], 255])),
         }
     }
-    Some(Grab { width: w as u32, height: h as u32, px })
+    Some(Grab { width: w as u32, height: h as u32, px, ..Grab::default() })
 }

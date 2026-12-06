@@ -298,7 +298,8 @@ check "a program is left running only where the worker's owner allows it" 1 "$(g
 "$bin/bb-worker$ext" config --data "$work/worker" --leave-running yes >/dev/null
 allowed() { "$bb" workers --json | grep -q '"leave_running": true' && echo yes; }
 wait_for 30 allowed >/dev/null || die "the worker did not say that it allows it" "$work/worker.out"
-if [ "$win" = 1 ]; then later="ping -n 4 127.0.0.1 >nul & echo alive> \"$work/alive.txt\""; else later="sleep 3; echo alive > '$work/alive.txt'"; fi
+# (10 s: on a busy CI runner bb run itself took over 3 s to come back)
+if [ "$win" = 1 ]; then later="ping -n 11 127.0.0.1 >nul & echo alive> \"$work/alive.txt\""; else later="sleep 10; echo alive > '$work/alive.txt'"; fi
 "$bb" run -q --leave-running --no-sync --sh "$later" >"$work/leave.out" 2>&1
 check "bb run --leave-running ends as soon as the program is handed over" 0 $?
 check "... says so" 1 "$(grep -c "handed to the system to start and left running" "$work/leave.out")"

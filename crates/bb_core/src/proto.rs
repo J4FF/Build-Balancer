@@ -462,6 +462,12 @@ record! {
         pub mods: Vec<String>,
         /// "text": what to type
         pub text: String,
+        /// the screen whose picture the place is in (LiveFrame::screen; 0: all of them, as a
+        /// main machine before 0.1.13 has it): the worker maps it with that picture
+        pub screen: u32,
+        /// the screens' layout that picture was taken with (LiveFrame::layout): a place on a
+        /// picture of another one is passed over (a release goes where the pointer is)
+        pub layout: u32,
     }
 }
 
@@ -482,10 +488,27 @@ pub const MODS: &[&str] = &["ctrl", "shift", "alt", "super"];
 pub const INPUT_TEXT_MAX: usize = 4096;
 
 record! {
+    /// One of a worker's screens (monitors) in the live view: where it lies in the picture of
+    /// all of them together, in that picture's pixels.
+    pub struct LiveScreen {
+        pub x: i32,
+        pub y: i32,
+        pub width: u32,
+        pub height: u32,
+        /// what the system calls it ("DISPLAY2", "HDMI-1"; "": nothing)
+        pub name: String,
+        pub primary: bool,
+    }
+}
+
+record! {
     /// A picture of a worker's screen in the live view, worker -> main machine (on the reply
     /// channel ORDER_LIVE names): the screen in tiles of LIVE_TILE x LIVE_TILE pixels, row by
-    /// row, each a blob of the data key (live_tile_encode).  A tile that did not change keeps
-    /// its blob, so only what changed travels -- and is stored at the relay.
+    /// row, each a blob of the data key (screen::tile_encode).  A tile that did not change keeps
+    /// its blob, so only what changed travels.  Where the order asks for it ("inline"), the
+    /// tiles that are new travel in the message itself (live_message) instead of being stored at
+    /// the relay one by one -- in messages of their own before the frame (`part`) when they do
+    /// not fit into one.
     pub struct LiveFrame {
         pub session: String,
         /// counts the frames of the session, from 1
@@ -504,6 +527,17 @@ record! {
         /// the worker's run of the view, a random number: the mouse and keyboard of an order
         /// are used only when the order names it (ORDER_LIVE)
         pub run: u64,
+        /// no frame: tiles of the frame that follows, which did not fit into its message
+        /// (inline only; n is that frame's)
+        pub part: bool,
+        /// the machine's screens, where it tells them and has more than one (a worker before
+        /// 0.1.13 tells none): in pixels of the picture of all of them
+        pub screens: Vec<LiveScreen>,
+        /// the screen the picture shows: 0 all of them, n the n-th of `screens`
+        pub screen: u32,
+        /// the layout of `screens` the picture was taken with: it counts up in the view
+        /// whenever they change (Input::layout)
+        pub layout: u32,
     }
 }
 
@@ -512,7 +546,49 @@ pub const LIVE_TILE: u32 = 256;
 /// how long a live view goes on without hearing from the main machine (seconds)
 pub const LIVE_SECS: u64 = 20;
 /// frames a worker sends before the main machine says it has them
-pub const LIVE_AHEAD: u64 = 2;
+pub const LIVE_AHEAD: u64 = 3;
+/// the most a message of the live view holds with its tiles inline (the relay takes 1 MiB)
+pub const LIVE_MSG_MAX: usize = 900 << 10;
+
+/// A message of the live view with its tiles inline (ORDER_LIVE "inline"): the frame's JSON,
+/// a 0 byte, and the tiles as a pack -- id, length (u32, little end first), the tile as
+/// screen::tile_encode made it -- again and again.  Without tiles the JSON alone, as a worker
+/// that sends none inline writes it.
+pub fn live_message(frame: &LiveFrame, pack: &[u8]) -> Vec<u8> {
+    let mut m = Vec::from(j::text(&frame.to_json()).as_bytes());
+    if !pack.is_empty() {
+        m.push(0);
+        m.extend_from_slice(pack);
+    }
+    m
+}
+
+/// the tiles a message of the live view holds: id and the tile as it travels
+pub type LiveTiles<'a> = Vec<([u8; 32], &'a [u8])>;
+
+/// A message of the live view (opened) -> its frame and the tiles it holds (None: damaged).
+pub fn live_message_read(m: &[u8]) -> Option<(LiveFrame, LiveTiles<'_>)> {
+    let (text, mut pack) = match m.iter().position(|&b| b == 0) {
+        Some(at) => (&m[..at], &m[at + 1..]),
+        None => (m, &m[m.len()..]),
+    };
+    let frame = j::parse(text).and_then(|v| LiveFrame::from_json(&v))?;
+    let mut tiles = Vec::new();
+    while !pack.is_empty() {
+        if pack.len() < 36 {
+            return None;
+        }
+        let id: [u8; 32] = pack[..32].try_into().ok()?;
+        let len = u32::from_le_bytes(pack[32..36].try_into().ok()?) as usize;
+        let rest = &pack[36..];
+        if len > rest.len() {
+            return None;
+        }
+        tiles.push((id, &rest[..len]));
+        pack = &rest[len..];
+    }
+    Some((frame, tiles))
+}
 
 /// the channel a worker sends the live view of its screen to: an inbox of the main machine
 /// (the relay drops what was read of it), one per worker
@@ -644,7 +720,9 @@ pub const ORDER_SHOT: &str = "screenshot";
 /// `events` say first (where its owner lets it: WorkerStatus::control, and only when `run`
 /// is its own: an order read again after the worker started anew uses nothing twice) and
 /// answers with a frame after them.  Pictures of the screen switched off there
-/// (WorkerStatus::shots) switch this off too.
+/// (WorkerStatus::shots) switch this off too.  From 0.1.13 on: "inline": true asks for the
+/// tiles in the messages (live_message) instead of at the relay, and "screen": n for the n-th
+/// of the frame's `screens` only (0: all); a worker before passes both over.
 pub const ORDER_LIVE: &str = "screen.live";
 
 /// a job's states, in the order it passes through them

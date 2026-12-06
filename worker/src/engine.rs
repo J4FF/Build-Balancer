@@ -1109,6 +1109,9 @@ fn save_state(w: &Worker) {
     bb_core::util::put_file(&plat::fs::join(&w.dir, "state.json"), j::pretty(&s.to_json()).as_bytes());
 }
 
+/// how often where the inbox was read is written down while only a live view's orders come (ms)
+const LIVE_SAVE_MS: u64 = 3000;
+
 /// read orders from the relay until the engine stops
 fn inbox(w: &Arc<Worker>) {
     let relay = w.relay.fork();
@@ -1118,20 +1121,32 @@ fn inbox(w: &Arc<Worker>) {
     };
     let channel = proto::inbox(&id);
     let aad = crypt::aad(&main, &channel);
+    // (the orders of a live view come ten times a second: where they were read is written down
+    // once in LIVE_SAVE_MS for them -- one read again after a restart opens nothing that its
+    // own stop, read again with it, does not end)
+    let (mut saved_at, mut unsaved) = (0u64, false);
     while !w.stopping() {
         let after = w.state.lock().inbox_after;
         match relay.ch_read(&channel, after, bb_core::POLL_WAIT) {
             Ok(msgs) => {
+                if msgs.is_empty() && unsaved && !w.stopping() {
+                    save_state(w);
+                    (saved_at, unsaved) = (tick_ms(), false);
+                }
                 // an engine that stopped meanwhile leaves the orders to the next one
                 if msgs.is_empty() || w.stopping() {
                     continue;
                 }
+                let mut live_only = true;
                 for (seq, sealed) in msgs {
                     if w.stopping() {
                         break;
                     }
                     match crypt::open(&w.pair, &aad, &sealed).and_then(|p| j::parse(&p)) {
-                        Some(v) => order(w, &v),
+                        Some(v) => {
+                            live_only &= j::str_of(&v, "t") == proto::ORDER_LIVE;
+                            order(w, &v)
+                        }
                         None => plat::log_warn("worker", "an order that does not open was dropped (not from the paired main machine)"),
                     }
                     // Stopped while the order was looked at: a job in it may not have been
@@ -1142,7 +1157,12 @@ fn inbox(w: &Arc<Worker>) {
                     }
                     w.state.lock().inbox_after = seq;
                 }
-                save_state(w);
+                if live_only && tick_ms().saturating_sub(saved_at) < LIVE_SAVE_MS {
+                    unsaved = true;
+                } else {
+                    save_state(w);
+                    (saved_at, unsaved) = (tick_ms(), false);
+                }
             }
             Err(e) => {
                 // unpaired (401) or the relay is away: ask again later

@@ -353,3 +353,15 @@ Umschalt	Shift
 Windows-Taste	Windows key
 Text „{}“	Text “{}”
 Dreifachklick bei {}, {}	Triple click at {}, {}
+{} Bilder/s	{} frames/s
+Alle	All
+Alle Bildschirme zusammen zeigen.	Show all screens together.
+Bildschirm {}: {} × {}	Screen {}: {} × {}
+Hauptbildschirm	main screen
+Text für „{}“ – Enter schickt ihn ab	Text for “{}” – Enter sends it
+mit Enter	with Enter
+Der Text ist zu lang	The text is too long
+Ein Gerät nimmt höchstens {} Zeichen auf einmal: bitte kürzen oder in Teilen schicken.	A device takes {} characters at a time at most: shorten it, or send it in parts.
+Nach dem Text die Eingabetaste drücken – so führt ein Terminal den Befehl aus.	Press Enter after the text – that is how a terminal runs the command.
+Senden	Send
+Strg+C	Ctrl+C
