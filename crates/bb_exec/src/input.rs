@@ -101,11 +101,30 @@ pub fn send(events: &[Input], pic: (u32, u32)) -> Result<(), String> {
 }
 
 /// Do the steps `acts` with this machine's mouse and keyboard; places are pixels of a
-/// picture of `pic` (width, height) as screen.rs takes it.
+/// picture of `pic` (width, height) as screen.rs takes it -- of the screen the live view shows
+/// (screen::grab_screen).
 pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
     if acts.is_empty() {
         return Ok(());
     }
+    // (the live view shows one screen of several: its places lie in the picture of all of them)
+    let shifted: Vec<Act>;
+    let (acts, pic) = match crate::screen::crop() {
+        Some((x0, y0, w, h)) => {
+            let (dx, dy) = (x0 as f64, y0 as f64);
+            shifted = acts
+                .iter()
+                .map(|a| match a.clone() {
+                    Act::Move { x, y } => Act::Move { x: x + dx, y: y + dy },
+                    Act::Button { x, y, button, down, count } => Act::Button { x: x + dx, y: y + dy, button, down, count },
+                    Act::Wheel { x, y, dx: wx, dy: wy } => Act::Wheel { x: x + dx, y: y + dy, dx: wx, dy: wy },
+                    other => other,
+                })
+                .collect();
+            (&shifted[..], (w, h))
+        }
+        None => (acts, pic),
+    };
     #[cfg(target_os = "linux")]
     {
         let _ = pic;

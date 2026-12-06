@@ -6,10 +6,11 @@
 //                      program run as root -- the one the cookie's file belongs to is passed
 //                      over before the cookie goes), the MIT-MAGIC-COOKIE-1 of $XAUTHORITY or
 //                      ~/.Xauthority for it, the setup (root window, its size, the pixel format
-//                      and the root visual's colour masks, the keycodes), XTEST
+//                      and the root visual's colour masks, the keycodes), XTEST, XINERAMA
 //   X11::grab()        GetGeometry of the root window (the screen may have grown), GetImage of
-//                      it (ZPixmap): every screen together.  32 bits a pixel of a TrueColor
-//                      visual only (can_grab(); the tools take the pictures of others)
+//                      it (ZPixmap): every screen together, XINERAMA saying where each lies.
+//                      32 bits a pixel of a TrueColor visual only (can_grab(); the tools take
+//                      the pictures of others)
 //   X11::input(acts)   XTestFakeInput: motion to a place of the root window, buttons 1-3, the
 //                      wheel as buttons 4-7, keys by the keycode the keyboard map gives the
 //                      keysym in the layout in use (XKB's group in QueryPointer's mask; the
@@ -31,6 +32,8 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use bb_core::proto::LiveScreen;
 
 use super::keys;
 use super::unix::{self, Fd};
@@ -55,6 +58,8 @@ pub struct X11 {
     min_kc: u8,
     max_kc: u8,
     xtest: u8,
+    /// the major opcode of XINERAMA (0: none), which tells where the screens lie
+    xinerama: u8,
     /// the keyboard map: keysyms per keycode, then the keysyms from min_kc on (empty: to be
     /// read)
     kpk: usize,
@@ -177,7 +182,7 @@ impl X11 {
         setup.extend_from_slice(&data);
         pad4(&mut setup);
         unix::send(&sock, &setup, &[])?;
-        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), class: 4, min_kc: 8, max_kc: 255, xtest: 0, kpk: 0, map: Vec::new(), held: 0, adopted: 0, spares: Vec::new() };
+        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), class: 4, min_kc: 8, max_kc: 255, xtest: 0, xinerama: 0, kpk: 0, map: Vec::new(), held: 0, adopted: 0, spares: Vec::new() };
         let end = bb_core::util::tick_ms() + 5_000;
         x.fill_to(8, end)?;
         let extra = u16_at(&x.inbuf, 6) as usize * 4;
@@ -231,18 +236,47 @@ impl X11 {
         }
         // (a pixel format grab() does not read leaves the mouse and keyboard to work: can_grab)
         x.bpp = (0..formats).map(|i| fmts + i * 8).find(|&f| r.get(f) == Some(&depth)).and_then(|f| r.get(f + 1).copied()).unwrap_or(32);
-        // XTEST
-        let mut q = alloc::vec![98, 0];
-        q.extend_from_slice(&((2 + 5u16.div_ceil(4)) as u16).to_le_bytes());
-        q.extend_from_slice(&5u16.to_le_bytes());
-        q.extend_from_slice(&[0, 0]);
-        q.extend_from_slice(b"XTEST");
-        pad4(&mut q);
-        let rep = x.request(&q, true)?.unwrap_or_default();
-        if rep.get(8) == Some(&1) {
-            x.xtest = rep[9];
-        }
+        x.xtest = x.extension("XTEST")?;
+        // (where the screens lie: a display without it is one screen as far as this knows)
+        x.xinerama = x.extension("XINERAMA").unwrap_or(0);
         Ok(x)
+    }
+
+    /// QueryExtension -> its major opcode (0: the display has it not)
+    fn extension(&mut self, name: &str) -> Result<u8, String> {
+        let mut q = alloc::vec![98, 0];
+        q.extend_from_slice(&(2 + (name.len() as u16).div_ceil(4)).to_le_bytes());
+        q.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        q.extend_from_slice(&[0, 0]);
+        q.extend_from_slice(name.as_bytes());
+        pad4(&mut q);
+        let rep = self.request(&q, true)?.unwrap_or_default();
+        Ok(if rep.get(8) == Some(&1) { rep.get(9).copied().unwrap_or(0) } else { 0 })
+    }
+
+    /// XineramaQueryScreens: where each screen lies in the root window (none where there is one,
+    /// or the display does not tell)
+    fn screens(&mut self) -> Vec<LiveScreen> {
+        if self.xinerama == 0 {
+            return Vec::new();
+        }
+        let Ok(Some(r)) = self.request(&[self.xinerama, 5, 1, 0], true) else { return Vec::new() };
+        let n = u32_at(&r, 8) as usize;
+        let mut out = Vec::new();
+        for i in 0..n.min(64) {
+            let at = 32 + i * 8;
+            if r.len() < at + 8 {
+                break;
+            }
+            let (x, y, w, h) = (u16_at(&r, at) as i16 as i32, u16_at(&r, at + 2) as i16 as i32, u16_at(&r, at + 4) as u32, u16_at(&r, at + 6) as u32);
+            if w > 0 && h > 0 {
+                out.push(LiveScreen { x, y, width: w, height: h, name: String::new(), primary: i == 0 });
+            }
+        }
+        if out.len() < 2 {
+            out.clear();
+        }
+        out
     }
 
     /// more of what the server sends, until `n` bytes are there
@@ -396,7 +430,7 @@ impl X11 {
                 }).collect()
             }
         };
-        Ok(Grab { width: w, height: h, px })
+        Ok(Grab { width: w, height: h, px, screens: self.screens() })
     }
 
     fn fake(&mut self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {

@@ -8,17 +8,20 @@
 //   live.stop()               end the view at the worker, remove its channel
 //
 // The worker sends a frame whenever its screen changed (proto::ORDER_LIVE, LiveFrame): a list
-// of tiles, each a blob of the data key.  Only the tiles that are new here are fetched.  Each
-// frame is answered with the number of it ("seen"), which lets the worker send the next ones;
-// an order every KEEP_MS keeps the view open while nothing changes.
+// of tiles.  The tiles that are new travel in its messages (asked for with "inline"; a worker
+// before 0.1.13 puts each at the relay as a blob of the data key, fetched from there).  Each
+// message of a batch is read, the newest frame shown: a tile the frames in between brought is
+// one it may name.  Each frame is answered with the number of it ("seen"), which lets the
+// worker send the next ones; an order every KEEP_MS keeps the view open while nothing changes.
+//   live.orders().set_screen(n)   show all screens (0) or the n-th of LiveFrame::screens
 
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use bb_core::client::Relay;
 use bb_core::crypt::{self, DataKey};
@@ -47,19 +50,42 @@ pub struct LiveOrders {
     seen: Arc<AtomicU64>,
     run: Arc<AtomicU64>,
     sent_at: Arc<AtomicU64>,
+    /// the screen asked for: 0 all, n the n-th of LiveFrame::screens
+    screen: Arc<AtomicU32>,
 }
 
 impl Clone for LiveOrders {
     fn clone(&self) -> LiveOrders {
-        LiveOrders { relay: self.relay.fork(), key: self.key, inbox: self.inbox.clone(), aad: self.aad.clone(), session: self.session.clone(), seen: self.seen.clone(), run: self.run.clone(), sent_at: self.sent_at.clone() }
+        LiveOrders {
+            relay: self.relay.fork(),
+            key: self.key,
+            inbox: self.inbox.clone(),
+            aad: self.aad.clone(),
+            session: self.session.clone(),
+            seen: self.seen.clone(),
+            run: self.run.clone(),
+            sent_at: self.sent_at.clone(),
+            screen: self.screen.clone(),
+        }
     }
 }
 
 impl LiveOrders {
+    /// show all screens (0) or the n-th of LiveFrame::screens from the next order on
+    pub fn set_screen(&self, n: u32) {
+        self.screen.store(n, Relaxed);
+    }
+
     /// use the worker's mouse and keyboard (none: only say which frame is here); before the
     /// first frame came they are used by no one
     pub fn send(&self, events: &[Input]) -> Result<(), String> {
-        let mut fields = j::obj([("session", j::s(&self.session)), ("seen", j::n(self.seen.load(Relaxed))), ("run", j::n(self.run.load(Relaxed)))]);
+        let mut fields = j::obj([
+            ("session", j::s(&self.session)),
+            ("seen", j::n(self.seen.load(Relaxed))),
+            ("run", j::n(self.run.load(Relaxed))),
+            ("inline", Value::Bool(true)),
+            ("screen", j::n(self.screen.load(Relaxed) as u64)),
+        ]);
         if !events.is_empty() {
             fields.insert("events", Value::Array(events.iter().map(|e| e.to_json()).collect()));
         }
@@ -95,6 +121,10 @@ pub struct Live {
     /// B, G, R, 255 for each pixel, the top row first
     px: Vec<u8>,
     tiles: Vec<[u8; 32]>,
+    /// the tiles in place, as they travel (a frame may name one again at another place)
+    have: BTreeMap<[u8; 32], Vec<u8>>,
+    /// tiles that came in parts before their frame, which has not come yet
+    pending: BTreeMap<[u8; 32], Vec<u8>>,
     /// the last frame that came
     pub frame: LiveFrame,
 }
@@ -134,9 +164,26 @@ impl Live {
             seen: Arc::new(AtomicU64::new(0)),
             run: Arc::new(AtomicU64::new(0)),
             sent_at: Arc::new(AtomicU64::new(0)),
+            screen: Arc::new(AtomicU32::new(0)),
         };
         orders.send(&[])?;
-        Ok(Live { worker: worker.clone(), relay: ctx.relay.fork(), data: ctx.data.clone(), key, channel, after: 0, orders, control: s.control, width: 0, height: 0, px: Vec::new(), tiles: Vec::new(), frame: LiveFrame::default() })
+        Ok(Live {
+            worker: worker.clone(),
+            relay: ctx.relay.fork(),
+            data: ctx.data.clone(),
+            key,
+            channel,
+            after: 0,
+            orders,
+            control: s.control,
+            width: 0,
+            height: 0,
+            px: Vec::new(),
+            tiles: Vec::new(),
+            have: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            frame: LiveFrame::default(),
+        })
     }
 
     /// what sends the mouse and keyboard to this view
@@ -153,58 +200,68 @@ impl Live {
         let wait = wait.min((KEEP_MS / 1000) as u32);
         let msgs = self.relay.ch_read(&self.channel, self.after, wait)?;
         let aad = crypt::aad(&self.worker.id, &self.channel);
-        // the newest frame, and where the channel is read from to read it again
-        let mut newest: Option<(LiveFrame, u64)> = None;
+        // the newest frame; the tiles of the messages up to it, and of parts after it (of a
+        // frame still to come)
+        let mut newest: Option<LiveFrame> = None;
+        let mut upto: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        let mut later: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
         let mut read = self.after;
         for (seq, sealed) in msgs {
-            let f = crypt::open(&self.key, &aad, &sealed).and_then(|p| j::parse(&p)).and_then(|v| LiveFrame::from_json(&v));
-            if let Some(f) = f.filter(|f| f.session == self.orders.session) {
-                newest = Some((f, read));
-            }
             read = seq;
+            let Some((f, tiles)) = crypt::open(&self.key, &aad, &sealed).and_then(|p| proto::live_message_read(&p).map(|(f, t)| (f, t.into_iter().map(|(id, b)| (id, b.to_vec())).collect::<Vec<_>>()))) else { continue };
+            if f.session != self.orders.session {
+                continue;
+            }
+            later.extend(tiles);
+            if !f.part {
+                upto.append(&mut later);
+                newest = Some(f);
+            }
         }
-        let Some((f, before)) = newest else {
+        let Some(f) = newest else {
+            self.pending.append(&mut later);
             self.after = read;
             return Ok(None);
         };
-        if f.error.is_empty() {
-            // (a frame whose tiles did not all come is read again next time: the worker waits
-            // for its answer, and the same tiles would be missing in the next one)
-            if let Err(e) = self.apply(&f) {
-                self.after = before;
-                return Err(e);
-            }
-        }
-        self.after = read;
+        // (said at once: the worker looks at its screen again while this one is put in place)
         self.orders.seen.store(f.n, Relaxed);
         self.orders.run.store(f.run, Relaxed);
         self.orders.send(&[])?;
+        let earlier = core::mem::take(&mut self.pending);
+        if f.error.is_empty() {
+            let mut known = earlier.clone();
+            known.append(&mut upto);
+            // (a frame whose tiles did not all come is read again next time, with the messages
+            // before it in the batch)
+            if let Err(e) = self.apply(&f, known) {
+                self.pending = earlier;
+                return Err(e);
+            }
+        }
+        self.pending = later;
+        self.after = read;
         self.frame = f.clone();
         Ok(Some(f))
     }
 
-    /// put a frame's new tiles in place
-    fn apply(&mut self, f: &LiveFrame) -> Result<(), String> {
+    /// Put a frame's new tiles in place: from `known` (what the messages brought), from those
+    /// in place already, or from the relay.
+    fn apply(&mut self, f: &LiveFrame, mut known: BTreeMap<[u8; 32], Vec<u8>>) -> Result<(), String> {
         let ids = f.tile_ids().ok_or("a picture of the live view is damaged")?;
-        if f.width != self.width || f.height != self.height {
-            (self.width, self.height) = (f.width, f.height);
-            self.px = alloc::vec![0u8; (f.width * f.height * 4) as usize];
-            self.tiles = alloc::vec![[0u8; 32]; ids.len()];
-        }
-        let new: Vec<usize> = (0..ids.len()).filter(|&i| ids[i] != self.tiles[i]).collect();
+        let resized = f.width != self.width || f.height != self.height;
+        let new: Vec<usize> = (0..ids.len()).filter(|&i| resized || ids[i] != self.tiles[i]).collect();
         if new.is_empty() {
             return Ok(());
         }
-        let mut want: Vec<[u8; 32]> = new.iter().map(|&i| ids[i]).collect();
+        let mut want: Vec<[u8; 32]> = new.iter().map(|&i| ids[i]).filter(|id| !known.contains_key(id) && !self.have.contains_key(id)).collect();
         want.sort();
         want.dedup();
-        let mut got: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
         let mut missing = 0;
         // (a request of a few MB at most: a tile is a fraction of one)
         for part in want.chunks(64) {
             self.relay.blobs_get(part, &mut |id, blob| match blob.and_then(|b| self.data.open(id, b, TILE_MAX)) {
                 Some(plain) => {
-                    got.insert(*id, plain);
+                    known.insert(*id, plain);
                 }
                 None => missing += 1,
             })?;
@@ -212,17 +269,37 @@ impl Live {
         if missing > 0 {
             return Err(format!("{} pieces of the picture are missing at the relay", missing));
         }
+        // (each decoded before any is put in place: a damaged one leaves the picture as it was)
         let gx = f.width.div_ceil(LIVE_TILE);
-        for i in new {
+        let mut decoded = Vec::with_capacity(new.len());
+        for &i in &new {
             let (tx, ty) = (i as u32 % gx, i as u32 / gx);
             let (x, y, w, h) = screen::tile_rect(f.width, f.height, tx, ty);
-            let px = got.get(&ids[i]).and_then(|plain| screen::tile_decode(plain, w, h)).ok_or("a piece of the picture is damaged")?;
+            let plain = known.get(&ids[i]).or_else(|| self.have.get(&ids[i]));
+            let px = plain.and_then(|p| screen::tile_decode(p, w, h)).ok_or("a piece of the picture is damaged")?;
+            decoded.push((i, x, y, w, h, px));
+        }
+        if resized {
+            (self.width, self.height) = (f.width, f.height);
+            self.px = alloc::vec![0u8; (f.width * f.height * 4) as usize];
+            self.tiles = alloc::vec![[0u8; 32]; ids.len()];
+        }
+        for (i, x, y, w, h, px) in decoded {
             for r in 0..h {
                 let to = (((y + r) * f.width + x) * 4) as usize;
                 let from = (r * w * 4) as usize;
                 self.px[to..to + (w * 4) as usize].copy_from_slice(&px[from..from + (w * 4) as usize]);
             }
             self.tiles[i] = ids[i];
+        }
+        // the tiles in place now, kept as they travel
+        let mut old = core::mem::take(&mut self.have);
+        for id in &ids {
+            if !self.have.contains_key(id)
+                && let Some(t) = known.remove(id).or_else(|| old.remove(id))
+            {
+                self.have.insert(*id, t);
+            }
         }
         Ok(())
     }

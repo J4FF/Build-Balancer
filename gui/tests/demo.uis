@@ -148,6 +148,23 @@ expect text:"Zuletzt: Enter" exists
 wheel #9011 360 ctrl
 expect #9006 enabled
 expect text:"Zuletzt: Enter" exists
+# the keyboard row: a line sent as a whole with Enter after it, the keys of a terminal
+click #9030
+type "sudo apt update"
+key enter
+expect text:"Zuletzt: Text „sudo apt update“ + Enter" exists
+click #9038
+expect text:"Zuletzt: Strg+C" exists
+click #9031
+click #9030
+type "ls"
+click #9032
+expect text:"Zuletzt: Text „ls“" exists
+# the screens: two in the demo, all of them shown first
+expect "Alle" exists
+expect #9052 exists
+click #9052
+click #9050
 shot target/shots/machine-remote.png window 9000
 click #9006
 expect #9006 disabled

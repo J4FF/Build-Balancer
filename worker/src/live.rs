@@ -2,19 +2,22 @@
 // keyboard in it (proto::ORDER_LIVE)
 //
 // One view at a time: an order of another session takes over from the one before.  Its
-// thread takes a picture of the screen every 100 ms while something happens (pace(): every
-// 400 ms when nothing has for a while; slower where a system program takes each picture),
-// compares it tile by tile with the last one it sent, and sends a LiveFrame to the main
-// machine's live channel when something changed -- LIVE_AHEAD frames at most beyond the last
-// one the main machine said it has, and for LIVE_SECS after its last order.  The tiles that
-// changed go to the relay as blobs of the fleet's data key, sealed as a job's files are: the
-// relay sees neither the screen nor what is typed.  An order's mouse and keyboard come first
-// (where the owner lets the main machine: Config::no_control), and a frame after them comes
-// at once.  They are used once: only by the run of the view the order names (an order read
-// again after a restart names one that is gone), each step while the view is held (none after
-// its stop), and a button the view holds down is let go at its end.  Pictures of the screen
-// switched off here end the view.  Every view is noted in the worker's log: when it starts and
-// ends, and whether the mouse and keyboard were refused.
+// thread takes a picture of the screen every 100 ms while something happens (pace(), from one
+// look to the next: every 400 ms when nothing has for a while; slower where a system program
+// takes each picture) -- of all screens, or the one the order names -- compares it tile by
+// tile with the last one it sent, and sends a LiveFrame to the main machine's live channel
+// when something changed: LIVE_AHEAD frames at most beyond the last one the main machine said
+// it has, and for LIVE_SECS after its last order.  The tiles the last frame did not have
+// travel in the frame's message, sealed with it (the order says "inline"; a main machine
+// before 0.1.13 does not, and gets them at the relay as blobs of the fleet's data key, sealed
+// as a job's files are): the relay sees neither the screen nor what is typed, and keeps no
+// file of each tile -- which made a frame wait for the relay's disk.  An order's mouse and
+// keyboard come first (where the owner lets the main machine: Config::no_control), and a frame
+// after them comes at once.  They are used once: only by the run of the view the order names
+// (an order read again after a restart names one that is gone), each step while the view is
+// held (none after its stop), and a button the view holds down is let go at its end.
+// Pictures of the screen switched off here end the view.  Every view is noted in the worker's
+// log: when it starts and ends, and whether the mouse and keyboard were refused.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -25,7 +28,7 @@ use alloc::vec::Vec;
 use bb_core::client::pack_add;
 use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
-use bb_core::proto::{self, Input, LiveFrame, LIVE_AHEAD, LIVE_SECS};
+use bb_core::proto::{self, Input, LiveFrame, LiveScreen, LIVE_AHEAD, LIVE_MSG_MAX, LIVE_SECS};
 use bb_core::util::{now, tick_ms};
 use bb_exec::input::Act;
 use bb_exec::screen::{self, Grab};
@@ -73,6 +76,10 @@ pub struct View {
     /// buttons an earlier view left held whose release did not go out: tried again before
     /// anything else (kept from view to view and thread to thread)
     pub stuck: Stuck,
+    /// the main machine takes the tiles in the messages (proto::live_message), not at the relay
+    pub inline: bool,
+    /// the screen it wants to see: 0 all, n the n-th of LiveFrame::screens
+    pub screen: u32,
 }
 
 /// mouse buttons (bit 0 left, 1 right, 2 middle) at a place, in pixels of a picture of `pic`
@@ -118,6 +125,8 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
     }
     view.seen = view.seen.max(j::u64_of(v, "seen"));
     view.until = tick_ms() + LIVE_SECS * 1000;
+    view.inline = v.get("inline").and_then(Value::as_bool) == Some(true);
+    view.screen = j::u64_of(v, "screen").min(64) as u32;
     // (the mouse and keyboard of an order are used once: by the run of the view whose frame
     // the main machine answered -- not by a new one that reads the order again)
     if j::u64_of(v, "run") == view.run {
@@ -160,6 +169,12 @@ struct Sent {
     held: u8,
     at: (f64, f64),
     pic: (u32, u32),
+    /// the screens of the last frame, and the one it showed
+    screens: Vec<LiveScreen>,
+    shown: u32,
+    /// the screen is not looked at again before then (tick_ms), unless the mouse and keyboard
+    /// were used
+    next_at: u64,
 }
 
 fn run(w: &Arc<Worker>) {
@@ -181,7 +196,7 @@ fn run(w: &Arc<Worker>) {
     let mut served = false;
     loop {
         // what the view asks for now
-        let (session, events, seen, run) = {
+        let (session, events, seen, run, inline, screen) = {
             let mut v = w.live.lock();
             // (releases that did not go out before: tried again first)
             retry_stuck(&mut v);
@@ -218,7 +233,7 @@ fn run(w: &Arc<Worker>) {
                 break;
             }
             retry_until = 0;
-            (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run)
+            (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run, v.inline, v.screen)
         };
         if session != s.session {
             if !s.session.is_empty() {
@@ -271,7 +286,7 @@ fn run(w: &Arc<Worker>) {
                 let pic = s.last.as_ref().map(|g| (g.width, g.height));
                 let pic = match pic {
                     Some(p) => Ok(p),
-                    None => screen::grab(&scratch).map(|g| (g.width, g.height)),
+                    None => screen::grab_screen(&scratch, screen).map(|g| (g.0.width, g.0.height)),
                 };
                 match pic.and_then(|p| bb_exec::input::acts(&events, p).and_then(|acts| deliver(w, &session, &mut s, &acts, p))) {
                     Ok(()) => s.input_error.clear(),
@@ -286,12 +301,19 @@ fn run(w: &Arc<Worker>) {
                 plat::sleep_ms(SETTLE_MS);
             }
         }
-        // a frame, if the main machine keeps up and something is to be seen
+        // a frame, if the main machine keeps up and something is to be seen -- the screen is
+        // looked at every `pace` ms from one look to the next (what a look takes is part of it),
+        // at once after the mouse and keyboard
         let pace = pace(tick_ms() - s.busy_at < IDLE_AFTER);
+        if s.n < seen + LIVE_AHEAD && !s.owed && tick_ms() < s.next_at {
+            wait(w, s.next_at - tick_ms());
+            continue;
+        }
         if s.n < seen + LIVE_AHEAD {
-            match frame(w, &relay, &scratch, &mut s, &session, run) {
-                Ok(Some(f)) => match relay.ch_append(&channel, &crypt::seal(&w.pair, &aad, j::text(&f.to_json()).as_bytes())) {
-                    Ok(_) => {
+            s.next_at = tick_ms() + pace;
+            match frame(w, &relay, &scratch, &mut s, &session, run, inline, screen) {
+                Ok(Some((f, packs))) => match send(w, &relay, &channel, &aad, &f, &packs) {
+                    Ok(()) => {
                         s.n = f.n;
                         s.owed = false;
                         s.input_error.clear();
@@ -299,8 +321,12 @@ fn run(w: &Arc<Worker>) {
                     Err(e) => {
                         plat::log_warn("worker", &format!("the live view of the screen did not reach the relay: {}", e));
                         // (the picture is the last one now, but the main machine has not got
-                        // it: a frame is still due when the screen stays as it is)
+                        // it: a frame is still due when the screen stays as it is -- with every
+                        // tile anew where they travel in the messages, which did not arrive)
                         s.owed = true;
+                        if inline {
+                            s.last = None;
+                        }
                         wait(w, 1000);
                         continue;
                     }
@@ -321,8 +347,26 @@ fn run(w: &Arc<Worker>) {
                 }
             }
         }
-        wait(w, pace);
+        // until the next look -- or the main machine's answer, when the frames wait for one (it
+        // wakes this)
+        wait(w, if s.n < seen + LIVE_AHEAD { s.next_at.saturating_sub(tick_ms()).clamp(10, pace) } else { pace });
     }
+}
+
+/// Send a frame: the tiles that travel in the messages and do not fit into the frame's go
+/// before it, in parts (LiveFrame::part).
+fn send(w: &Worker, relay: &bb_core::client::Relay, channel: &str, aad: &[u8], f: &LiveFrame, packs: &[Vec<u8>]) -> Result<(), String> {
+    let seal = |m: &[u8]| crypt::seal(&w.pair, aad, m);
+    if let Some((last, before)) = packs.split_last() {
+        for p in before {
+            let part = LiveFrame { session: f.session.clone(), n: f.n, time: f.time, run: f.run, part: true, ..LiveFrame::default() };
+            relay.ch_append(channel, &seal(&proto::live_message(&part, p))).map_err(|e| format!("{}", e))?;
+        }
+        relay.ch_append(channel, &seal(&proto::live_message(f, last))).map_err(|e| format!("{}", e))?;
+    } else {
+        relay.ch_append(channel, &seal(&proto::live_message(f, &[]))).map_err(|e| format!("{}", e))?;
+    }
+    Ok(())
 }
 
 /// Do the steps of the mouse and keyboard one by one, each while the view is held: once the
@@ -412,12 +456,20 @@ fn ended(s: &Sent) {
     plat::log_info("worker", &format!("the live view of this screen ended ({} pictures, {} uses of the mouse and keyboard)", s.n, s.inputs));
 }
 
-/// Look at the screen -> the frame to send when it changed (or one is owed), None when it did
-/// not; the tiles that changed are at the relay then.
-fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent, session: &str, run: u64) -> Result<Option<LiveFrame>, String> {
-    let g = screen::grab(scratch)?;
+/// a frame and the packs of tiles that go with it
+type Framed = (LiveFrame, Vec<Vec<u8>>);
+
+/// Look at the screen (`screen`: all of them, or the n-th) -> the frame to send when it changed
+/// (or one is owed), None when it did not.  The tiles that changed are at the relay then -- or,
+/// `inline`, in the packs that go with the frame (proto::live_message; the last one in the
+/// frame's message, the others in parts before it): each tile the last frame did not have.
+#[allow(clippy::too_many_arguments)]
+fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent, session: &str, run: u64, inline: bool, screen: u32) -> Result<Option<Framed>, String> {
+    let (g, screens, shown) = screen::grab_screen(scratch, screen)?;
     let (gx, gy) = (g.width.div_ceil(proto::LIVE_TILE), g.height.div_ceil(proto::LIVE_TILE));
     let same_size = s.last.as_ref().is_some_and(|l| l.width == g.width && l.height == g.height);
+    // (what the main machine has: the tiles of the last frame)
+    let had: BTreeSet<[u8; 32]> = if same_size { s.tiles.iter().copied().collect() } else { BTreeSet::new() };
     if !same_size {
         s.tiles = alloc::vec![[0u8; 32]; (gx * gy) as usize];
     }
@@ -425,6 +477,10 @@ fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent
     let mut pack: Vec<u8> = Vec::new();
     // (taken as the relay's only once it has them)
     let mut packed: Vec<[u8; 32]> = Vec::new();
+    let mut packs: Vec<Vec<u8>> = Vec::new();
+    // (what a message holds of tiles: the rest of it is the frame's own text, 64 hex digits a
+    // tile and a little more -- a screen of many tiles leaves less room)
+    let room = LIVE_MSG_MAX.saturating_sub((gx * gy) as usize * 64 + 8192).max(256 << 10);
     for ty in 0..gy {
         for tx in 0..gx {
             if same_size && s.last.as_ref().is_some_and(|l| screen::tile_same(l, &g, tx, ty)) {
@@ -434,7 +490,15 @@ fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent
             let plain = screen::tile_encode(&g, tx, ty);
             let id = w.data.id(&plain);
             s.tiles[(ty * gx + tx) as usize] = id;
-            if !s.uploaded.contains(&id) && !packed.contains(&id) {
+            if inline {
+                if !had.contains(&id) && !packed.contains(&id) {
+                    if !pack.is_empty() && pack.len() + 36 + plain.len() > room {
+                        packs.push(core::mem::take(&mut pack));
+                    }
+                    pack_add(&mut pack, &id, &plain);
+                    packed.push(id);
+                }
+            } else if !s.uploaded.contains(&id) && !packed.contains(&id) {
                 pack_add(&mut pack, &id, &w.data.seal(&id, &plain));
                 packed.push(id);
                 if pack.len() >= PACK_MAX {
@@ -445,19 +509,40 @@ fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent
             }
         }
     }
-    if !pack.is_empty() {
+    if inline {
+        if !pack.is_empty() {
+            packs.push(pack);
+        }
+    } else if !pack.is_empty() {
         relay.blobs_put(&pack).map_err(|e| format!("{}", e))?;
         s.uploaded.extend(packed.drain(..));
     }
     if changed {
         s.busy_at = tick_ms();
     }
-    let due = changed || s.owed;
+    // (another screen shown, or the screens changed: a frame says so, whatever the pixels)
+    let moved = shown != s.shown || screens != s.screens;
+    let due = changed || s.owed || moved;
     s.last = Some(g);
+    (s.shown, s.screens) = (shown, screens);
     if !due {
         return Ok(None);
     }
     let last = s.last.as_ref().map_or((0, 0), |g| (g.width, g.height));
     let tiles: String = s.tiles.iter().map(|id| crypto::hex(id)).collect();
-    Ok(Some(LiveFrame { session: String::from(session), n: s.n + 1, time: now(), width: last.0, height: last.1, tiles, inputs: s.inputs, input_error: s.input_error.clone(), error: String::new(), run }))
+    let f = LiveFrame {
+        session: String::from(session),
+        n: s.n + 1,
+        time: now(),
+        width: last.0,
+        height: last.1,
+        tiles,
+        inputs: s.inputs,
+        input_error: s.input_error.clone(),
+        run,
+        screens: s.screens.clone(),
+        screen: s.shown,
+        ..LiveFrame::default()
+    };
+    Ok(Some((f, packs)))
 }

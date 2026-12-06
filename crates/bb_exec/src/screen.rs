@@ -2,16 +2,18 @@
 //
 //   capture(path) -> (width, height)   take it, write it to `path`
 //   png_size(bytes) -> (width, height) what a PNG file says of itself
-//   grab(scratch) -> Grab              take it into memory (the live view)
+//   grab(scratch) -> Grab              take it into memory, with the screens it shows
+//   grab_screen(scratch, n)            the live view's: all screens, or the n-th of them (the
+//                                      mouse and keyboard go there then: crop())
 //   png(w, h, pixels)                  pixels as a PNG file
 //   tile_encode / tile_decode          a tile of the live view (proto::LiveFrame) and back
 //
 //   Windows  GDI (sys::screen): all screens together, in their own pixels whatever the
 //            scaling; written here as PNG (RGB, the "sub" filter, zlib).  A worker that runs as
 //            a system service has no screen.
-//   macOS    screencapture.  The program needs the right "Screen Recording" (System Settings,
-//            Privacy & Security): without it the system shows the desktop's background only,
-//            and asks whoever sits there once.
+//   macOS    screencapture: the main display (-D n: the n-th one).  The program needs the right
+//            "Screen Recording" (System Settings, Privacy & Security): without it the system
+//            shows the desktop's background only, and asks whoever sits there once.
 //   Linux    what the desktop has itself (desk/): GNOME's remote desktop on Wayland, KWin's
 //            ScreenShot2 on KDE, the X protocol on X11 desktops -- on the display this program
 //            was started in (DISPLAY, WAYLAND_DISPLAY: the app in the background has it, a
@@ -24,7 +26,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use bb_core::proto::LIVE_TILE;
+use bb_core::proto::{LiveScreen, LIVE_TILE};
 
 /// the first bytes of every PNG file
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -199,6 +201,101 @@ pub struct Grab {
     pub width: u32,
     pub height: u32,
     pub px: Vec<u8>,
+    /// the screens (monitors) it shows, in its pixels, where the system tells them (none: one,
+    /// or not known)
+    pub screens: Vec<LiveScreen>,
+}
+
+/// Where the live view's picture lies in the picture of all screens: its corner there and that
+/// picture's size -- the mouse and keyboard's places are mapped through it (input.rs).  None:
+/// the live view shows all of them.  (macOS: the display it shows instead, sys.rs.)
+static CROP: plat::sync::Mutex<Option<(i32, i32, u32, u32)>> = plat::sync::Mutex::new(None);
+
+/// where the live view's picture lies in the picture of all screens (CROP)
+pub fn crop() -> Option<(i32, i32, u32, u32)> {
+    *CROP.lock()
+}
+
+/// The live view's picture: of all screens (`screen` 0), or of the n-th of them -> the
+/// picture, the machine's screens (none where it has one, or does not tell), and the one the
+/// picture shows (0: all; a screen that is not there shows all, on macOS the main display).
+/// The mouse and keyboard go to the screen shown from then on.
+pub fn grab_screen(scratch: &str, screen: u32) -> Result<(Grab, Vec<LiveScreen>, u32), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let displays = crate::sys::displays();
+        if displays.len() > 1 {
+            // (screencapture takes one display a picture: the main one stands for all of them)
+            let n = if (1..=displays.len() as u32).contains(&screen) { screen } else { 1 };
+            let g = take_display(scratch, n)?;
+            crate::sys::show_display(displays[n as usize - 1].0);
+            return Ok((g, displays.into_iter().map(|d| d.1).collect(), n));
+        }
+        crate::sys::show_display(0);
+    }
+    let mut g = grab(scratch)?;
+    // (counted from left to right, as they stand)
+    let mut screens = core::mem::take(&mut g.screens);
+    screens.sort_by_key(|s| (s.x, s.y));
+    if screens.len() < 2 {
+        *CROP.lock() = None;
+        return Ok((g, Vec::new(), 0));
+    }
+    let Some(s) = screen.checked_sub(1).and_then(|i| screens.get(i as usize)) else {
+        *CROP.lock() = None;
+        return Ok((g, screens, 0));
+    };
+    // (the screen as far as it lies in the picture)
+    let x0 = s.x.clamp(0, g.width as i32) as u32;
+    let y0 = s.y.clamp(0, g.height as i32) as u32;
+    let x1 = (s.x as i64 + s.width as i64).clamp(0, g.width as i64) as u32;
+    let y1 = (s.y as i64 + s.height as i64).clamp(0, g.height as i64) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        *CROP.lock() = None;
+        return Ok((g, screens, 0));
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for r in y0..y1 {
+        let at = ((r * g.width + x0) * 4) as usize;
+        px.extend_from_slice(&g.px[at..at + (w * 4) as usize]);
+    }
+    *CROP.lock() = Some((x0 as i32, y0 as i32, g.width, g.height));
+    Ok((Grab { width: w, height: h, px, screens: Vec::new() }, screens, screen))
+}
+
+/// one display of several (macOS): screencapture -D, 1 the main one
+#[cfg(target_os = "macos")]
+fn take_display(scratch: &str, n: u32) -> Result<Grab, String> {
+    plat::delete(scratch);
+    let d = format!("-D{}", n);
+    match crate::tools::run_brief("/usr/sbin/screencapture", &["-x", &d, "-t", "png", scratch], 30_000) {
+        Some((0, _)) if plat::file_exists(scratch) == 1 => {}
+        Some((_, out)) => {
+            return Err(format!(
+                "screencapture took no picture of display {}{}{} -- the worker needs the right \"Screen Recording\" (System Settings, Privacy & Security)",
+                n,
+                if out.trim().is_empty() { "" } else { ": " },
+                out.trim()
+            ))
+        }
+        None => return Err(String::from("screencapture did not answer")),
+    }
+    let bytes = plat::read_file(scratch);
+    plat::delete(scratch);
+    decode(&bytes.ok_or("the picture was not written")?)
+}
+
+/// a PNG file the system's tool wrote -> its pixels
+#[cfg(not(windows))]
+fn decode(bytes: &[u8]) -> Result<Grab, String> {
+    let sf: gfx::Surface = img_png::decode_pargb(bytes).filter(|s| s.w > 0 && s.h > 0).ok_or("the picture of the screen cannot be read")?;
+    let (w, h, stride) = (sf.w as usize, sf.h as usize, sf.stride as usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for row in sf.px.chunks(stride).take(h) {
+        px.extend_from_slice(&row[..w * 4]);
+    }
+    Ok(Grab { width: w as u32, height: h as u32, px, screens: Vec::new() })
 }
 
 /// Take a picture of the screen into memory.  `scratch`: a file the system's tool writes
@@ -208,7 +305,7 @@ pub fn grab(scratch: &str) -> Result<Grab, String> {
     {
         let _ = scratch;
         let (width, height, px) = crate::sys::screen()?;
-        Ok(Grab { width, height, px })
+        Ok(Grab { width, height, px, screens: crate::sys::screens() })
     }
     #[cfg(target_os = "linux")]
     if let Some(g) = crate::desk::grab() {
@@ -219,14 +316,7 @@ pub fn grab(scratch: &str) -> Result<Grab, String> {
         take(scratch)?;
         let bytes = plat::read_file(scratch);
         plat::delete(scratch);
-        let bytes = bytes.ok_or("the picture was not written")?;
-        let sf: gfx::Surface = img_png::decode_pargb(&bytes).filter(|s| s.w > 0 && s.h > 0).ok_or("the picture of the screen cannot be read")?;
-        let (w, h, stride) = (sf.w as usize, sf.h as usize, sf.stride as usize);
-        let mut px = Vec::with_capacity(w * h * 4);
-        for row in sf.px.chunks(stride).take(h) {
-            px.extend_from_slice(&row[..w * 4]);
-        }
-        Ok(Grab { width: w as u32, height: h as u32, px })
+        decode(&bytes.ok_or("the picture was not written")?)
     }
 }
 

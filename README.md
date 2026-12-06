@@ -479,13 +479,18 @@ machine before 0.1.10 takes none.
 ### Remote control
 
 When a picture is not enough -- a dialog wants an answer, a window has to be scrolled --
-**Remote control** in a machine's card opens its screen live in a window of its own: a
-click, the wheel and the keyboard go to that machine, and the top of the window says what
-went last. Ctrl + wheel zooms here without reaching the machine, **Whole** and **100 %**
-switch between the whole screen and its own pixels. Closing the window ends the view (and a
-machine whose main machine went quiet ends it by itself after 20 seconds).
+**Remote control** in a machine's card opens its screen live in a window of its own, about
+ten pictures a second while something moves there: a click, the wheel and the keyboard go
+to that machine, and the top of the window says what went last. Below it, a line for text:
+type a command there and **Enter** sends it as a whole, with Enter after it (**with Enter**)
+-- `sudo apt update` in a terminal on a server -- and buttons for Enter, Tab, Esc, the
+arrows up and down, Ctrl+C and Alt+Tab. A machine with several screens shows **All** and a
+button for each (macOS: one display at a time; GNOME: its main monitor only). Ctrl + wheel
+zooms here without reaching the machine, **Whole** and **100 %** switch between the whole
+screen and its own pixels. Closing the window ends the view (and a machine whose main
+machine went quiet ends it by itself after 20 seconds).
 
-![The remote control window: the screen of the machine "laptop" live, above it what went there last and the buttons for the whole screen and 100 %](docs/img/machine-remote.png)
+![The remote control window: the screen of the machine "laptop" live, above it what went there last, the buttons for its two screens, the whole screen and 100 %, and the line for text with the keys of a terminal](docs/img/machine-remote.png)
 
 ```sh
 bb input tower click 640 400                  # a click there -- the pixels of bb screenshot's picture
@@ -504,7 +509,7 @@ remote control either.
 
 | | Mouse and keyboard |
 | --- | --- |
-| Windows | as if the person who is logged in used them; not in windows of programs run as administrator, not on the lock screen or in a "User Account Control" question (Windows lets no ordinary program reach them); a worker that runs as a service has no screen |
+| Windows | as if the person who is logged in used them; not in windows of programs run as administrator, not on the lock screen or in a "User Account Control" question (Windows lets no ordinary program reach them). While such a window is in front -- the Task Manager, an administrator's terminal -- Windows lets no click past it either: a click on another window brings that one to the front first where Windows allows it, and otherwise the window says which one is in the way (close it at the machine, or run the worker as administrator); a worker that runs as a service has no screen |
 | macOS | the worker needs the right "Accessibility" besides "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
 | Linux | as the pictures, with nothing to install: GNOME's remote desktop, KWin's input for programs (Plasma 5.27 and later), XTEST on X11. On GNOME and KDE text is typed with the keyboard layout in use: a character it has not is refused before anything is typed (GNOME leaves out one that only another of its layouts has; KDE also refuses a letter while KWin does not say whether Caps Lock is on); X11 types any character, in the first two layouts. Other Wayland compositors, and GNOME or KDE when they give no session: `ydotool` with its `ydotoold` running (1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner) |
 
@@ -777,7 +782,9 @@ too much is ended on both systems), tasks at once in separate slots, worker choi
   is the better choice for now.
 - The remote control has been used on Windows. On Linux the CI tries it against GNOME, KDE
   and X11 desktops that run without a screen (with a window that tells what reached it); on
-  macOS it is built the same way. Neither has been tried on a real desktop yet.
+  macOS it is built the same way. Neither has been tried on a real desktop yet. The choice of
+  a screen has been tried with a made-up picture of two only, and a click past a window of a
+  program run as administrator on Windows has not been tried at all.
 - Releases have programs for Linux and Windows on x86-64 and for macOS on Apple silicon. Other
   systems (a Raspberry Pi, an Intel Mac) build from the source.
 
