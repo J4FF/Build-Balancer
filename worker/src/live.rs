@@ -295,7 +295,7 @@ fn run(w: &Arc<Worker>) {
                     Some(_) => Ok(()),
                     None => screen::grab_screen(&scratch, screen).map(|shown| noted(&mut s, &shown)),
                 };
-                match pictured.and_then(|()| take_steps(w, &session, &mut s, &events)) {
+                match pictured.and_then(|()| take_steps(w, &session, &mut s, &events, inline)) {
                     Ok(()) => s.input_error.clear(),
                     Err(e) => {
                         if !s.said_failed {
@@ -379,12 +379,20 @@ fn send(w: &Worker, relay: &bb_core::client::Relay, channel: &str, aad: &[u8], f
 /// The mouse and keyboard of an order, each mapped with the picture it was made on (the last
 /// one of its screen this view showed): a click on the picture of one screen lands there, also
 /// when the picture of another one came meanwhile.  A place on a picture this view did not
-/// show (of a screen that is gone) is passed over; a release goes where the pointer is then.
-fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input]) -> Result<(), String> {
+/// show (of a screen that is gone, or before the screens changed) is passed over; a release
+/// goes where the pointer is then.  `told`: the main machine names the screen of each step (it
+/// asked for the tiles inline, from 0.1.13 on) -- one before names none, and its steps are
+/// mapped with the picture shown last.
+fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input], told: bool) -> Result<(), String> {
     for e in events {
         let pointer = !matches!(e.kind.as_str(), "key" | "text");
-        // (a main machine before 0.1.13 tells no screen, 0: the picture shown last)
-        let made_on = s.pictures.iter().find(|p| p.0 == e.screen).or_else(|| s.pictures.last().filter(|_| e.screen == 0));
+        let made_on = if !pointer {
+            None
+        } else if told {
+            s.pictures.iter().find(|p| p.0 == e.screen)
+        } else {
+            s.pictures.last()
+        };
         let (pic, place) = match made_on {
             Some(p) => (p.1, p.2),
             None if pointer && e.kind != "up" => continue,
@@ -425,7 +433,7 @@ fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32
         }
         bb_exec::input::deliver(core::slice::from_ref(a), pic, place)?;
         drop(v);
-        (s.pic, s.place) = (pic, place);
+        // (where the pointer is: a key or text leaves it, and the picture its place is in)
         match a {
             Act::Button { x, y, button, down, .. } => {
                 let bit = 1u8 << (*button).min(2);
@@ -434,9 +442,9 @@ fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32
                 } else {
                     s.held &= !bit;
                 }
-                s.at = (*x, *y);
+                (s.at, s.pic, s.place) = ((*x, *y), pic, place);
             }
-            Act::Move { x, y } | Act::Wheel { x, y, .. } => s.at = (*x, *y),
+            Act::Move { x, y } | Act::Wheel { x, y, .. } => (s.at, s.pic, s.place) = ((*x, *y), pic, place),
             Act::Key { .. } | Act::Text(_) => {}
         }
     }
