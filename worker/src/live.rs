@@ -173,11 +173,15 @@ struct Sent {
     at: (f64, f64),
     pic: (u32, u32),
     place: Place,
-    /// the screens of the last frame, and the one it showed
+    /// the screens of the last picture, the one it showed, and their layout (LiveFrame::layout:
+    /// it counts up whenever they change) -- that of the last frame, too
     screens: Vec<LiveScreen>,
     shown: u32,
-    /// the last picture of each screen this view showed: its size and where it lies -- a place
-    /// of the mouse is mapped with the picture it was made on, also while another one comes
+    layout: u32,
+    sent_layout: u32,
+    /// the last picture of each screen this view showed in this layout: its size and where it
+    /// lies -- a place of the mouse is mapped with the picture it was made on, also while
+    /// another one comes
     pictures: Vec<(u32, (u32, u32), Place)>,
     /// the screen is not looked at again before then (tick_ms), unless the mouse and keyboard
     /// were used
@@ -389,7 +393,7 @@ fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input], told: b
         let made_on = if !pointer {
             None
         } else if told {
-            s.pictures.iter().find(|p| p.0 == e.screen)
+            s.pictures.iter().find(|p| p.0 == e.screen).filter(|_| e.layout == s.layout)
         } else {
             s.pictures.last()
         };
@@ -404,10 +408,13 @@ fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input], told: b
     Ok(())
 }
 
-/// a picture of the live view taken: what it shows, for the places made on it
+/// a picture of the live view taken: what it shows, for the places made on it -- where the
+/// screens changed, in a layout of its own, and those of the one before are gone
 fn noted(s: &mut Sent, shown: &Shown) {
     if shown.screens != s.screens {
         s.pictures.clear();
+        s.screens = shown.screens.clone();
+        s.layout = s.layout.wrapping_add(1);
     }
     s.pictures.retain(|p| p.0 != shown.screen);
     s.pictures.push((shown.screen, (shown.grab.width, shown.grab.height), shown.place));
@@ -511,7 +518,7 @@ type Framed = (LiveFrame, Vec<Vec<u8>>);
 fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent, session: &str, run: u64, inline: bool, screen: u32) -> Result<Option<Framed>, String> {
     let shown = screen::grab_screen(scratch, screen)?;
     noted(s, &shown);
-    let Shown { grab: g, screens, screen: shown, .. } = shown;
+    let Shown { grab: g, screen: shown, .. } = shown;
     let (gx, gy) = (g.width.div_ceil(proto::LIVE_TILE), g.height.div_ceil(proto::LIVE_TILE));
     let same_size = s.last.as_ref().is_some_and(|l| l.width == g.width && l.height == g.height);
     // (what the main machine has: the tiles of the last frame)
@@ -567,10 +574,10 @@ fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent
         s.busy_at = tick_ms();
     }
     // (another screen shown, or the screens changed: a frame says so, whatever the pixels)
-    let moved = shown != s.shown || screens != s.screens;
+    let moved = shown != s.shown || s.layout != s.sent_layout;
     let due = changed || s.owed || moved;
     s.last = Some(g);
-    (s.shown, s.screens) = (shown, screens);
+    (s.shown, s.sent_layout) = (shown, s.layout);
     if !due {
         return Ok(None);
     }
@@ -588,6 +595,7 @@ fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent
         run,
         screens: s.screens.clone(),
         screen: s.shown,
+        layout: s.layout,
         ..LiveFrame::default()
     };
     Ok(Some((f, packs)))

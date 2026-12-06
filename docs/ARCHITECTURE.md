@@ -532,8 +532,11 @@ dropped fails with a message that says so, and sending the project again repairs
   corner and the full picture's size, on macOS its display), and each step names the screen
   of the picture it was made on (`Input::screen`): the worker maps it with the last picture
   of that screen it showed, so a click made just before another screen came still lands
-  where it was aimed. A pointer step on a picture the view never showed (or showed before the
-  screens changed) is passed over; a held button is let go where it was pressed. A main
+  where it was aimed. A pointer step on a picture the view never showed, or showed before the
+  screens changed, is passed over: every frame names the layout of the screens it was taken
+  with (`LiveFrame::layout`, counted up in the view whenever they change), and every step the
+  layout of its picture. A release still goes, where the pointer is, and a held button is let
+  go where it was pressed. A main
   machine before 0.1.13 (no `inline` in its order) names no screen: its steps go with the
   picture shown last. Every
   frame names its view's `run`, a random number the worker draws when the view starts, and

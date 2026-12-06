@@ -661,10 +661,11 @@ fn take_input(ui: &mut Ui, r: &mut Remote, sf: &gfx::Surface, area: [i32; 4], ev
     let px = (r.view.cx + (x as f64 + 0.5 - area[2] as f64 * 0.5) / z) as i32;
     let py = (r.view.cy + (y as f64 + 0.5 - area[3] as f64 * 0.5) / z) as i32;
     let inside = (0..w).contains(&px) && (0..h).contains(&py);
-    // (the screen the picture shows: the worker maps the place with that picture, also when it
-    // shows another one by then)
-    let screen = r.frame.screen;
-    let at = |kind: &str| Input { kind: String::from(kind), x: px.clamp(0, w - 1), y: py.clamp(0, h - 1), w: w as u32, h: h as u32, screen, ..Input::default() };
+    // (the screen the picture shows, and the layout of the screens it was taken with: the worker
+    // maps the place with that picture, also when it shows another one by then -- or passes it
+    // over when the screens changed meanwhile)
+    let (screen, layout) = (r.frame.screen, r.frame.layout);
+    let at = |kind: &str| Input { kind: String::from(kind), x: px.clamp(0, w - 1), y: py.clamp(0, h - 1), w: w as u32, h: h as u32, screen, layout, ..Input::default() };
     // (the window's clock: a script's virtual one in a test)
     let t_now = ui.now() as u64;
     for (bit, button, name) in [(1u32 << BTN_LEFT, "left", t("Klick")), (1 << BTN_RIGHT, "right", t("Rechtsklick")), (1 << BTN_MIDDLE, "middle", t("Mittelklick"))] {

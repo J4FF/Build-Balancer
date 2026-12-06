@@ -465,6 +465,9 @@ record! {
         /// the screen whose picture the place is in (LiveFrame::screen; 0: all of them, as a
         /// main machine before 0.1.13 has it): the worker maps it with that picture
         pub screen: u32,
+        /// the screens' layout that picture was taken with (LiveFrame::layout): a place on a
+        /// picture of another one is passed over (a release goes where the pointer is)
+        pub layout: u32,
     }
 }
 
@@ -532,6 +535,9 @@ record! {
         pub screens: Vec<LiveScreen>,
         /// the screen the picture shows: 0 all of them, n the n-th of `screens`
         pub screen: u32,
+        /// the layout of `screens` the picture was taken with: it counts up in the view
+        /// whenever they change (Input::layout)
+        pub layout: u32,
     }
 }
 
