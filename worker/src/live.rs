@@ -383,10 +383,11 @@ fn send(w: &Worker, relay: &bb_core::client::Relay, channel: &str, aad: &[u8], f
 /// The mouse and keyboard of an order, each mapped with the picture it was made on (the last
 /// one of its screen this view showed): a click on the picture of one screen lands there, also
 /// when the picture of another one came meanwhile.  A place on a picture this view did not
-/// show (of a screen that is gone, or before the screens changed) is passed over; a release
-/// goes where the pointer is then.  `told`: the main machine names the screen of each step (it
-/// asked for the tiles inline, from 0.1.13 on) -- one before names none, and its steps are
-/// mapped with the picture shown last.
+/// show (of a screen that is gone, or before the screens changed) is passed over -- a release
+/// there lets go of a button this view holds where the pointer is, not at that place (a drag
+/// ends where it went, not on another screen).  `told`: the main machine names the screen of
+/// each step (it asked for the tiles inline, from 0.1.13 on) -- one before names none, and its
+/// steps are mapped with the picture shown last.
 fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input], told: bool) -> Result<(), String> {
     for e in events {
         let pointer = !matches!(e.kind.as_str(), "key" | "text");
@@ -402,7 +403,16 @@ fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input], told: b
             None if pointer && e.kind != "up" => continue,
             None => (s.pic, s.place),
         };
-        let acts = bb_exec::input::acts(core::slice::from_ref(e), pic)?;
+        let mut acts = bb_exec::input::acts(core::slice::from_ref(e), pic)?;
+        if pointer && made_on.is_none() {
+            let held = s.held;
+            acts.retain(|a| matches!(a, Act::Button { button, down: false, .. } if held & (1u8 << (*button).min(2)) != 0));
+            for a in &mut acts {
+                if let Act::Button { x, y, .. } = a {
+                    (*x, *y) = s.at;
+                }
+            }
+        }
         deliver(w, session, s, &acts, pic, place)?;
     }
     Ok(())

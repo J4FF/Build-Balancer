@@ -6,10 +6,11 @@
 //   Gnome::open() -> Gnome      RemoteDesktop.CreateSession; ScreenCast.CreateSession tied to
 //                               it (remote-desktop-session-id), RecordMonitor("" = the primary
 //                               one, cursor-mode 1: the pointer in the picture); Start; the
-//                               session's keyboard made at once (VoidSymbol, which types
-//                               nothing: on a machine without a keyboard of its own the programs
-//                               get one only then, and bind it a moment later -- a key that came
-//                               before would be lost); the stream's PipeWireStreamAdded names
+//                               session's keyboard and pointer made at once (VoidSymbol, which
+//                               types nothing, and a move by nothing: on a machine without its
+//                               own the programs get them only then, and bind them a moment
+//                               later -- a key or a click that came before would be lost, as
+//                               the CI's window saw); the stream's PipeWireStreamAdded names
 //                               the node pw.rs takes
 //   Gnome::grab()               the newest picture of that stream
 //   Gnome::input(acts)          NotifyPointerMotionAbsolute (the stream's pixels),
@@ -102,12 +103,13 @@ impl Gnome {
         if let Err(e) = bus.call(RD, &session, RD_SESSION, "Start", &[], &[]) {
             return Err(if closed_within(&mut bus, &mutter, &session, CLOSED_MS) { String::from(STOPPED) } else { format!("GNOME's remote desktop did not start: {}", e) });
         }
-        // (the keyboard now, while the picture's stream comes: no layout has VoidSymbol, so
-        // Mutter types nothing for it -- it notes that it found no key -- and a key mapped to
-        // it is let go of again)
+        // (the keyboard and the pointer now, while the picture's stream comes: no layout has
+        // VoidSymbol, so Mutter types nothing for it -- it notes that it found no key -- and a
+        // key mapped to it is let go of again; a move by nothing moves nothing)
         for down in [true, false] {
             let _ = bus.call(RD, &session, RD_SESSION, "NotifyKeyboardKeysym", &[V::U(VOID_SYMBOL), V::B(down)], &[]);
         }
+        let _ = bus.call(RD, &session, RD_SESSION, "NotifyPointerMotionRelative", &[V::D(0.0), V::D(0.0)], &[]);
         let end = bb_core::util::tick_ms() + 5_000;
         let node = loop {
             let left = end.saturating_sub(bb_core::util::tick_ms());
