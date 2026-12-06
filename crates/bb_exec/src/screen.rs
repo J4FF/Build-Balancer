@@ -3,8 +3,9 @@
 //   capture(path) -> (width, height)   take it, write it to `path`
 //   png_size(bytes) -> (width, height) what a PNG file says of itself
 //   grab(scratch) -> Grab              take it into memory, with the screens it shows
-//   grab_screen(scratch, n)            the live view's: all screens, or the n-th of them (the
-//                                      mouse and keyboard go there then: crop())
+//   grab_screen(scratch, n) -> Shown   the live view's: all screens, or the n-th of them, and
+//                                      where it lies (Place: the mouse's places in it map
+//                                      through it)
 //   png(w, h, pixels)                  pixels as a PNG file
 //   tile_encode / tile_decode          a tile of the live view (proto::LiveFrame) and back
 //
@@ -206,44 +207,51 @@ pub struct Grab {
     pub screens: Vec<LiveScreen>,
 }
 
-/// Where the live view's picture lies in the picture of all screens: its corner there and that
-/// picture's size -- the mouse and keyboard's places are mapped through it (input.rs).  None:
-/// the live view shows all of them.  (macOS: the display it shows instead, sys.rs.)
-static CROP: plat::sync::Mutex<Option<(i32, i32, u32, u32)>> = plat::sync::Mutex::new(None);
-
-/// where the live view's picture lies in the picture of all screens (CROP)
-pub fn crop() -> Option<(i32, i32, u32, u32)> {
-    *CROP.lock()
+/// Where a picture of the live view lies: its corner in the picture of all screens and that
+/// picture's size (`full` (0, 0): it is that picture itself), on macOS the display it shows (0:
+/// the main one).  The mouse and keyboard's places in it are mapped through it (input.rs) --
+/// each with the place of the picture it was made on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub full: (u32, u32),
+    pub display: u32,
 }
 
-/// The live view's picture: of all screens (`screen` 0), or of the n-th of them -> the
-/// picture, the machine's screens (none where it has one, or does not tell), and the one the
-/// picture shows (0: all; a screen that is not there shows all, on macOS the main display).
-/// The mouse and keyboard go to the screen shown from then on.
-pub fn grab_screen(scratch: &str, screen: u32) -> Result<(Grab, Vec<LiveScreen>, u32), String> {
+/// a picture of the live view, and what it shows
+pub struct Shown {
+    pub grab: Grab,
+    /// the machine's screens (none where it has one, or does not tell)
+    pub screens: Vec<LiveScreen>,
+    /// the one the picture shows: 0 all; a screen that is not there shows all, on macOS the
+    /// main display
+    pub screen: u32,
+    pub place: Place,
+}
+
+/// The live view's picture: of all screens (`screen` 0), or of the n-th of them.
+pub fn grab_screen(scratch: &str, screen: u32) -> Result<Shown, String> {
     #[cfg(target_os = "macos")]
     {
         let displays = crate::sys::displays();
         if displays.len() > 1 {
             // (screencapture takes one display a picture: the main one stands for all of them)
             let n = if (1..=displays.len() as u32).contains(&screen) { screen } else { 1 };
-            let g = take_display(scratch, n)?;
-            crate::sys::show_display(displays[n as usize - 1].0);
-            return Ok((g, displays.into_iter().map(|d| d.1).collect(), n));
+            let grab = take_display(scratch, n)?;
+            let place = Place { display: displays[n as usize - 1].0, ..Place::default() };
+            return Ok(Shown { grab, screens: displays.into_iter().map(|d| d.1).collect(), screen: n, place });
         }
-        crate::sys::show_display(0);
     }
     let mut g = grab(scratch)?;
     // (counted from left to right, as they stand)
     let mut screens = core::mem::take(&mut g.screens);
     screens.sort_by_key(|s| (s.x, s.y));
     if screens.len() < 2 {
-        *CROP.lock() = None;
-        return Ok((g, Vec::new(), 0));
+        return Ok(Shown { grab: g, screens: Vec::new(), screen: 0, place: Place::default() });
     }
     let Some(s) = screen.checked_sub(1).and_then(|i| screens.get(i as usize)) else {
-        *CROP.lock() = None;
-        return Ok((g, screens, 0));
+        return Ok(Shown { grab: g, screens, screen: 0, place: Place::default() });
     };
     // (the screen as far as it lies in the picture)
     let x0 = s.x.clamp(0, g.width as i32) as u32;
@@ -251,8 +259,7 @@ pub fn grab_screen(scratch: &str, screen: u32) -> Result<(Grab, Vec<LiveScreen>,
     let x1 = (s.x as i64 + s.width as i64).clamp(0, g.width as i64) as u32;
     let y1 = (s.y as i64 + s.height as i64).clamp(0, g.height as i64) as u32;
     if x1 <= x0 || y1 <= y0 {
-        *CROP.lock() = None;
-        return Ok((g, screens, 0));
+        return Ok(Shown { grab: g, screens, screen: 0, place: Place::default() });
     }
     let (w, h) = (x1 - x0, y1 - y0);
     let mut px = Vec::with_capacity((w * h * 4) as usize);
@@ -260,8 +267,8 @@ pub fn grab_screen(scratch: &str, screen: u32) -> Result<(Grab, Vec<LiveScreen>,
         let at = ((r * g.width + x0) * 4) as usize;
         px.extend_from_slice(&g.px[at..at + (w * 4) as usize]);
     }
-    *CROP.lock() = Some((x0 as i32, y0 as i32, g.width, g.height));
-    Ok((Grab { width: w, height: h, px, screens: Vec::new() }, screens, screen))
+    let place = Place { x: x0 as i32, y: y0 as i32, full: (g.width, g.height), display: 0 };
+    Ok(Shown { grab: Grab { width: w, height: h, px, screens: Vec::new() }, screens, screen, place })
 }
 
 /// one display of several (macOS): screencapture -D, 1 the main one

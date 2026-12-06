@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 
 use bb_core::proto::{self, Input};
 
+pub use crate::screen::Place;
 pub use crate::sys::Act;
 use crate::sys::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
@@ -97,21 +98,21 @@ pub fn acts(events: &[Input], pic: (u32, u32)) -> Result<Vec<Act>, String> {
 /// Do what `events` say with this machine's mouse and keyboard; places are pixels of a
 /// picture of `pic` (width, height) as screen.rs takes it.
 pub fn send(events: &[Input], pic: (u32, u32)) -> Result<(), String> {
-    deliver(&acts(events, pic)?, pic)
+    deliver(&acts(events, pic)?, pic, Place::default())
 }
 
 /// Do the steps `acts` with this machine's mouse and keyboard; places are pixels of a
-/// picture of `pic` (width, height) as screen.rs takes it -- of the screen the live view shows
-/// (screen::grab_screen).
-pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
+/// picture of `pic` (width, height) as screen.rs takes it, which lies at `place` (that of the
+/// live view's picture they were made on: screen::grab_screen; a full picture: the default).
+pub fn deliver(acts: &[Act], pic: (u32, u32), place: Place) -> Result<(), String> {
     if acts.is_empty() {
         return Ok(());
     }
-    // (the live view shows one screen of several: its places lie in the picture of all of them)
+    // (a picture of one screen of several: its places lie in the picture of all of them)
     let shifted: Vec<Act>;
-    let (acts, pic) = match crate::screen::crop() {
-        Some((x0, y0, w, h)) => {
-            let (dx, dy) = (x0 as f64, y0 as f64);
+    let (acts, pic) = match place.full {
+        (w, h) if w > 0 && h > 0 => {
+            let (dx, dy) = (place.x as f64, place.y as f64);
             shifted = acts
                 .iter()
                 .map(|a| match a.clone() {
@@ -123,7 +124,7 @@ pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
                 .collect();
             (&shifted[..], (w, h))
         }
-        None => (acts, pic),
+        _ => (acts, pic),
     };
     #[cfg(target_os = "linux")]
     {
@@ -150,7 +151,7 @@ pub fn deliver(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    crate::sys::input(acts, pic)
+    crate::sys::input(acts, pic, place.display)
 }
 
 #[cfg(target_os = "linux")]

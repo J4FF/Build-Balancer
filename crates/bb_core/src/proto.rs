@@ -462,6 +462,9 @@ record! {
         pub mods: Vec<String>,
         /// "text": what to type
         pub text: String,
+        /// the screen whose picture the place is in (LiveFrame::screen; 0: all of them, as a
+        /// main machine before 0.1.13 has it): the worker maps it with that picture
+        pub screen: u32,
     }
 }
 

@@ -31,7 +31,7 @@ use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, Input, LiveFrame, LiveScreen, LIVE_AHEAD, LIVE_MSG_MAX, LIVE_SECS};
 use bb_core::util::{now, tick_ms};
 use bb_exec::input::Act;
-use bb_exec::screen::{self, Grab};
+use bb_exec::screen::{self, Grab, Place, Shown};
 
 use crate::engine::Worker;
 
@@ -83,11 +83,13 @@ pub struct View {
 }
 
 /// mouse buttons (bit 0 left, 1 right, 2 middle) at a place, in pixels of a picture of `pic`
+/// that lies at `place`
 #[derive(Clone, Copy, Default)]
 pub struct Stuck {
     pub mask: u8,
     pub at: (f64, f64),
     pub pic: (u32, u32),
+    pub place: Place,
     /// not tried again before then (tick_ms): a tool that fails is not started ten times a second
     pub next: u64,
 }
@@ -165,13 +167,18 @@ struct Sent {
     said_refused: bool,
     said_failed: bool,
     /// the mouse buttons this view holds down (bit 0 left, 1 right, 2 middle), where the
-    /// pointer went last and the picture's size then: let go of at its end
+    /// pointer went last, the size of the picture that place is in and where that lies: let go
+    /// of at its end, there
     held: u8,
     at: (f64, f64),
     pic: (u32, u32),
+    place: Place,
     /// the screens of the last frame, and the one it showed
     screens: Vec<LiveScreen>,
     shown: u32,
+    /// the last picture of each screen this view showed: its size and where it lies -- a place
+    /// of the mouse is mapped with the picture it was made on, also while another one comes
+    pictures: Vec<(u32, (u32, u32), Place)>,
     /// the screen is not looked at again before then (tick_ms), unless the mouse and keyboard
     /// were used
     next_at: u64,
@@ -283,12 +290,12 @@ fn run(w: &Arc<Worker>) {
                     plat::log_info("worker", "the main machine wanted to use the mouse and keyboard here, and was refused: that is switched off here");
                 }
             } else {
-                let pic = s.last.as_ref().map(|g| (g.width, g.height));
-                let pic = match pic {
-                    Some(p) => Ok(p),
-                    None => screen::grab_screen(&scratch, screen).map(|g| (g.0.width, g.0.height)),
+                // (no picture yet: one, for the places to be mapped onto)
+                let pictured = match s.last {
+                    Some(_) => Ok(()),
+                    None => screen::grab_screen(&scratch, screen).map(|shown| noted(&mut s, &shown)),
                 };
-                match pic.and_then(|p| bb_exec::input::acts(&events, p).and_then(|acts| deliver(w, &session, &mut s, &acts, p))) {
+                match pictured.and_then(|()| take_steps(w, &session, &mut s, &events)) {
                     Ok(()) => s.input_error.clear(),
                     Err(e) => {
                         if !s.said_failed {
@@ -306,7 +313,7 @@ fn run(w: &Arc<Worker>) {
         // at once after the mouse and keyboard
         let pace = pace(tick_ms() - s.busy_at < IDLE_AFTER);
         if s.n < seen + LIVE_AHEAD && !s.owed && tick_ms() < s.next_at {
-            wait(w, s.next_at - tick_ms());
+            wait(w, s.next_at.saturating_sub(tick_ms()));
             continue;
         }
         if s.n < seen + LIVE_AHEAD {
@@ -369,12 +376,41 @@ fn send(w: &Worker, relay: &bb_core::client::Relay, channel: &str, aad: &[u8], f
     Ok(())
 }
 
+/// The mouse and keyboard of an order, each mapped with the picture it was made on (the last
+/// one of its screen this view showed): a click on the picture of one screen lands there, also
+/// when the picture of another one came meanwhile.  A place on a picture this view did not
+/// show (of a screen that is gone) is passed over; a release goes where the pointer is then.
+fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input]) -> Result<(), String> {
+    for e in events {
+        let pointer = !matches!(e.kind.as_str(), "key" | "text");
+        // (a main machine before 0.1.13 tells no screen, 0: the picture shown last)
+        let made_on = s.pictures.iter().find(|p| p.0 == e.screen).or_else(|| s.pictures.last().filter(|_| e.screen == 0));
+        let (pic, place) = match made_on {
+            Some(p) => (p.1, p.2),
+            None if pointer && e.kind != "up" => continue,
+            None => (s.pic, s.place),
+        };
+        let acts = bb_exec::input::acts(core::slice::from_ref(e), pic)?;
+        deliver(w, session, s, &acts, pic, place)?;
+    }
+    Ok(())
+}
+
+/// a picture of the live view taken: what it shows, for the places made on it
+fn noted(s: &mut Sent, shown: &Shown) {
+    if shown.screens != s.screens {
+        s.pictures.clear();
+    }
+    s.pictures.retain(|p| p.0 != shown.screen);
+    s.pictures.push((shown.screen, (shown.grab.width, shown.grab.height), shown.place));
+}
+
 /// Do the steps of the mouse and keyboard one by one, each while the view is held: once the
 /// worker took the view's stop (order), not one more of its steps reaches the screen.  The
 /// buttons pressed are noted, so that they are let go at its end.  While a button an earlier
 /// view held is not let go (View::stuck), no step goes: a move would be a drag of it, and its
 /// release, tried again, would take the pointer away from what this view does.
-fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
+fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32), place: Place) -> Result<(), String> {
     for a in acts {
         let mut v = w.live.lock();
         if v.stop || v.session != session {
@@ -387,9 +423,9 @@ fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32
                 return Err(String::from("a mouse button an earlier view held down could not be let go yet: the mouse and keyboard wait until it is"));
             }
         }
-        bb_exec::input::deliver(core::slice::from_ref(a), pic)?;
+        bb_exec::input::deliver(core::slice::from_ref(a), pic, place)?;
         drop(v);
-        s.pic = pic;
+        (s.pic, s.place) = (pic, place);
         match a {
             Act::Button { x, y, button, down, .. } => {
                 let bit = 1u8 << (*button).min(2);
@@ -413,11 +449,11 @@ fn deliver(w: &Worker, session: &str, s: &mut Sent, acts: &[Act], pic: (u32, u32
 /// would make the next view's first move a drag).  Called with the view held.
 fn release(s: &mut Sent, v: &mut View) {
     if s.held != 0 {
-        let left = let_go(Stuck { mask: s.held, at: s.at, pic: s.pic, next: 0 });
+        let left = let_go(Stuck { mask: s.held, at: s.at, pic: s.pic, place: s.place, next: 0 });
         s.held = 0;
         if left != 0 {
             plat::log_warn("worker", "a mouse button the main machine pressed here could not be let go yet: it is tried again");
-            v.stuck = Stuck { mask: v.stuck.mask | left, at: s.at, pic: s.pic, next: tick_ms() + 1000 };
+            v.stuck = Stuck { mask: v.stuck.mask | left, at: s.at, pic: s.pic, place: s.place, next: tick_ms() + 1000 };
         }
     }
 }
@@ -437,7 +473,7 @@ fn retry_stuck(v: &mut View) {
 fn let_go(b: Stuck) -> u8 {
     let mut left = 0;
     for n in 0..3u8 {
-        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic).is_err() && !screen::stopped_here() {
+        if b.mask & (1 << n) != 0 && bb_exec::input::deliver(&[Act::Button { x: b.at.0, y: b.at.1, button: n, down: false, count: 1 }], b.pic, b.place).is_err() && !screen::stopped_here() {
             left |= 1 << n;
         }
     }
@@ -465,7 +501,9 @@ type Framed = (LiveFrame, Vec<Vec<u8>>);
 /// frame's message, the others in parts before it): each tile the last frame did not have.
 #[allow(clippy::too_many_arguments)]
 fn frame(w: &Worker, relay: &bb_core::client::Relay, scratch: &str, s: &mut Sent, session: &str, run: u64, inline: bool, screen: u32) -> Result<Option<Framed>, String> {
-    let (g, screens, shown) = screen::grab_screen(scratch, screen)?;
+    let shown = screen::grab_screen(scratch, screen)?;
+    noted(s, &shown);
+    let Shown { grab: g, screens, screen: shown, .. } = shown;
     let (gx, gy) = (g.width.div_ceil(proto::LIVE_TILE), g.height.div_ceil(proto::LIVE_TILE));
     let same_size = s.last.as_ref().is_some_and(|l| l.width == g.width && l.height == g.height);
     // (what the main machine has: the tiles of the last frame)

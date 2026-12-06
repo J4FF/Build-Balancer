@@ -526,10 +526,14 @@ dropped fails with a message that says so, and sending the project again repairs
   fetches from the relay only what neither brought, and answers the newest frame at once
   (and every 8 s) with an order; a frame whose tiles did not all come is read again. The
   screens (`LiveScreen`) come from the system: Windows' monitors, XINERAMA on X11, KWin's
-  xdg-output; one of them is cut out of the picture of all of them, and the steps' places
-  are moved back into it (`screen::crop`). macOS takes one display a picture
-  (`screencapture -D`), the main one unless another is asked for; GNOME's screen cast shows
-  its main monitor only. Every
+  xdg-output; one of them is cut out of the picture of all of them. macOS takes one display a
+  picture (`screencapture -D`), the main one unless another is asked for; GNOME's screen cast
+  shows its main monitor only. Every picture carries where it lies (`screen::Place`: its
+  corner and the full picture's size, on macOS its display), and each step names the screen
+  of the picture it was made on (`Input::screen`): the worker maps it with the last picture
+  of that screen it showed, so a click made just before another screen came still lands
+  where it was aimed. A pointer step on a picture the view never showed is passed over; a
+  held button is let go where it was pressed. Every
   frame names its view's `run`, a random number the worker draws when the view starts, and
   an order's steps are used only when it names that run: an order read again after the
   worker started anew uses nothing twice. The steps go one by one while the view is held, so

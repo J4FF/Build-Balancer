@@ -600,15 +600,17 @@ fn keyboard_row(ui: &mut Ui, r: &mut Remote) {
     // (Enter in the line sends it: the box keeps the keyboard then -- Esc and a click elsewhere
     // take it away)
     let mut send = ev & EV_COMMIT != 0 && ui.focused() == id::REMOTE + 30;
+    // (a line longer than a worker takes is not cut short: it stays here, and says so)
+    let text: String = r.line.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
+    let long = text.chars().count() > proto::INPUT_TEXT_MAX;
     ui.checkbox(id::REMOTE + 31, t("mit Enter"), &mut r.with_enter);
     ui.tooltip(t("Nach dem Text die Eingabetaste drücken – so führt ein Terminal den Befehl aus."));
-    ui.next_flags(ST_COMPACT | if r.line.is_empty() { ST_DISABLED } else { 0 });
+    ui.next_flags(ST_COMPACT | if text.is_empty() || long { ST_DISABLED } else { 0 });
     ui.next_icon(IC_FORWARD);
     if ui.button(id::REMOTE + 32, t("Senden")) & EV_ACT != 0 {
         send = true;
     }
-    if send && !r.line.is_empty() {
-        let text: String = r.line.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').take(proto::INPUT_TEXT_MAX).collect();
+    if send && !text.is_empty() && !long {
         let shown: String = text.chars().take(24).collect();
         let said = tf("Text „{}“", &[&shown]);
         let queued = r.push(Input { kind: String::from("text"), text, ..Input::default() }, said.clone());
@@ -628,6 +630,10 @@ fn keyboard_row(ui: &mut Ui, r: &mut Remote) {
         }
     }
     ui.box_end();
+    if long {
+        let max = format!("{}", proto::INPUT_TEXT_MAX);
+        ui.infobar(id::REMOTE + 45, IB_WARNING, t("Der Text ist zu lang"), &tf("Ein Gerät nimmt höchstens {} Zeichen auf einmal: bitte kürzen oder in Teilen schicken.", &[&max]));
+    }
 }
 
 /// Zoom the view by `f` about the point `dx`, `dy` px from its centre: what lies under the
@@ -655,7 +661,10 @@ fn take_input(ui: &mut Ui, r: &mut Remote, sf: &gfx::Surface, area: [i32; 4], ev
     let px = (r.view.cx + (x as f64 + 0.5 - area[2] as f64 * 0.5) / z) as i32;
     let py = (r.view.cy + (y as f64 + 0.5 - area[3] as f64 * 0.5) / z) as i32;
     let inside = (0..w).contains(&px) && (0..h).contains(&py);
-    let at = |kind: &str| Input { kind: String::from(kind), x: px.clamp(0, w - 1), y: py.clamp(0, h - 1), w: w as u32, h: h as u32, ..Input::default() };
+    // (the screen the picture shows: the worker maps the place with that picture, also when it
+    // shows another one by then)
+    let screen = r.frame.screen;
+    let at = |kind: &str| Input { kind: String::from(kind), x: px.clamp(0, w - 1), y: py.clamp(0, h - 1), w: w as u32, h: h as u32, screen, ..Input::default() };
     // (the window's clock: a script's virtual one in a test)
     let t_now = ui.now() as u64;
     for (bit, button, name) in [(1u32 << BTN_LEFT, "left", t("Klick")), (1 << BTN_RIGHT, "right", t("Rechtsklick")), (1 << BTN_MIDDLE, "middle", t("Mittelklick"))] {

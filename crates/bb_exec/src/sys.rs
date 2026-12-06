@@ -1414,8 +1414,6 @@ mod imp {
 
     /// the mouse buttons held (bit 0 left, 1 right, 2 middle): a move with one held is a drag
     static HELD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-    /// the display the live view shows (0: the main one)
-    static SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     /// the active displays, the main one first (as screencapture -D counts them)
     pub fn displays() -> Vec<(u32, bb_core::proto::LiveScreen)> {
@@ -1441,19 +1439,15 @@ mod imp {
         out
     }
 
-    pub fn show_display(id: u32) {
-        SHOWN.store(id, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// the display the live view shows, while it is still there (else the main one)
-    fn shown_display() -> u32 {
-        let id = SHOWN.load(core::sync::atomic::Ordering::Relaxed);
+    /// `id` while it is still there, else the main display
+    fn display_or_main(id: u32) -> u32 {
         if id != 0 && displays().iter().any(|d| d.0 == id) {
             return id;
         }
         // SAFETY: values only.
         unsafe { CGMainDisplayID() }
     }
+
     /// the system was asked once to let this program use the mouse and keyboard
     static ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -1528,16 +1522,16 @@ mod imp {
     }
 
     /// Do what `acts` say with the mouse and the keyboard, places in the pixels of a picture
-    /// of `pic` (width, height) of the display the live view shows (the main one unless it
-    /// shows another: what screencapture takes).
-    pub fn input(acts: &[super::Act], pic: (u32, u32)) -> Result<(), String> {
+    /// of `pic` (width, height) of `display` (what screencapture takes of it; 0, or one that is
+    /// gone: the main one).
+    pub fn input(acts: &[super::Act], pic: (u32, u32), display: u32) -> Result<(), String> {
         use super::Act;
         use core::sync::atomic::Ordering::Relaxed;
         if !trusted() {
             return Err(String::from("the worker needs the right \"Accessibility\" to use the mouse and keyboard (System Settings, Privacy & Security): the system asked whoever sits there"));
         }
         // SAFETY: values only.
-        let b = unsafe { CGDisplayBounds(shown_display()) };
+        let b = unsafe { CGDisplayBounds(display_or_main(display)) };
         let (pw, ph) = (pic.0.max(1) as f64, pic.1.max(1) as f64);
         let at = |x: f64, y: f64| CgPoint { x: b.origin.x + (x * b.size.w / pw).clamp(0.0, b.size.w - 1.0), y: b.origin.y + (y * b.size.h / ph).clamp(0.0, b.size.h - 1.0) };
         let null = core::ptr::null();
@@ -2073,22 +2067,20 @@ pub fn displays() -> Vec<(u32, bb_core::proto::LiveScreen)> {
     imp::displays()
 }
 
-/// macOS: the display the live view shows from now on (0: the main one) -- the mouse and
-/// keyboard's places are its pixels then
-#[cfg(target_os = "macos")]
-pub fn show_display(id: u32) {
-    imp::show_display(id)
-}
-
 /// Do what `acts` say with this machine's mouse and keyboard, places in the pixels of a
 /// picture of `pic` (width, height) as screen.rs takes it (Windows, macOS; Linux has its tools
-/// in input.rs).
-pub fn input(acts: &[Act], pic: (u32, u32)) -> Result<(), String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    return imp::input(acts, pic);
+/// in input.rs) -- on macOS of `display` (0: the main one).
+pub fn input(acts: &[Act], pic: (u32, u32), display: u32) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return imp::input(acts, pic, display);
+    #[cfg(windows)]
+    {
+        let _ = display;
+        imp::input(acts, pic)
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (acts, pic);
+        let _ = (acts, pic, display);
         Err(String::from("the mouse and keyboard are not used from here on this system"))
     }
 }
