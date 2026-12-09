@@ -639,10 +639,16 @@ record! {
         pub path: String,
         pub items: Vec<FileItem>,
         pub more: bool,
-        /// "put": what is there already and was to stay (nothing was written then)
+        /// "put": what is there already and was to stay (nothing was written then): some of the
+        /// names, how many there are, and what stands for them as they are now -- an order that
+        /// names it as "what" may write over them
         pub there: Vec<String>,
-        /// "get": the files as a tree at the relay
+        pub count: u64,
+        pub what: String,
+        /// "get": the files as a tree at the relay, and how many links and odd names are not
+        /// among them
         pub tree: TreeRef,
+        pub skipped: u64,
         /// how far it is (bytes)
         pub moved: u64,
         pub total: u64,

@@ -375,6 +375,7 @@ Wer an diesem Gerät sitzt, hat den Dateiaustausch ausgeschaltet.	Whoever sits a
 {} ({}) liegen jetzt in {}	{} ({}) are in {} now
 {} ({}) liegt jetzt in {}	{} ({}) is in {} now
 {} Verknüpfungen und Namen, die nicht jedes System kann, blieben hier	{} links and names not every system can have were left out
+{} Verknüpfungen und Namen, die nicht jedes System kann, blieben dort	{} links and names not every system can have were left out
 Übertragen an „{}“	Sent to “{}”
 Geholt von „{}“	Fetched from “{}”
 Kein Gerät nimmt gerade Dateien an	No device takes files right now

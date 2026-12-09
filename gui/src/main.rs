@@ -57,6 +57,9 @@ pub mod id {
     pub const FILES_LIST: u32 = 0x20000;
     /// which devices get the files that were dropped: the list, + 1 per device
     pub const FILES_TO: u32 = 0x24000;
+    /// the transfers on their way, + 4 each: in the window of a device, and 0x2000 on in the
+    /// card of all of them
+    pub const FILES_MOVE: u32 = 0x28000;
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;

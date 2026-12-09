@@ -1,8 +1,9 @@
 // named -- files and folders somebody picked, from one machine into a folder of another
 //
-//   gather(dir, names, key, on)          the named files and folders in `dir`, everything below
-//                                        them, as a Tree whose paths begin with the names
-//   send(relay, key, dir, &tree, on)     their content to the relay -> the TreeRef to hand on
+//   gather(picks, key, on)               the files and folders somebody picked in one folder or
+//                                        in several, everything below them, as one Tree whose
+//                                        paths begin with their names
+//   send(relay, key, picks, &tree, on)   their content to the relay -> the TreeRef to hand on
 //   lay(relay, key, dir, &tree, how, on) a Tree into a folder of somebody's
 //
 // A project's workspace belongs to the program: transfer::apply makes room for what it writes
@@ -11,11 +12,13 @@
 //   - every folder is an open one (plat::fs::Dir), and what is below it is reached from there,
 //     never through a link: one put in a folder's place meanwhile leads nowhere
 //   - nothing is ever removed, and a file that is there with other content stays unless
-//     `replace` says so.  A name that was free is taken in one step when its file is complete:
-//     where something came up there meanwhile, that stays and the transfer ends
+//     `replace` says so -- for all of them, or for those somebody was asked about, as they
+//     were then.  A name that was free is taken in one step when its file is complete: where
+//     something came up there meanwhile, that stays and the transfer ends
 //   - names that are one on this machine ("a" and "A" on Windows) are refused before anything
 //     is written
-//   - the disk keeps `keep` bytes free, whatever other transfers are on their way to it
+//   - a transfer begins only when the disk keeps `keep` bytes free after it and after the
+//     others of this process that are on their way to it
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -112,6 +115,12 @@ impl<'a> Below<'a> {
     }
 }
 
+/// files and folders (`names`) somebody picked in a folder
+pub struct Pick {
+    pub dir: Dir,
+    pub names: Vec<String>,
+}
+
 /// what gather() has so far
 #[derive(Default)]
 struct Gathered {
@@ -123,11 +132,12 @@ struct Gathered {
 }
 
 impl Gathered {
-    /// one thing in the folder `d`: its path in the tree and its name there
-    fn take(&mut self, d: &Dir, rel: String, name: &str, kind: FileKind, key: &DataKey, progress: &mut dyn FnMut(u64) -> bool) -> Result<(), String> {
+    /// one thing in the folder `d`: its path in the tree and its name there -> whether it goes
+    /// along
+    fn take(&mut self, d: &Dir, rel: String, name: &str, kind: FileKind, key: &DataKey, progress: &mut dyn FnMut(u64) -> bool) -> Result<bool, String> {
         if !rel_ok(&rel) {
             self.skipped += 1;
-            return Ok(());
+            return Ok(false);
         }
         match kind {
             FileKind::Dir => self.dirs.push(rel),
@@ -147,33 +157,44 @@ impl Gathered {
                 self.bytes += size;
                 self.tree.files.push(Entry { path: rel, exec, size, chunks });
             }
-            _ => self.skipped += 1,
+            _ => {
+                self.skipped += 1;
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// What of `names` there is in the folder `dir`, with everything below it -> the tree, and how
-/// many things were left out of it: links, devices, names another system cannot have.
-/// `progress(bytes)`: read so far; it says whether to go on.
-pub fn gather(dir: &Dir, names: &[String], key: &DataKey, progress: &mut dyn FnMut(u64) -> bool) -> Result<(Tree, u64), String> {
+/// What was picked, with everything below it -> the tree, and how many things were left out of
+/// it: links, devices, names another system cannot have.  `progress(bytes)`: read so far; it
+/// says whether to go on.
+pub fn gather(picks: &[Pick], key: &DataKey, progress: &mut dyn FnMut(u64) -> bool) -> Result<(Tree, u64), String> {
     let mut g = Gathered::default();
-    for n in names {
-        let m = dir.lstat(n).ok_or_else(|| format!("\"{}\" is not there any more", n))?;
-        if !rel_ok(n) || n.contains('/') {
-            return Err(format!("\"{}\" is a name not every system can have: rename it first", n));
+    let mut all: BTreeSet<&str> = BTreeSet::new();
+    for p in picks {
+        // (one that was named twice goes once)
+        for n in p.names.iter().collect::<BTreeSet<_>>() {
+            let m = p.dir.lstat(n).ok_or_else(|| format!("\"{}\" is not there any more", n))?;
+            if !rel_ok(n) || n.contains('/') {
+                return Err(format!("\"{}\" is a name not every system can have: rename it first", n));
+            }
+            if !all.insert(n) {
+                return Err(format!("two of them are called \"{}\", and both would go to the same place: send them one after the other", n));
+            }
+            g.take(&p.dir, n.clone(), n, m.kind.unwrap_or(FileKind::Other), key, progress)?;
         }
-        g.take(dir, n.clone(), n, m.kind.unwrap_or(FileKind::Other), key, progress)?;
-    }
-    while let Some(rel) = g.dirs.pop() {
-        let d = dir.open_dir(&rel);
-        let (d, list) = d.and_then(|d| d.read_dir().map(|l| (d, l))).ok_or_else(|| format!("{} cannot be listed", below(dir.path(), &rel)))?;
-        if list.is_empty() {
-            g.tree.dirs.push(rel);
-            continue;
-        }
-        for e in list {
-            g.take(&d, format!("{}/{}", rel, e.name), &e.name, e.kind, key, progress)?;
+        while let Some(rel) = g.dirs.pop() {
+            let d = p.dir.open_dir(&rel);
+            let (d, list) = d.and_then(|d| d.read_dir().map(|l| (d, l))).ok_or_else(|| format!("{} cannot be listed", below(p.dir.path(), &rel)))?;
+            let mut some = false;
+            for e in list {
+                some |= g.take(&d, format!("{}/{}", rel, e.name), &e.name, e.kind, key, progress)?;
+            }
+            // (a folder goes as such where nothing of what is in it goes)
+            if !some {
+                g.tree.dirs.push(rel);
+            }
         }
     }
     g.tree.files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -181,20 +202,31 @@ pub fn gather(dir: &Dir, names: &[String], key: &DataKey, progress: &mut dyn FnM
     Ok((g.tree, g.skipped))
 }
 
-/// Upload what the relay lacks of a gathered tree (transfer::upload, the files of an open folder).
-pub fn send(relay: &Relay, key: &DataKey, dir: &Dir, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
-    let mut way = Below::new(dir);
+/// Upload what the relay lacks of a gathered tree (transfer::upload, from the open folders).
+pub fn send(relay: &Relay, key: &DataKey, picks: &[Pick], tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
+    let from: BTreeMap<&str, usize> = picks.iter().enumerate().flat_map(|(i, p)| p.names.iter().map(move |n| (n.as_str(), i))).collect();
+    let mut ways: Vec<Below> = picks.iter().map(|p| Below::new(&p.dir)).collect();
     let mut open = |rel: &str| {
+        let way = ways.get_mut(*from.get(rel.split('/').next()?)?)?;
         let (up, name) = split(rel);
         way.dir(up).and_then(|d| d.open_file(name))
     };
     upload_with(relay, key, &mut open, tree, progress)
 }
 
+/// what lay() may write over
+pub enum Replace<'a> {
+    Nothing,
+    /// every file that is there with other content
+    All,
+    /// the files somebody was asked about (Laid::what), if they are still as they were then;
+    /// else lay() tells what is there now
+    What(&'a str),
+}
+
 /// how lay() treats the folder
-pub struct Lay {
-    /// a file that is there with other content is written over
-    pub replace: bool,
+pub struct Lay<'a> {
+    pub replace: Replace<'a>,
     /// the disk keeps this much free
     pub keep: u64,
 }
@@ -202,8 +234,10 @@ pub struct Lay {
 /// what came of it
 #[derive(Default, Debug, Clone)]
 pub struct Laid {
-    /// files that are there with other content.  Without `replace` nothing was written then
+    /// Files that are there with other content and may not be written over: nothing was written
+    /// then.  `what` stands for them as they are now (Replace::What).
     pub there: Vec<String>,
+    pub what: String,
     pub written: u64,
     pub bytes: u64,
     /// files that were there as they are in the tree
@@ -215,6 +249,7 @@ pub struct Laid {
 pub fn lay(relay: &Relay, key: &DataKey, root: &Dir, tree: &Tree, how: &Lay, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Laid, String> {
     one_name_each(root, tree)?;
     let mut out = Laid::default();
+    let (mut over, mut what) = (BTreeSet::new(), String::new());
     let mut need: Vec<&Entry> = Vec::new();
     let mut read = 0u64;
     let mut way = Below::new(root);
@@ -232,22 +267,28 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Dir, tree: &Tree, how: &Lay, pro
             None => need.push(e),
             Some(m) if !m.is_file() => return Err(format!("{} is there and no file: nothing was written", below(d.path(), name))),
             Some(m) => {
-                let mut on = true;
+                let (mut on, before) = (true, read);
                 let same = m.size == e.size
                     && d.open_file(name)
                         .and_then(|f| {
                             hash_open(&f, key, &mut |n| {
-                                on = progress(read + n, 0);
+                                read = before + n;
+                                on = progress(read, 0);
                                 on
                             })
                         })
                         .is_some_and(|(size, ids)| size == e.size && ids == e.chunks);
                 told(on)?;
                 if same {
-                    read += e.size;
+                    // (a program that is none here becomes one where files may be replaced.  Not
+                    // the other way round: a Windows machine cannot tell whether it is one)
+                    if e.exec && !cfg!(windows) && m.mode & 0o100 == 0 && matches!(how.replace, Replace::All) {
+                        d.set_mode(name, (m.mode & 0o777) | ((m.mode & 0o444) >> 2));
+                    }
                     out.kept += 1;
                 } else {
-                    out.there.push(e.path.clone());
+                    what += &format!("{}\n{} {}\n", e.path, m.size, m.mtime_ns);
+                    over.insert(e.path.as_str());
                     need.push(e);
                 }
             }
@@ -256,20 +297,32 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Dir, tree: &Tree, how: &Lay, pro
     for d in &tree.dirs {
         way.look(d)?;
     }
-    if !out.there.is_empty() && !how.replace {
-        return Ok(out);
+    if !over.is_empty() {
+        out.what = crypto::hex(&key.id(what.as_bytes()));
+        let may = match how.replace {
+            Replace::Nothing => false,
+            Replace::All => true,
+            Replace::What(w) => w == out.what,
+        };
+        if !may {
+            out.there = over.into_iter().map(String::from).collect();
+            return Ok(out);
+        }
     }
     let total: u64 = need.iter().map(|e| e.size).sum();
     let room = Room::take(root, total, how.keep)?;
-    let mut sink = Folder { way, replace: how.replace, ours: BTreeSet::new(), at: None, out };
-    bring(relay, key, &need, total, &mut sink, &mut |done, total| {
+    let mut sink = Folder { way, any: matches!(how.replace, Replace::All), over, ours: BTreeSet::new(), at: None, out };
+    let mut r = bring(relay, key, &need, total, &mut sink, &mut |done, total| {
         room.left(total - done.min(total));
         progress(done, total)
-    })?;
+    });
     for d in &tree.dirs {
-        sink.way.make(d)?;
+        r = r.and_then(|()| sink.way.make(d).map(|_| ()));
     }
-    Ok(core::mem::take(&mut sink.out))
+    let out = core::mem::take(&mut sink.out);
+    // (what is written by then stays, and is said)
+    r.map_err(|e| if out.written > 0 { format!("{} -- {} files ({}) were written before that", e, out.written, size_text(out.bytes)) } else { e })?;
+    Ok(out)
 }
 
 /// a file that is being written: beside its place, under a name of its own
@@ -283,7 +336,9 @@ struct Part {
 /// the files of a tree on their way into a folder of somebody's
 struct Folder<'a> {
     way: Below<'a>,
-    replace: bool,
+    /// any file may be written over, or those that were there with other content
+    any: bool,
+    over: BTreeSet<&'a str>,
     /// the files written so far (device and number): none of them is written over by another
     /// one whose name is the same here
     ours: BTreeSet<(u64, u64)>,
@@ -315,7 +370,7 @@ impl Folder<'_> {
         // a free name is taken by making the file, which fails where there is something: what
         // came up there meanwhile is never written over
         let mut mine = None;
-        if !(self.replace && there.is_some_and(|m| m.is_file())) {
+        if !((self.any || self.over.contains(e.path.as_str())) && there.is_some_and(|m| m.is_file())) {
             if d.create_new(name).is_none() {
                 return Err(if d.lstat(name).is_some() { format!("{} came up there meanwhile: it was left as it is", abs) } else { format!("{} cannot be written", abs) });
             }
@@ -395,24 +450,28 @@ fn folded(s: &str) -> String {
         .collect()
 }
 
-/// Two names of the tree that are one on this machine: one of them would take the other's place.
+/// Two names of the tree that are one on this machine: one of them would take the other's
+/// place.  So would a file that is in it twice, or is a folder as well.
 fn one_name_each(root: &Dir, tree: &Tree) -> Result<(), String> {
-    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
-    for path in tree.files.iter().map(|e| e.path.as_str()).chain(tree.dirs.iter().map(String::as_str)) {
+    // a name as it was first written, whether it is a file's; and as this machine takes it
+    let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut taken: BTreeMap<String, &str> = BTreeMap::new();
+    let mut ignores = None;
+    for (path, file) in tree.files.iter().map(|e| (e.path.as_str(), true)).chain(tree.dirs.iter().map(|d| (d.as_str(), false))) {
         // (each folder on the way as well: "Docs/a" and "docs/b")
         for at in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
-            let name = &path[..at];
-            match seen.get(folded(name).as_str()) {
-                Some(&other) if other != name => {
-                    if ignores_case(root) {
-                        return Err(format!("\"{}\" and \"{}\" are one name on this machine: rename one of them first (nothing was written)", other, name));
-                    }
-                    return Ok(());
+            let (name, file) = (&path[..at], file && at == path.len());
+            if let Some(&other) = seen.get(name) {
+                if file || other {
+                    return Err(format!("\"{}\" comes twice: nothing was written", name));
                 }
-                Some(_) => {}
-                None => {
-                    seen.insert(folded(name), name);
-                }
+                continue;
+            }
+            seen.insert(name, file);
+            if let Some(other) = taken.insert(folded(name), name)
+                && *ignores.get_or_insert_with(|| ignores_case(root))
+            {
+                return Err(format!("\"{}\" and \"{}\" are one name on this machine: rename one of them first (nothing was written)", other, name));
             }
         }
     }

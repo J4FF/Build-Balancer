@@ -101,8 +101,9 @@ pub(crate) fn upload_with(relay: &Relay, key: &DataKey, open: &mut dyn FnMut(&st
             }
         }
         flush(relay, &mut pack, &mut stats)?;
-        told(progress(total, total))?;
     }
+    // (also where the relay had all of it already: stopped is stopped)
+    told(progress(total, total))?;
     // the tree's own text
     let text = tree.to_text();
     let parts: Vec<&[u8]> = text.as_bytes().chunks(CHUNK).collect();
@@ -332,7 +333,10 @@ pub(crate) fn bring(relay: &Relay, key: &DataKey, need: &[&Entry], total: u64, s
         for e in group.drain(..) {
             match e.chunks.first() {
                 Some(id) => by_id.entry(*id).or_default().push(e),
-                None => sink.whole(e, &[])?,
+                None => {
+                    sink.whole(e, &[])?;
+                    told(progress(*done, total))?;
+                }
             }
         }
         let ids: Vec<[u8; 32]> = by_id.keys().copied().collect();

@@ -736,7 +736,7 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
     }
     if g.files.moving() {
         card_begin(ui, t("Dateien unterwegs"));
-        g.transfer_rows(ui, id::FILES + 100, None);
+        g.transfer_rows(ui, id::FILES_MOVE + 0x2000, None);
         card_end(ui);
     }
     let views: Vec<WorkerView> = core::mem::take(&mut g.fleet);

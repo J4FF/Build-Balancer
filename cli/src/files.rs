@@ -8,7 +8,9 @@
 //
 // Files travel through the relay as a project's do: sealed, only what the relay does not have
 // yet, each piece checked when it arrives.  What is there already with other content is not
-// written over unless `replace` says so: put() and get() then do nothing and name it.  All of
+// written over unless `replace` says so: put() and get() then do nothing at all, name it and
+// say what stands for it (Moved::what) -- Replace::What(that) writes over just that, if it is
+// still as it was.  All of
 // them wait for the worker, so a window calls them on a thread of its own; `on` hears how far
 // it is and says whether to go on.
 
@@ -19,9 +21,9 @@ use alloc::vec::Vec;
 
 use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
-use bb_core::proto::{self, FilesReply, TreeRef};
+use bb_core::proto::{self, FilesReply};
 use bb_core::util::{size_text, tick_ms};
-use bb_sync::Lay;
+use bb_sync::{Lay, Pick};
 use plat::fs::Dir;
 
 /// what put() and get() end with when `on` said to stop
@@ -48,6 +50,17 @@ pub enum Stage {
 /// hears how far it is (bytes done, of how many; 0: not known) and says whether to go on
 pub type On<'a> = &'a mut dyn FnMut(Stage, u64, u64) -> bool;
 
+/// what may be written over
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Replace {
+    #[default]
+    Nothing,
+    /// everything that is there with other content
+    All,
+    /// what somebody was asked about: Moved::what
+    What(String),
+}
+
 /// what came of it
 #[derive(Clone, Debug, Default)]
 pub struct Moved {
@@ -55,8 +68,11 @@ pub struct Moved {
     pub bytes: u64,
     /// the folder they are in now, as its machine names it
     pub to: String,
-    /// what is there already with other content: nothing was written over, say "replace"
+    /// what is there already with other content, so that nothing was written: some of the names,
+    /// how many there are, and what stands for them as they are now
     pub there: Vec<String>,
+    pub count: u64,
+    pub what: String,
     /// links and odd names that were left out
     pub skipped: u64,
 }
@@ -90,6 +106,10 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
     let send = |fields: Value| relay.ch_append(&inbox, &crypt::seal(&key, &crypt::aad(&ctx.main.id, &inbox), j::text(&proto::order(proto::ORDER_FILES, fields)).as_bytes()));
     fields.insert("id", j::s(&id));
     fields.insert("op", j::s(op));
+    // (stopped just before: the worker hears nothing of it)
+    if !on(0, 0) {
+        return Err(String::from(bb_sync::STOPPED));
+    }
     send(fields)?;
     let (mut after, mut heard, mut far) = (0u64, tick_ms(), (0u64, 0u64));
     let r = loop {
@@ -118,6 +138,8 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
             break Err(String::from(bb_sync::STOPPED));
         }
         if tick_ms().saturating_sub(heard) > SILENT_MS {
+            // (should it still be at it: nobody waits for that any more)
+            let _ = send(j::obj([("id", j::s(&id)), ("op", j::s("stop"))]));
             break Err(format!("\"{}\" does not answer", worker.name));
         }
     };
@@ -140,15 +162,21 @@ pub fn list(ctx: &Ctx, worker: &PairedWorker, folder: &str) -> Result<FilesReply
 }
 
 pub fn mkdir(ctx: &Ctx, worker: &PairedWorker, folder: &str, name: &str) -> Result<(), String> {
+    // (where every drive is shared: "D:/new" is "new" on that drive)
+    let (folder, name) = match name.split_once('/') {
+        Some((drive, rest)) if folder.is_empty() && drive.len() == 2 && drive.ends_with(':') => (drive, rest),
+        _ => (folder, name),
+    };
     if !bb_core::util::rel_ok(name) {
         return Err(format!("\"{}\" is no name every system can have for a folder", name));
     }
     ask(ctx, worker, "mkdir", j::obj([("path", j::s(folder)), ("names", words(&[String::from(name)]))]), &mut |_, _| true).map(|_| ())
 }
 
-/// Bring files and folders of this machine into a worker's folder.
-pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, replace: bool, on: On) -> Result<Moved, String> {
-    // (what lies in one folder here goes as one)
+/// Bring files and folders of this machine into a worker's folder: all of them, or none where
+/// something of them is there with other content.
+pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, replace: &Replace, on: On) -> Result<Moved, String> {
+    // (what lies in one folder here is picked there at once)
     let mut from: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in paths {
         let p = bb_core::util::abs_path(p);
@@ -160,45 +188,49 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
             None => return Err(format!("{} is a whole drive: pick what is on it", p)),
         }
     }
-    let mut all = Moved::default();
-    let most = most(ctx);
-    for (dir, names) in &from {
-        let dir = Dir::open(dir).ok_or_else(|| format!("{} cannot be opened", dir))?;
-        let (tree, skipped) = bb_sync::gather(&dir, names, &ctx.data, &mut |read| on(Stage::Reading, read, 0))?;
-        if most > 0 && tree.bytes() > most {
-            return Err(format!("{} at once is more than the relay keeps ({} at most): send it in parts", size_text(tree.bytes()), size_text(most)));
-        }
-        let (files, bytes) = (tree.files.len() as u64, tree.bytes());
-        let (tref, _) = bb_sync::send(&ctx.relay, &ctx.data, &dir, &tree, &mut |done, total| on(Stage::Up, done, total))?;
-        let fields = j::obj([("path", j::s(folder)), ("tree", tref.to_json()), ("replace", Value::Bool(replace))]);
-        let r = ask(ctx, worker, "put", fields, &mut |done, total| on(down(total), done, total))?;
-        all.to = shown(&r);
-        all.skipped += skipped;
-        if r.there.is_empty() {
-            all.files += files;
-            all.bytes += bytes;
-        }
-        all.there.extend(r.there);
+    let mut picks = Vec::new();
+    for (dir, names) in from {
+        picks.push(Pick { dir: Dir::open(&dir).ok_or_else(|| format!("{} cannot be opened", dir))?, names });
     }
-    Ok(all)
+    let (tree, skipped) = bb_sync::gather(&picks, &ctx.data, &mut |read| on(Stage::Reading, read, 0))?;
+    let most = most(ctx);
+    if most > 0 && tree.bytes() > most {
+        return Err(format!("{} at once is more than the relay keeps ({} at most): send it in parts", size_text(tree.bytes()), size_text(most)));
+    }
+    let (tref, _) = bb_sync::send(&ctx.relay, &ctx.data, &picks, &tree, &mut |done, total| on(Stage::Up, done, total))?;
+    let mut fields = j::obj([("path", j::s(folder)), ("tree", tref.to_json()), ("replace", Value::Bool(*replace == Replace::All))]);
+    if let Replace::What(w) = replace {
+        fields.insert("what", j::s(w));
+    }
+    let r = ask(ctx, worker, "put", fields, &mut |done, total| on(down(total), done, total))?;
+    let to = shown(&r);
+    if !r.there.is_empty() {
+        return Ok(Moved { to, skipped, there: r.there, count: r.count, what: r.what, ..Moved::default() });
+    }
+    Ok(Moved { files: tref.files, bytes: tref.bytes, to, skipped, ..Moved::default() })
 }
 
 /// Bring files and folders (`names`) of a worker's folder into the folder `to` here.
-pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to: &str, replace: bool, on: On) -> Result<Moved, String> {
+pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to: &str, replace: &Replace, on: On) -> Result<Moved, String> {
     let fields = j::obj([("path", j::s(folder)), ("names", words(names)), ("most", j::n(most(ctx)))]);
     // (first it reads them, then it sends them: it knows how much only then)
     let r = ask(ctx, worker, "get", fields, &mut |done, total| on(if total == 0 { Stage::Reading } else { Stage::Up }, done, total))?;
-    let tree: &TreeRef = &r.tree;
-    let t = bb_sync::fetch_tree(&ctx.relay, &ctx.data, tree)?;
+    let t = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &r.tree)?;
     if !plat::mkdir(to) && plat::file_exists(to) != 2 {
         return Err(format!("{} cannot be made", to));
     }
     let dir = Dir::open(to).ok_or_else(|| format!("{} cannot be opened", to))?;
-    let r = bb_sync::lay(&ctx.relay, &ctx.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut |done, total| on(down(total), done, total))?;
-    if !r.there.is_empty() && !replace {
-        return Ok(Moved { to: String::from(to), there: r.there, ..Moved::default() });
+    let replace = match replace {
+        Replace::Nothing => bb_sync::Replace::Nothing,
+        Replace::All => bb_sync::Replace::All,
+        Replace::What(w) => bb_sync::Replace::What(w),
+    };
+    let l = bb_sync::lay(&ctx.relay, &ctx.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut |done, total| on(down(total), done, total))?;
+    let to = String::from(to);
+    if !l.there.is_empty() {
+        return Ok(Moved { to, skipped: r.skipped, count: l.there.len() as u64, there: l.there, what: l.what, ..Moved::default() });
     }
-    Ok(Moved { files: tree.files, bytes: tree.bytes, to: String::from(to), ..Moved::default() })
+    Ok(Moved { files: r.tree.files, bytes: r.tree.bytes, to, skipped: r.skipped, ..Moved::default() })
 }
 
 /// what lay() does: how much there is to write is known once it compared

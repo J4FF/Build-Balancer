@@ -421,11 +421,34 @@ check "bb files lists them" 2 "$("$bb" files smoke-worker | grep -c "large.bin\|
 check "nothing is written over unasked" "1 old" "$(grep -c "nothing was written over" "$work/files.out") $(cat "$work/shared/small.txt")"
 "$bb" files smoke-worker put "$work/mine/small.txt" --replace >/dev/null 2>&1
 check "... with --replace it is" new "$(cat "$work/shared/small.txt")"
+# (from two folders at once, one of them in the way: nothing of it, then all of it)
+mkdir -p "$work/mine2"
+echo second >"$work/mine2/second.txt"
+echo newer >"$work/mine/small.txt"
+"$bb" files smoke-worker put "$work/mine2/second.txt" "$work/mine/small.txt" >"$work/files.out" 2>&1
+check "files from two folders: all or none" "new no" "$(cat "$work/shared/small.txt") $([ -e "$work/shared/second.txt" ] && echo yes || echo no)"
+"$bb" files smoke-worker put "$work/mine2/second.txt" "$work/mine/small.txt" "$work/mine/small.txt" --replace >/dev/null 2>&1
+check "... also when one is named twice" "0 newer second" "$? $(cat "$work/shared/small.txt") $(cat "$work/shared/second.txt" 2>/dev/null)"
 "$bb" files smoke-worker get large.bin "a folder/deep/it.txt" -o "$work/back" >/dev/null 2>&1
 check "bb files get brings them back" "same deep" "$(cmp "$work/mine/large.bin" "$work/back/large.bin" >/dev/null 2>&1 && echo same) $(cat "$work/back/it.txt" 2>/dev/null)"
 "$bb" files smoke-worker put "$work/mine/small.txt" --to ../outside >"$work/files.out" 2>&1
 check "no way out of the shared folder" "1 no" "$(grep -c "is no folder here" "$work/files.out") $([ -f "$work/outside/small.txt" ] && echo yes || echo no)"
 if [ "$win" != 1 ]; then
+    # (a folder of which nothing goes along goes as an empty one, and what stayed is said; a
+    # program is one again where files may be replaced)
+    mkdir -p "$work/shared/links" "$work/back2"
+    ln -s "$work/outside" "$work/shared/links/out"
+    "$bb" files smoke-worker get links -o "$work/back2" >"$work/files.out" 2>&1
+    check "a folder with links only comes, without them" "yes 0 1" "$([ -d "$work/back2/links" ] && echo yes) $(ls -A "$work/back2/links" | wc -l | tr -d ' ') $(grep -c "were left out" "$work/files.out")"
+    echo "echo hi" >"$work/mine/tool.sh"
+    cp "$work/mine/tool.sh" "$work/shared/tool.sh"
+    chmod 755 "$work/mine/tool.sh"
+    chmod 644 "$work/shared/tool.sh"
+    "$bb" files smoke-worker put "$work/mine/tool.sh" --replace >/dev/null 2>&1
+    check "a program can be run there after --replace" yes "$([ -x "$work/shared/tool.sh" ] && echo yes || echo no)"
+    mkdir -p "$work/shared/lab:old"
+    echo odd >"$work/shared/lab:old/it.txt"
+    check "a folder with a name only this system can have opens" 1 "$("$bb" files smoke-worker ls lab:old | grep -c it.txt)"
     ln -s "$work/outside" "$work/shared/link"
     "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
     "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1

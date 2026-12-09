@@ -571,7 +571,8 @@ dropped fails with a message that says so, and sending the project again repairs
   it is all of the picture (`whole`). One that did not reach the relay takes the one made
   meanwhile with it, and the next is a whole one; so it is when a frame is not answered for
   10 s. The main machine puts a frame in place at once when all of it is there and the one
-  before is, else it shows nothing of it and asks for a whole one (`again`). There, one thread
+  before it is in place, which a whole one does not need; else it shows nothing of it and asks
+  for a whole one (`again`). There, one thread
   reads and unpacks, another answers, and the window takes the newest frame with the picture
   of that very frame. Main machines and workers before 0.1.14 do
   not know `fluid` and go on with the tiles above.
@@ -590,14 +591,20 @@ dropped fails with a message that says so, and sending the project again repairs
   folder's place while files travel; with "all" there is no out, and links are followed on the
   way to a folder. A path from the main machine has to be a plain relative one
   (`util::rel_ok`). `named::lay` writes: first it compares the tree with what is there, and
-  another file of the same name stops all of it unless the order says `replace`; a link, or a
-  file where a folder belongs, always does, and so do two names of the tree that are one on
-  this machine ("a" and "A" on Windows). Nothing is ever removed -- a workspace is the
+  another file of the same name stops all of it. The answer then names such files and a hash
+  that stands for them as they are (`what`: their names, sizes and times); an order with that
+  `what` writes over just those, if they are still so, and one with `replace` over any. A link,
+  or a file where a folder belongs, always stops it, and so do two names of the tree that are
+  one on this machine ("a" and "A" on Windows). What was picked in several folders of the main
+  machine goes as one tree, so it is all or nothing also then. Nothing is ever removed -- a workspace is the
   program's own and `transfer::apply` makes room in it, this folder is somebody's. Each file is
   written beside its place and moved there when it is complete; a free name is taken by making
-  the file, which fails where something came up meanwhile. The disk keeps 1 GiB free, also
-  when several transfers are on their way to it. An answer comes every 15 s at least, however
-  long a step takes: the main machine gives up after 90 s of silence. The relay keeps
+  the file, which fails where something came up meanwhile. A
+  transfer begins only when the disk has room for it and 1 GiB more, with the program's other
+  transfers on their way counted (not what other programs write meanwhile). Where one ends
+  half way, the files that are complete stay, and the answer says how many. While an order is
+  served, a thread with a connection of its own says every 15 s that it still is: the main
+  machine gives up after 90 s of silence. The relay keeps
   `--store-limit` of blobs and drops the oldest, so no more than half of that goes at once.
 - **The screen of a Linux desktop** (`bb_exec::desk`). No program has to be installed for
   the pictures or the mouse and keyboard: the worker speaks what the desktop offers itself,

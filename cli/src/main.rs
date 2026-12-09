@@ -488,7 +488,7 @@ fn files(args: &[String], json: bool) -> CmdResult {
     let names = cli.pos.get(2..).unwrap_or(&[]);
     // (a folder there is written as it is shown: "a/b", with or without a slash around it)
     let there = |p: &str| String::from(p.replace('\\', "/").trim_matches('/'));
-    let replace = cli.flag("--replace");
+    let replace = if cli.flag("--replace") { files::Replace::All } else { files::Replace::Nothing };
     files::ready(&ctx, &w)?;
     let mut last = 0u64;
     let mut on = |stage: Stage, done: u64, total: u64| -> bool {
@@ -521,7 +521,7 @@ fn files(args: &[String], json: bool) -> CmdResult {
             let items = r.items.iter().map(Json::to_json).collect();
             return Ok(Reply::ok(text, j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("folder", j::s(&files::shown(&r))), ("items", Value::Array(items)), ("more", Value::Bool(r.more))])));
         }
-        ("put" | "send", [_, ..]) => files::put(&ctx, &w, names, &there(cli.value("--to").unwrap_or("")), replace, &mut on)?,
+        ("put" | "send", [_, ..]) => files::put(&ctx, &w, names, &there(cli.value("--to").unwrap_or("")), &replace, &mut on)?,
         ("get" | "fetch", [_, ..]) => {
             let to = bb_core::util::abs_path(cli.value("--out").unwrap_or("."));
             // (what lies in one folder there comes as one)
@@ -533,8 +533,8 @@ fn files(args: &[String], json: bool) -> CmdResult {
             }
             let mut all = files::Moved { to: to.clone(), ..Default::default() };
             for (dir, names) in &from {
-                let m = files::get(&ctx, &w, dir, names, &to, replace, &mut on)?;
-                (all.files, all.bytes) = (all.files + m.files, all.bytes + m.bytes);
+                let m = files::get(&ctx, &w, dir, names, &to, &replace, &mut on)?;
+                (all.files, all.bytes, all.skipped, all.count) = (all.files + m.files, all.bytes + m.bytes, all.skipped + m.skipped, all.count + m.count);
                 all.there.extend(m.there);
             }
             all
@@ -548,7 +548,9 @@ fn files(args: &[String], json: bool) -> CmdResult {
     };
     if !moved.there.is_empty() {
         let some: Vec<&str> = moved.there.iter().take(5).map(String::as_str).collect();
-        return Err(format!("{} there already with other content, nothing was written over: {}{} (--replace writes them anew)", moved.there.len(), some.join(", "), if moved.there.len() > 5 { " ..." } else { "" }));
+        // (names from several folders there come one folder after the other)
+        let came = if moved.files > 0 { format!("; {} files from other folders are in {} now", moved.files, moved.to) } else { String::new() };
+        return Err(format!("{} there already with other content, nothing was written over: {}{} (--replace writes them anew){}", moved.count, some.join(", "), if moved.count > 5 { " ..." } else { "" }, came));
     }
     let on_it = if matches!(verb, "put" | "send") { format!(" on \"{}\"", w.name) } else { String::new() };
     let mut text = format!("{} file{} ({}) in {}{}\n", moved.files, if moved.files == 1 { "" } else { "s" }, size_text(moved.bytes), moved.to, on_it);

@@ -22,7 +22,7 @@ pub mod scan;
 pub mod transfer;
 pub mod tree;
 
-pub use named::{gather, lay, send, Laid, Lay};
+pub use named::{gather, lay, send, Laid, Lay, Pick, Replace};
 pub use scan::{expand, scan, scan_files, Options, ScanStats};
 pub use transfer::{apply, fetch_tree, need_bytes, upload, Apply, ApplyStats, UploadStats, STOPPED};
 pub use tree::{Entry, Known, KnownFile, Tree};

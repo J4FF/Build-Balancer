@@ -21,19 +21,24 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+use bb_core::client::Relay;
 use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, FileItem, FilesReply, TreeRef};
 use bb_core::util::{rel_ok, size_text, tick_ms};
-use bb_sync::Lay;
+use bb_sync::{Lay, Pick, Replace};
 use plat::fs::Dir;
 use plat::sync::{Condvar, Mutex};
 
 use crate::config::Config;
 use crate::engine::Worker;
 
-/// the most of a folder one answer lists
+/// the most of a folder one answer lists: so many things, and so many bytes of names (the
+/// relay takes messages of 1 MiB)
 const ITEMS_MAX: usize = 4000;
+const NAMES_MAX: usize = 500_000;
+/// how many of the files that are there already are named
+const THERE_MAX: usize = 100;
 /// how often an order that takes long says how far it is (ms)
 const TOLD_MS: u64 = 400;
 /// ... and one whose step takes longer than this says that it is still at it
@@ -99,36 +104,46 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
         st.push(String::from(id));
         return;
     }
-    let (w2, id, v2) = (w.clone(), String::from(id), v.clone());
-    let task = Box::new(move || {
-        let a = Answers::new(&w2, &id);
-        let r = if RUNNING.fetch_add(1, Relaxed) < AT_ONCE { serve(&w2, &v2, &a) } else { Err(String::from("too much at once: try again in a moment")) };
+    let a = Answers::new(w, id);
+    // (the place is taken before its thread is there: one that is too much is told so at once)
+    if RUNNING.fetch_add(1, Relaxed) >= AT_ONCE {
         RUNNING.fetch_sub(1, Relaxed);
-        let reply = r.unwrap_or_else(|error| FilesReply { error, ..FilesReply::default() });
-        a.end(reply);
+        return a.end(refused("too much at once: try again in a moment"));
+    }
+    let (w2, v2, a2) = (w.clone(), v.clone(), a.clone());
+    let task = Box::new(move || {
+        a2.alive();
+        let r = serve(&w2, &v2, &a2);
+        RUNNING.fetch_sub(1, Relaxed);
+        a2.end(r.unwrap_or_else(|e| refused(&e)));
     });
     if plat::thread_spawn(0, task).is_none() {
+        RUNNING.fetch_sub(1, Relaxed);
         plat::log_warn("worker", "an order for files was dropped: no thread for it");
+        a.end(refused("the system gives no thread for it: try again in a moment"));
     }
 }
 
+fn refused(error: &str) -> FilesReply {
+    FilesReply { error: String::from(error), ..FilesReply::default() }
+}
+
 /// the way back of one order
+#[derive(Clone)]
 struct Answers {
+    w: Arc<Worker>,
     line: Arc<Line>,
-    /// for the files themselves: a request of theirs may take minutes
-    relay: bb_core::client::Relay,
     id: String,
 }
 
 struct Line {
-    /// a connection of its own, so that a word gets through meanwhile
-    relay: bb_core::client::Relay,
     key: [u8; 32],
     aad: Vec<u8>,
     channel: String,
-    /// held while something is sent: nothing follows the last word
     st: Mutex<Told>,
     wake: Condvar,
+    /// held while alive()'s thread sends: the last word waits for it, so nothing follows it
+    beat: Mutex<()>,
 }
 
 /// what was said last
@@ -136,50 +151,44 @@ struct Line {
 struct Told {
     moved: u64,
     total: u64,
-    /// when (tick_ms), and whether that was the last word
+    /// when (tick_ms), and whether the last word is being said
     at: u64,
     over: bool,
 }
 
 impl Line {
-    fn send(&self, r: &FilesReply) -> bool {
+    fn send(&self, relay: &Relay, r: &FilesReply) -> bool {
         let sealed = crypt::seal(&self.key, &self.aad, j::text(&r.to_json()).as_bytes());
         // (the last one is worth a second try: the main machine waits for it)
-        self.relay.ch_append(&self.channel, &sealed).is_ok() || (r.done && self.relay.ch_append(&self.channel, &sealed).is_ok())
-    }
-
-    /// how far it is, now
-    fn far(&self, st: &mut Told) {
-        self.send(&FilesReply { moved: st.moved, total: st.total, ..FilesReply::default() });
-        st.at = tick_ms();
+        relay.ch_append(&self.channel, &sealed).is_ok() || (r.done && relay.ch_append(&self.channel, &sealed).is_ok())
     }
 }
 
 impl Answers {
-    fn new(w: &Worker, id: &str) -> Answers {
+    fn new(w: &Arc<Worker>, id: &str) -> Answers {
         let (me, main) = {
             let c = w.cfg.lock();
             (c.id.clone(), c.main_id.clone())
         };
         let channel = proto::files_channel(&main, &me, id);
-        let line = Line { relay: w.relay.fork(), key: w.pair, aad: crypt::aad(&me, &channel), channel, st: Mutex::new(Told::default()), wake: Condvar::new() };
-        Answers { line: Arc::new(line), relay: w.relay.fork(), id: String::from(id) }
+        let line = Line { key: w.pair, aad: crypt::aad(&me, &channel), channel, st: Mutex::new(Told::default()), wake: Condvar::new(), beat: Mutex::new(()) };
+        Answers { w: w.clone(), line: Arc::new(line), id: String::from(id) }
     }
 
     /// the last word
     fn end(&self, r: FilesReply) {
-        let mut st = self.line.st.lock();
-        st.over = true;
-        self.line.send(&FilesReply { done: true, ..r });
-        drop(st);
+        self.line.st.lock().over = true;
         self.line.wake.notify_all();
+        let _quiet = self.line.beat.lock();
+        self.line.send(&self.w.relay.fork(), &FilesReply { done: true, ..r });
     }
 
     /// From now on it says every ALIVE_MS that it is still at it, whatever the step is that
-    /// takes so long (a few large pieces over a slow line): the main machine gives up one
-    /// that is silent.
+    /// takes so long (a few large pieces over a slow line, a folder on a disk that wakes up):
+    /// the main machine gives up one that is silent.  The connection is this thread's own, so
+    /// nothing that is on its way elsewhere holds it up.
     fn alive(&self) {
-        let l = self.line.clone();
+        let (l, relay) = (self.line.clone(), self.w.relay.fork());
         l.st.lock().at = tick_ms();
         // (no thread for it: the steps themselves still say how far they are)
         let _ = plat::thread_spawn(
@@ -188,11 +197,17 @@ impl Answers {
                 let mut st = l.st.lock();
                 while !st.over {
                     let quiet = tick_ms().saturating_sub(st.at);
-                    if quiet >= ALIVE_MS {
-                        l.far(&mut st);
+                    if quiet < ALIVE_MS {
+                        st = l.wake.wait_timeout(st, Some((ALIVE_MS - quiet) as u32)).0;
                         continue;
                     }
-                    st = l.wake.wait_timeout(st, Some((ALIVE_MS - quiet) as u32)).0;
+                    st.at = tick_ms();
+                    let far = FilesReply { moved: st.moved, total: st.total, ..FilesReply::default() };
+                    let beat = l.beat.lock();
+                    drop(st);
+                    l.send(&relay, &far);
+                    drop(beat);
+                    st = l.st.lock();
                 }
             }),
         );
@@ -200,15 +215,17 @@ impl Answers {
 
     /// how far it is, now and then -- and whether to go on
     fn meter(&self) -> impl FnMut(u64, u64) -> bool + '_ {
+        let relay = self.w.relay.fork();
         move |moved, total| {
             let mut st = self.line.st.lock();
             // (another total is another step: said at once, as the next word may take long)
-            let due = st.at == 0 || total != st.total || tick_ms().saturating_sub(st.at) >= TOLD_MS;
+            let due = total != st.total || tick_ms().saturating_sub(st.at) >= TOLD_MS;
             (st.moved, st.total) = (moved, total);
             if due {
-                self.line.far(&mut st);
+                st.at = tick_ms();
+                drop(st);
+                self.line.send(&relay, &FilesReply { moved, total, ..FilesReply::default() });
             }
-            drop(st);
             !STOPPED.lock().contains(&self.id)
         }
     }
@@ -228,11 +245,9 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
     let dir = match &shared {
         Shared::Folder(p) => {
             let root = shared_folder(p)?;
-            match rel {
-                "" => root,
-                _ if !rel_ok(rel) => return Err(gone()),
-                _ => root.open_dir(rel).ok_or_else(gone)?,
-            }
+            // (open_dir() takes no way out of it; a folder that is there may have a name that
+            // rel_ok refuses for what is to be written on another system)
+            if rel.is_empty() { root } else { root.open_dir(rel).ok_or_else(gone)? }
         }
         // the drives, where all of them are shared
         _ if cfg!(windows) && rel.is_empty() => {
@@ -257,27 +272,35 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
         }
         "put" => {
             let tree: TreeRef = v.get("tree").and_then(TreeRef::from_json).ok_or("the order names no files")?;
-            let replace = v.get("replace").and_then(Value::as_bool) == Some(true);
-            a.alive();
-            let t = bb_sync::fetch_tree(&a.relay, &w.data, &tree)?;
-            let r = bb_sync::lay(&a.relay, &w.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut a.meter())?;
-            if !r.there.is_empty() && !replace {
-                return Ok(FilesReply { there: r.there, ..told });
+            let all = v.get("replace").and_then(Value::as_bool) == Some(true);
+            let replace = match j::str_of(v, "what") {
+                "" if all => Replace::All,
+                "" => Replace::Nothing,
+                what => Replace::What(what),
+            };
+            let relay = w.relay.fork();
+            let t = bb_sync::fetch_tree(&relay, &w.data, &tree)?;
+            let r = bb_sync::lay(&relay, &w.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut a.meter());
+            let r = r.inspect_err(|e| plat::log_info("worker", &format!("the main machine's files for {} did not arrive, or not all of them: {}", dir.path(), e)))?;
+            if !r.there.is_empty() {
+                let count = r.there.len() as u64;
+                return Ok(FilesReply { there: r.there.into_iter().take(THERE_MAX).collect(), count, what: r.what, ..told });
             }
             plat::log_info("worker", &format!("the main machine brought {} files ({}) to {}", r.written, size_text(r.bytes), dir.path()));
             Ok(told)
         }
         "get" => {
-            a.alive();
+            let from = String::from(dir.path());
+            let picks = [Pick { dir, names }];
             let mut meter = a.meter();
-            let (tree, skipped) = bb_sync::gather(&dir, &names, &w.data, &mut |read| meter(read, 0))?;
+            let (tree, skipped) = bb_sync::gather(&picks, &w.data, &mut |read| meter(read, 0))?;
             let most = j::u64_of(v, "most");
             if most > 0 && tree.bytes() > most {
                 return Err(format!("{} at once is more than the relay keeps ({} at most): take it in parts", size_text(tree.bytes()), size_text(most)));
             }
-            let (tree, _) = bb_sync::send(&a.relay, &w.data, &dir, &tree, &mut meter)?;
-            plat::log_info("worker", &format!("the main machine took {} files ({}) from {}{}", tree.files, size_text(tree.bytes), dir.path(), if skipped > 0 { format!("; {} links and odd names were left out", skipped) } else { String::new() }));
-            Ok(FilesReply { tree, ..told })
+            let (tree, _) = bb_sync::send(&w.relay.fork(), &w.data, &picks, &tree, &mut meter)?;
+            plat::log_info("worker", &format!("the main machine took {} files ({}) from {}{}", tree.files, size_text(tree.bytes), from, if skipped > 0 { format!("; {} links and odd names were left out", skipped) } else { String::new() }));
+            Ok(FilesReply { tree, skipped, ..told })
         }
         _ => Err(String::from("this worker does not know how to do that: update it first")),
     }
@@ -327,19 +350,20 @@ fn mkdir(dir: &Dir, name: &str, links: bool) -> Result<String, String> {
     Ok(at.map_or_else(String::new, |d| String::from(d.path())))
 }
 
-/// what is in a folder, folders first (`links`: one is shown as what it leads to; elsewhere
-/// it is not shown)
+/// What is in a folder, folders first.  A link to a folder is one where `links` are followed;
+/// other links are not shown, as they are not brought either.
 fn list(dir: &Dir, links: bool) -> Result<(Vec<FileItem>, bool), String> {
     let all = dir.read_dir().ok_or_else(|| format!("{} cannot be listed (its rights?)", dir.path()))?;
     let mut items: Vec<FileItem> = Vec::new();
-    let mut more = false;
+    let (mut bytes, mut more) = (0, false);
     for e in all {
         let meta = match e.kind {
-            plat::fs::FileKind::Symlink if links => plat::fs::stat(&plat::fs::join(dir.path(), &e.name)),
+            plat::fs::FileKind::Symlink if links => plat::fs::stat(&plat::fs::join(dir.path(), &e.name)).filter(|m| m.is_dir()),
             _ => dir.lstat(&e.name),
         };
         let Some(m) = meta.filter(|m| m.is_dir() || m.is_file()) else { continue };
-        if items.len() >= ITEMS_MAX {
+        bytes += e.name.len();
+        if items.len() >= ITEMS_MAX || bytes > NAMES_MAX {
             more = true;
             break;
         }

@@ -395,7 +395,13 @@ pub fn offer_text(c: &Config) -> String {
 
 /// a folder of the owner's choice for the main machine's files (Config::files), as it is kept
 pub fn files_folder(path: &str) -> Result<String, String> {
-    let path = clean_path(path);
+    // (clean_path makes "\" a "/" everywhere; on Linux and macOS it is part of a name)
+    let path = if cfg!(windows) {
+        clean_path(path)
+    } else {
+        let p = bb_core::util::abs_path(path.trim());
+        String::from(if p.trim_end_matches('/').is_empty() { "/" } else { p.trim_end_matches('/') })
+    };
     if plat::file_exists(&path) != 2 {
         return Err(format!("{} is no folder here: --files takes a folder, yes (the one in the downloads), all (every drive) or no", path));
     }

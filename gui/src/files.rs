@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use bb_core::proto::FileItem;
 use bb_core::util::{now, size_text};
 use bb_main::conf::{Ctx, PairedWorker};
-use bb_main::files::{self, Moved, Stage};
+use bb_main::files::{self, Moved, Replace, Stage};
 use bb_main::fleet::WorkerView;
 use plat::task::{spawn_blocking, Task};
 use ui::*;
@@ -49,7 +49,7 @@ struct Job {
     folder: String,
     names: Vec<String>,
     to: String,
-    replace: bool,
+    replace: Replace,
 }
 
 impl Job {
@@ -72,7 +72,10 @@ struct Transfer {
 /// a transfer that did nothing, as files were there with other content
 struct Asked {
     job: Job,
+    /// some of them, how many there are, and what stands for them as they were then
     there: Vec<String>,
+    count: u64,
+    what: String,
 }
 
 /// the window of a device's folder
@@ -188,7 +191,7 @@ impl Gui {
 
     /// Bring files of this machine into a folder of a device.
     pub fn send_files(&mut self, ui: &mut Ui, worker: &PairedWorker, paths: Vec<String>, folder: &str) {
-        self.move_files(ui, Job { worker: worker.clone(), up: true, folder: String::from(folder), names: paths, to: String::new(), replace: false });
+        self.move_files(ui, Job { worker: worker.clone(), up: true, folder: String::from(folder), names: paths, to: String::new(), replace: Replace::Nothing });
     }
 
     fn move_files(&mut self, ui: &mut Ui, job: Job) {
@@ -211,9 +214,9 @@ impl Gui {
             };
             if j.up {
                 files::ready(&ctx, &j.worker)?;
-                files::put(&ctx, &j.worker, &j.names, &j.folder, j.replace, &mut on)
+                files::put(&ctx, &j.worker, &j.names, &j.folder, &j.replace, &mut on)
             } else {
-                files::get(&ctx, &j.worker, &j.folder, &j.names, &j.to, j.replace, &mut on)
+                files::get(&ctx, &j.worker, &j.folder, &j.names, &j.to, &j.replace, &mut on)
             }
         }));
         self.files.moving.push(Transfer { job, far, task });
@@ -230,7 +233,7 @@ impl Gui {
             let tr = self.files.moving.remove(i);
             let (what, job) = (tr.job.what(), tr.job);
             match tr.task.take() {
-                Some(Ok(m)) if !m.there.is_empty() => self.files.asked.push(Asked { job, there: m.there }),
+                Some(Ok(m)) if !m.there.is_empty() => self.files.asked.push(Asked { job, there: m.there, count: m.count, what: m.what }),
                 Some(Ok(m)) => self.moved(ui, &job, &m),
                 Some(Err(e)) if e.contains(files::STOPPED) => {
                     ui.toast(IB_INFO, t("Übertragung abgebrochen"), &what, 0);
@@ -278,7 +281,8 @@ impl Gui {
             text = tf("{} ({}) liegt jetzt in {}", &[&count, &size_text(m.bytes), &m.to]);
         }
         if m.skipped > 0 {
-            text = format!("{} · {}", text, tf("{} Verknüpfungen und Namen, die nicht jedes System kann, blieben hier", &[&format!("{}", m.skipped)]));
+            let n = format!("{}", m.skipped);
+            text = format!("{} · {}", text, if job.up { tf("{} Verknüpfungen und Namen, die nicht jedes System kann, blieben hier", &[&n]) } else { tf("{} Verknüpfungen und Namen, die nicht jedes System kann, blieben dort", &[&n]) });
         }
         ui.toast(IB_SUCCESS, &if job.up { tf("Übertragen an „{}“", &[&job.worker.name]) } else { tf("Geholt von „{}“", &[&job.worker.name]) }, &text, 6000);
         let Some(w) = self.files.win.as_mut().filter(|w| w.worker.id == job.worker.id) else { return };
@@ -318,18 +322,21 @@ impl Gui {
         self.files.ask_where.get_or_insert_with(|| Shared::new(0)).set(1);
     }
 
-    /// the transfers on their way (`only`: of this device) -> whether there are any
-    pub fn transfer_rows(&mut self, ui: &mut Ui, base: u32, only: Option<&str>) -> bool {
-        let mut any = false;
-        for (i, tr) in self.files.moving.iter().enumerate().take(16) {
-            if only.is_some_and(|w| w != tr.job.worker.id) {
-                continue;
-            }
-            any = true;
+    /// The transfers on their way, each with its button to stop it.  `only`: those of this
+    /// device, in a window that does not scroll by itself.
+    pub fn transfer_rows(&mut self, ui: &mut Ui, base: u32, only: Option<&str>) {
+        let of = |tr: &Transfer| only.is_none_or(|w| w == tr.job.worker.id);
+        let scrolls = only.is_some() && self.files.moving.iter().filter(|tr| of(tr)).count() > 3;
+        if scrolls {
+            ui.next_size(-1, 190);
+            ui.scroll_begin(base, SC_V | BOX_V);
+        }
+        for (i, tr) in self.files.moving.iter().enumerate().filter(|(_, tr)| of(tr)) {
+            let base = base + 4 + i as u32 * 4;
             let (done, total) = (tr.far.done.load(Relaxed), tr.far.total.load(Relaxed));
             let stage = tr.far.stage.load(Relaxed);
             ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
-            ui.spinner(base + i as u32 * 4, 16);
+            ui.spinner(base, 16);
             ui.next_size(-1, 0);
             ui.box_begin(0, BOX_V, 4);
             let name = &tr.job.worker.name;
@@ -350,16 +357,18 @@ impl Gui {
                 (_, false) => tf("2 von 2 · wird geholt: {} von {}", &[&size_text(done), &size_text(total)]),
             };
             ui.next_size(-1, 6);
-            ui.meter(base + i as u32 * 4 + 1, done.min(total) as i64, total.max(1) as i64, BADGE_ACCENT);
+            ui.meter(base + 1, done.min(total) as i64, total.max(1) as i64, BADGE_ACCENT);
             ui.text(TS_CAPTION | TX_SECONDARY, &step);
             ui.box_end();
             ui.next_flags(ST_COMPACT);
-            if ui.button(base + i as u32 * 4 + 2, t("Abbrechen")) & EV_ACT != 0 {
+            if ui.button(base + 2, t("Abbrechen")) & EV_ACT != 0 {
                 tr.far.stop.store(true, Relaxed);
             }
             ui.box_end();
         }
-        any
+        if scrolls {
+            ui.scroll_end();
+        }
     }
 
     /// nothing is contacted: what is sent appears in the window's list
@@ -532,7 +541,7 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
         }
         ui.tooltip(t("In deine Downloads, in den Ordner „Build Balancer“."));
         ui.box_end();
-        g.transfer_rows(ui, id::FILES + 20, Some(&worker.id));
+        g.transfer_rows(ui, id::FILES_MOVE, Some(&worker.id));
         ui.box_end();
         // a new folder's name
         if ui.dialog_begin(id::FILES + 10, t("Neuer Ordner"), &ask_new) {
@@ -562,7 +571,7 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
     }
     if !fetch.is_empty() {
         let to = plat::user_dir(plat::DIR_DOWNLOADS).filter(|d| plat::file_exists(d) == 2).or_else(plat::home).map_or_else(|| String::from("Build Balancer"), |d| format!("{}/Build Balancer", d));
-        g.move_files(ui, Job { worker: worker.clone(), up: false, folder: at, names: fetch, to, replace: false });
+        g.move_files(ui, Job { worker: worker.clone(), up: false, folder: at, names: fetch, to, replace: Replace::Nothing });
     }
     if let Some(p) = go {
         g.list_files(ui, &p);
@@ -618,10 +627,10 @@ pub fn dialogs(g: &mut Gui, ui: &mut Ui) {
     if ui.dialog_begin(id::DIALOG + 4, t("Schon vorhanden: ersetzen?"), &open) {
         ui.next_size(440, 0);
         let some: Vec<&str> = a.there.iter().take(6).map(String::as_str).collect();
-        let names = format!("{}{}", some.join(", "), if a.there.len() > 6 { " …" } else { "" });
+        let names = format!("{}{}", some.join(", "), if a.count > 6 { " …" } else { "" });
         let place = if a.job.up { tf("auf „{}“", &[&a.job.worker.name]) } else { String::from(t("in deinen Downloads")) };
-        let n = format!("{}", a.there.len());
-        ui.text(TS_BODY | TX_WRAP, &if a.there.len() == 1 { tf("Es gibt {} schon eine andere Datei mit diesem Namen: {}", &[&place, &names]) } else { tf("Es gibt {} schon {} andere Dateien mit diesen Namen: {}", &[&place, &n, &names]) });
+        let n = format!("{}", a.count);
+        ui.text(TS_BODY | TX_WRAP, &if a.count == 1 { tf("Es gibt {} schon eine andere Datei mit diesem Namen: {}", &[&place, &names]) } else { tf("Es gibt {} schon {} andere Dateien mit diesen Namen: {}", &[&place, &n, &names]) });
         ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Übertragen wurde noch nichts."));
         match ui.dialog_buttons(Some(t("Ersetzen")), None, Some(t("Nicht übertragen"))) {
             0 => {}
@@ -638,7 +647,8 @@ pub fn dialogs(g: &mut Gui, ui: &mut Ui) {
         g.files.ask = None;
         let a = g.files.asked.remove(0);
         if yes {
-            g.move_files(ui, Job { replace: true, ..a.job });
+            // (what was asked about, as it was then: should it have changed, it is asked again)
+            g.move_files(ui, Job { replace: Replace::What(a.what), ..a.job });
         }
     }
 }

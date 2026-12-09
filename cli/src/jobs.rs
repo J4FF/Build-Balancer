@@ -112,7 +112,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
             }
             let mut last = 0u64;
             let (tref, up) = bb_sync::upload(&ctx.relay, &ctx.data, &p.dir, &tree, &mut |done, total| {
-                if tick_ms() - last > 2000 {
+                if total > 0 && tick_ms() - last > 2000 {
                     last = tick_ms();
                     say(&format!("sending {} of {}", size_text(done), size_text(total)));
                 }
