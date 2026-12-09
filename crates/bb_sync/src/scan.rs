@@ -52,6 +52,11 @@ pub struct ScanStats {
 
 /// the chunk ids of a file, read piece by piece; None: it cannot be read
 pub fn hash_file(path: &str, key: &DataKey) -> Option<(u64, Vec<[u8; 32]>)> {
+    hash_file_on(path, key, &mut |_| true)
+}
+
+/// the same, telling after each piece how far it is; false: given up (None)
+pub fn hash_file_on(path: &str, key: &DataKey, on: &mut dyn FnMut(u64) -> bool) -> Option<(u64, Vec<[u8; 32]>)> {
     let f = plat::File::open(path, plat::FO_READ)?;
     let mut ids = Vec::new();
     let mut buf = alloc::vec![0u8; bb_core::CHUNK];
@@ -63,6 +68,9 @@ pub fn hash_file(path: &str, key: &DataKey) -> Option<(u64, Vec<[u8; 32]>)> {
         }
         ids.push(key.id(&buf[..n]));
         off += n as u64;
+        if !on(off) {
+            return None;
+        }
         if n < buf.len() {
             break;
         }

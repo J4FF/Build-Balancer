@@ -44,8 +44,20 @@ fn flush(relay: &Relay, pack: &mut Vec<u8>, stats: &mut UploadStats) -> Result<(
     Ok(())
 }
 
-/// Upload what the relay lacks of a tree.  `progress(done, total)` in bytes of content to send.
-pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &mut dyn FnMut(u64, u64)) -> Result<(TreeRef, UploadStats), String> {
+/// what upload() and apply() end with when `progress` said false
+pub const STOPPED: &str = "stopped";
+
+fn told(on: bool) -> Result<(), String> {
+    if on { Ok(()) } else { Err(String::from(STOPPED)) }
+}
+
+/// the most one request carries (bytes) -- as much as the largest blob, so that on a slow line
+/// each of them is a step of the progress
+const REQUEST: usize = CHUNK;
+
+/// Upload what the relay lacks of a tree.  `progress(done, total)` in bytes of content to send;
+/// it says whether to go on.
+pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
     let mut stats = UploadStats::default();
     // the files' chunks the relay does not have yet
     let all: Vec<[u8; 32]> = tree.files.iter().flat_map(|f| f.chunks.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -56,7 +68,8 @@ pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &
     let mut pack: Vec<u8> = Vec::new();
     let mut buf = alloc::vec![0u8; CHUNK];
     if !missing.is_empty() {
-        progress(0, total);
+        told(progress(0, total))?;
+        let mut packed = 0u64;
         for f in &tree.files {
             if !f.chunks.iter().any(|id| missing.contains(id)) {
                 continue;
@@ -72,16 +85,19 @@ pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &
                     return Err(format!("{} changed while it was being sent; run it again once the folder is quiet", f.path));
                 }
                 let blob = key.seal(id, &buf[..n]);
-                if !pack.is_empty() && pack.len() + blob.len() > bb_core::PACK_MAX {
+                if !pack.is_empty() && pack.len() + blob.len() > REQUEST {
                     flush(relay, &mut pack, &mut stats)?;
+                    done += core::mem::take(&mut packed);
+                    told(progress(done, total))?;
                 }
                 pack_add(&mut pack, id, &blob);
                 stats.chunks += 1;
                 stats.bytes += n as u64;
-                done += n as u64;
-                progress(done, total);
+                packed += n as u64;
             }
         }
+        flush(relay, &mut pack, &mut stats)?;
+        told(progress(total, total))?;
     }
     // the tree's own text
     let text = tree.to_text();
@@ -168,7 +184,7 @@ pub struct ApplyStats {
     pub kept: u64,
 }
 
-fn file_matches(abs: &str, key: &DataKey, e: &Entry) -> bool {
+pub(crate) fn file_matches(abs: &str, key: &DataKey, e: &Entry) -> bool {
     crate::scan::hash_file(abs, key).is_some_and(|(size, ids)| size == e.size && ids == e.chunks)
 }
 
@@ -219,8 +235,9 @@ pub fn need_bytes(root: &str, tree: &Tree, known: &Known) -> u64 {
 
 /// Make the folder `root` hold the tree's files.  `known` is what this function wrote there
 /// before (a file it wrote that still has its size and time is left alone); it is updated as
-/// files arrive, so a sync that fails half way goes on where it stopped.
-pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut Known, how: &Apply, progress: &mut dyn FnMut(u64, u64)) -> Result<ApplyStats, String> {
+/// files arrive, so a sync that fails half way goes on where it stopped.  `progress(done,
+/// total)` says whether to go on.
+pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut Known, how: &Apply, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ApplyStats, String> {
     let mut stats = ApplyStats::default();
     if !plat::mkdir(root) {
         return Err(format!("{} cannot be created", root));
@@ -278,7 +295,7 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
     }
     // 3. fetch: small files in packs, large ones chunk by chunk
     let mut done = 0u64;
-    progress(0, total);
+    told(progress(0, total))?;
     let (small, large): (Vec<&Entry>, Vec<&Entry>) = need.into_iter().partition(|e| e.chunks.len() <= 1);
     let mut group: Vec<&Entry> = Vec::new();
     let mut group_bytes = 0u64;
@@ -300,8 +317,7 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
                 write_whole(root, e, &plain, known, stats)?;
                 *done += e.size;
             }
-            progress(*done, total);
-            Ok(())
+            told(progress(*done, total))
         })
     };
     for e in small {
@@ -336,8 +352,7 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
                     }
                     done += plain.len() as u64;
                 }
-                progress(done, total);
-                Ok(())
+                told(progress(done, total))
             })?;
         }
         if !out.commit() {

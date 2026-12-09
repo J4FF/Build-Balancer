@@ -402,6 +402,41 @@ wait_for 30 no_control >/dev/null || die "the worker did not say that its mouse 
 check "bb input is refused where the owner said no" 1 "$(grep -c "switched its mouse and keyboard off" "$work/input.out")"
 "$bin/bb-worker$ext" config --data "$work/worker" --control yes >/dev/null
 
+# The folder the worker shares (not the one in the downloads of whoever runs this): files there
+# and back, nothing written over unasked, no way out of it.
+mkdir -p "$work/shared" "$work/outside" "$work/mine/a folder/deep"
+"$bin/bb-worker$ext" config --data "$work/worker" --files "$work/shared" >/dev/null
+shares() { "$bb" workers --json | grep '"files"' | grep -q "/shared\"" && echo yes; }
+wait_for 30 shares >/dev/null || die "the worker did not say that it shares a folder" "$work/worker.out"
+head -c 5000000 /dev/urandom >"$work/mine/large.bin"
+echo new >"$work/mine/small.txt"
+echo deep >"$work/mine/a folder/deep/it.txt"
+echo old >"$work/shared/small.txt"
+"$bb" files smoke-worker put "$work/mine/large.bin" "$work/mine/a folder" >"$work/files.out" 2>&1
+check "bb files put brings files and folders" 0 $?
+check "... to the byte" same "$(cmp "$work/mine/large.bin" "$work/shared/large.bin" >/dev/null 2>&1 && echo same)"
+check "... and the folder with what is in it" deep "$(cat "$work/shared/a folder/deep/it.txt" 2>/dev/null)"
+check "bb files lists them" 2 "$("$bb" files smoke-worker | grep -c "large.bin\|a folder/")"
+"$bb" files smoke-worker put "$work/mine/small.txt" >"$work/files.out" 2>&1
+check "nothing is written over unasked" "1 old" "$(grep -c "nothing was written over" "$work/files.out") $(cat "$work/shared/small.txt")"
+"$bb" files smoke-worker put "$work/mine/small.txt" --replace >/dev/null 2>&1
+check "... with --replace it is" new "$(cat "$work/shared/small.txt")"
+"$bb" files smoke-worker get large.bin "a folder/deep/it.txt" -o "$work/back" >/dev/null 2>&1
+check "bb files get brings them back" "same deep" "$(cmp "$work/mine/large.bin" "$work/back/large.bin" >/dev/null 2>&1 && echo same) $(cat "$work/back/it.txt" 2>/dev/null)"
+"$bb" files smoke-worker put "$work/mine/small.txt" --to ../outside >"$work/files.out" 2>&1
+check "no way out of the shared folder" "1 no" "$(grep -c "is no folder here" "$work/files.out") $([ -f "$work/outside/small.txt" ] && echo yes || echo no)"
+if [ "$win" != 1 ]; then
+    ln -s "$work/outside" "$work/shared/link"
+    "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
+    "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1
+    check "... also not through a link" 0 "$(ls -A "$work/outside" | wc -l | tr -d ' ')"
+fi
+"$bin/bb-worker$ext" config --data "$work/worker" --files no >/dev/null
+shares_none() { "$bb" workers --json | grep -q '"files": ""' && echo yes; }
+wait_for 30 shares_none >/dev/null || die "the worker did not say that it shares no folder" "$work/worker.out"
+"$bb" files smoke-worker >"$work/files.out" 2>&1
+check "... and none where its owner said no" 1 "$(grep -c "shares no folder" "$work/files.out")"
+
 # the worker's machine as a task manager shows it: its load and the programs that take the
 # most -- a job's among them, told apart from everything else that runs there
 if [ "$win" = 1 ]; then spin='for /l %%i in (0,0,1) do @rem'; else spin='while :; do :; done'; fi

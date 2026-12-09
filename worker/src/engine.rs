@@ -976,6 +976,7 @@ fn status(w: &Worker) -> WorkerStatus {
         shots: !c.no_screenshots,
         shot: w.shot.lock().clone(),
         control: !c.no_screenshots && !c.no_control,
+        files: crate::files::told(&crate::files::shared(&c, &w.dir)),
         disk_used: workspaces.iter().map(|x| x.bytes).sum(),
         enforce_cpu: String::from(if s.cores.pinning() { "affinity" } else { "hint" }),
         enforce_ram: String::from("watchdog"),
@@ -1227,6 +1228,7 @@ fn order(w: &Arc<Worker>, v: &Value) {
             }
         }
         proto::ORDER_LIVE => crate::live::order(w, v),
+        proto::ORDER_FILES => crate::files::order(w, v),
         other => plat::log_warn("worker", &format!("an order of unknown kind \"{}\" was dropped (a newer main machine?)", other)),
     }
 }

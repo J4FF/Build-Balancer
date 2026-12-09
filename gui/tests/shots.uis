@@ -31,6 +31,14 @@ shot docs/img/machine-remote.png window 9000
 close window 9000
 wait 50
 window main
+# ... and the folder it shares
+click #1135
+window 9200
+click #139267
+shot docs/img/machine-files.png window 9200
+close window 9200
+wait 50
+window main
 size 1040 760
 click #1002
 shot docs/img/pairing.png

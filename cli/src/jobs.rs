@@ -116,6 +116,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
                     last = tick_ms();
                     say(&format!("sending {} of {}", size_text(done), size_text(total)));
                 }
+                true
             })?;
             say(&format!("project {}: {} files, {}; {} new for the relay", p.name, st.files, size_text(st.bytes), if up.chunks == 0 { String::from("nothing") } else { format!("{} ({} sent)", size_text(up.bytes), size_text(up.sent)) }));
             (p.id.clone(), p.name.clone(), p.dir.clone(), tref)
@@ -358,7 +359,7 @@ pub fn fetch(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String
     }
     let root = to.map(bb_core::util::abs_path).unwrap_or_else(|| rec.project_dir.clone());
     let tree = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &rec.artifacts)?;
-    bb_sync::apply(&ctx.relay, &ctx.data, &root, &tree, &mut Known::default(), &Apply { delete: false, compare: true, budget: u64::MAX }, &mut |_, _| {})?;
+    bb_sync::apply(&ctx.relay, &ctx.data, &root, &tree, &mut Known::default(), &Apply { delete: false, compare: true, budget: u64::MAX }, &mut |_, _| true)?;
     rec.fetched_to = root;
     rec.fetched_files = tree.files.len() as u64;
     ctx.save_job(rec);

@@ -301,7 +301,7 @@ pub fn fetch_shot(ctx: &Ctx, shot: &proto::Shot, to: &str) -> Result<(), String>
     }
     let tmp = plat::fs::join(&ctx.dir, &format!("shots/{}", shot.id));
     let tree = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &shot.picture)?;
-    let r = bb_sync::apply(&ctx.relay, &ctx.data, &tmp, &tree, &mut bb_sync::Known::default(), &bb_sync::Apply { delete: false, compare: false, budget: u64::MAX }, &mut |_, _| {});
+    let r = bb_sync::apply(&ctx.relay, &ctx.data, &tmp, &tree, &mut bb_sync::Known::default(), &bb_sync::Apply { delete: false, compare: false, budget: u64::MAX }, &mut |_, _| true);
     let bytes = plat::read_file(&plat::fs::join(&tmp, proto::SHOT_FILE));
     bb_core::util::remove_tree(&tmp);
     r?;

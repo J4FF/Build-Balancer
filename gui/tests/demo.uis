@@ -5,7 +5,7 @@
 #
 #   mkdir -p target/shots
 #   target/debug/BuildBalancer --demo --script gui/tests/demo.uis
-size 1040 880
+size 1040 960
 theme light
 
 # this machine: what it lends, what runs, the projects kept here
@@ -171,8 +171,11 @@ expect #9006 disabled
 click #9007
 expect #9006 enabled
 expect_nowarn
+# files dropped on the picture go to that machine
+drop 400 400 C:/x/on-the-screen.txt
 close window 9000
 window main
+expect text:"on-the-screen.txt (47.0 KiB) liegt jetzt in Downloads/Build Balancer" exists
 expect window 9000 closed
 # opened again: the same window, nothing of before
 click #1134
@@ -181,6 +184,48 @@ window 9000
 expect text:"Zuletzt" missing
 close window 9000
 window main
+
+# files dropped on a machine's card: that one gets them, nothing is asked
+wait 7000
+drop 600 200 C:/x/bericht.pdf
+expect text:"bericht.pdf (47.0 KiB) liegt jetzt in Downloads/Build Balancer" exists
+expect "An welche Geräte?" missing
+wait 7000
+# on none of them: which machines get them?
+drop 100 600 C:/x/eins.txt C:/x/zwei.txt
+expect text:"2 Dateien und Ordner landen dort in dem Ordner, den das Gerät freigibt." exists
+click "Verteilen"
+expect "An welche Geräte?" missing
+wait 7000
+# the folder a machine shares in a window of its own (+35; its rows: 0x20001 on, their boxes
+# 0x22000 on): files dropped into it, two picked, a folder opened and left, a new one made
+click #1135
+expect window 9200 open
+window 9200
+expect text:"manual.pdf" exists
+expect #9201 disabled
+expect #9209 disabled
+drop 300 300 C:/x/bericht.pdf
+expect text:"bericht.pdf" exists
+click #139264
+expect #9209 enabled
+click #139266
+expect "2 herunterladen" exists
+shot target/shots/machine-files.png window 9200
+dblclick #131073
+expect text:"sample-01.csv" exists
+expect text:"manual.pdf" missing
+click #9201
+expect text:"manual.pdf" exists
+click #9204
+click #9211
+type "Bilder"
+click "Anlegen"
+expect text:"Bilder" exists
+close window 9200
+window main
+expect window 9200 closed
+wait 7000
 size 1040 760
 
 # jobs and one job's result

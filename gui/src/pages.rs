@@ -83,7 +83,7 @@ fn shot_section(g: &mut Gui, ui: &mut Ui, base: u32) {
 }
 
 /// "vor 3 Tagen" for a time in the past
-fn ago(time: i64) -> String {
+pub fn ago(time: i64) -> String {
     if time <= 0 {
         return String::from(t("noch nie"));
     }
@@ -447,6 +447,40 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     if shots == 0 {
         ui.disabled_pop();
     }
+    // whether it may bring files to a folder here and take them from it ("Dateien", bb files)
+    let files0 = (c.files != "no") as i32;
+    let mut files = files0;
+    changed |= ui.switch(id::WORKER + 24, &tf("„{}“ darf Dateien in einen Ordner hier legen und von dort holen", &[&c.main_name]), &mut files) << 1;
+    if files != files0 {
+        c.files = String::from(if files != 0 { "" } else { "no" });
+    }
+    if files != 0 {
+        ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
+        let place = match c.files.as_str() {
+            "" => String::from(t("„Build Balancer“ in deinen Downloads")),
+            "all" => String::from(t("alle Laufwerke")),
+            p => String::from(p),
+        };
+        ui.next_size(-1, 0);
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_ELLIPSIS, &tf("Ordner: {}", &[&place]));
+        ui.next_flags(ST_COMPACT);
+        if ui.button(id::WORKER + 25, t("Anderer Ordner …")) & EV_ACT != 0 {
+            g.share_pick.set(1);
+        }
+        if !c.files.is_empty() {
+            ui.next_flags(ST_COMPACT);
+            if ui.button(id::WORKER + 26, t("Wieder die Downloads")) & EV_ACT != 0 {
+                c.files = String::new();
+                changed |= EV_ACT << 1;
+            }
+        }
+        ui.box_end();
+        let (open, mut path) = (g.share_pick.clone(), String::new());
+        if ui.filedlg(id::SHARE_FILEDLG, FD_FOLDER, &open, &mut path, 1024, &[]) & EV_ACT != 0 && !path.is_empty() {
+            c.files = config::clean_path(&path);
+            changed |= EV_ACT << 1;
+        }
+    }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
     let (mut jobs, mut keep) = (c.jobs.max(1) as i32, c.keep_days as i32);
     let (jobs0, keep0) = (jobs, keep);
@@ -693,6 +727,11 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
         }
         return;
     }
+    if g.files.moving() {
+        card_begin(ui, t("Dateien unterwegs"));
+        g.transfer_rows(ui, id::FILES + 100, None);
+        card_end(ui);
+    }
     let views: Vec<WorkerView> = core::mem::take(&mut g.fleet);
     for (i, v) in views.iter().enumerate() {
         worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v);
@@ -702,6 +741,7 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
 
 fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
+    let card = ui.box_rect();
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
     let (kind, label): (u32, String) = if !v.admitted {
         (BADGE_CRIT, String::from(t("am Relay entfernt")))
@@ -806,7 +846,8 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     if let (true, Some(s)) = (editing, &v.status) {
         offer_editor(g, ui, base, v, s);
     }
-    ui.box_begin(0, BOX_H | BOX_END | BOX_XCENTER, 8);
+    ui.next_size(-1, 0);
+    ui.box_begin(base + 37, BOX_H | BOX_END | BOX_XCENTER | BOX_WRAP, 8);
     // Its load: to open where the machine tells one -- and always to put away again, also
     // when it tells none any more (it went offline, was removed at the relay).
     let told = v.status.as_ref().filter(|_| v.admitted);
@@ -869,13 +910,23 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
             t("Den Bildschirm live ansehen und mit Maus und Tastatur bedienen – in einem eigenen Fenster. Das Gerät vermerkt es in seinem Protokoll.")
         });
     }
+    // the folder it shares in a window of its own (files dropped on the card go there, too)
+    if told.is_some() {
+        let can = crate::files::takes(v);
+        ui.next_flags(ST_COMPACT | if can.is_ok() { 0 } else { ST_DISABLED });
+        ui.next_icon(IC_FOLDER);
+        if ui.button(base + 35, t("Dateien …")) & EV_ACT != 0 && can.is_ok() {
+            g.open_files(ui, &v.paired);
+        }
+        ui.tooltip(can.err().unwrap_or(t("Den Ordner öffnen, den das Gerät freigibt: Dateien hinschicken und holen. Auch auf diese Karte gezogene Dateien landen dort.")));
+    }
     if g.offer_waits(&v.paired.id) {
         busy_row(ui, base + 60, t("Wird übernommen …"));
     } else if let (false, Some(s)) = (editing, v.status.as_ref().filter(|_| v.admitted)) {
         let settable = s.offer_settable();
         ui.next_flags(ST_COMPACT | if settable { 0 } else { ST_DISABLED });
         ui.next_icon(if s.offer_locked { IC_LOCK } else { IC_EDIT });
-        if ui.button(base + 58, t("Freigabe einstellen …")) & EV_ACT != 0 && settable {
+        if ui.button(base + 58, t("Freigabe …")) & EV_ACT != 0 && settable {
             g.offer_edit = Some(state::OfferEdit::new(&v.paired.id, s));
         }
         if s.drives.is_empty() {
@@ -893,6 +944,10 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     }
     ui.box_end();
     ui.box_end();
+    if crate::files::takes(v).is_ok() {
+        let paths = crate::files::dropped_on(ui, base + 36, card);
+        g.send_files(ui, &v.paired, paths, "");
+    }
     ui.spacer(12);
 }
 
@@ -1449,6 +1504,7 @@ fn demo_status(name: &str, os: &str, cpu: (u32, u32, u32), ram_gib: (u64, u64), 
         // (the data folder only; a drive of its own is added where it has one)
         drives: alloc::vec![proto::DriveOffer { path: String::new(), lent: disk_gib.1 << 30, used: disk_gib.0 << 30, free: 182 << 30, total: 476 << 30, there: true }],
         shots: true,
+        files: String::from("/home/me/Downloads/Build Balancer"),
         ..WorkerStatus::default()
     };
     s.ram_used = (ram_gib.1 - ram_gib.0) << 30;

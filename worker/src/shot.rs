@@ -34,7 +34,7 @@ pub fn take(w: &Arc<Worker>, id: &str) {
         let file = plat::fs::join(&dir, proto::SHOT_FILE);
         let sent = bb_exec::screen::capture(&file).and_then(|(width, height)| {
             let tree = bb_sync::scan_files(&dir, &[String::from(proto::SHOT_FILE)], &w.data)?;
-            let picture = bb_sync::upload(&w.relay.fork(), &w.data, &dir, &tree, &mut |_, _| {})?.0;
+            let picture = bb_sync::upload(&w.relay.fork(), &w.data, &dir, &tree, &mut |_, _| true)?.0;
             Ok((width, height, picture))
         });
         plat::delete(&file);

@@ -16,6 +16,9 @@
 // after them comes at once.  They are used once: only by the run of the view the order names
 // (an order read again after a restart names one that is gone), each step while the view is
 // held (none after its stop), and a button the view holds down is let go at its end.
+// A fluid view (the order says "fluid": someone watches) goes another way: paint.rs makes of
+// each picture the pieces that changed, as good as the line carries them, and outbox.rs sends
+// them on a thread of its own while the next picture is taken (fluid_step).
 // Pictures of the screen switched off here end the view.  Every view is noted in the worker's
 // log: when it starts and ends, and whether the mouse and keyboard were refused.
 
@@ -28,12 +31,14 @@ use alloc::vec::Vec;
 use bb_core::client::pack_add;
 use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
-use bb_core::proto::{self, Input, LiveFrame, LiveScreen, LIVE_AHEAD, LIVE_MSG_MAX, LIVE_SECS};
+use bb_core::proto::{self, Input, LiveFrame, LiveScreen, LIVE_AHEAD, LIVE_AHEAD_FLUID, LIVE_MSG_MAX, LIVE_SECS};
 use bb_core::util::{now, tick_ms};
 use bb_exec::input::Act;
+use bb_exec::paint::{self, Painter};
 use bb_exec::screen::{self, Grab, Place, Shown};
 
 use crate::engine::Worker;
+use crate::outbox::Outbox;
 
 /// how often the screen is looked at (ms) while something happens on it, or when nothing has
 /// for IDLE_AFTER ms -- less often where a system program takes each picture (macOS, Linux
@@ -47,8 +52,20 @@ fn pace(busy: bool) -> u64 {
     }
 }
 const IDLE_AFTER: u64 = 3000;
+/// the same for a fluid view: what a picture takes to be taken, packed and sent is part of it
+/// where that is longer
+fn pace_fluid(busy: bool) -> u64 {
+    match (screen::quick(), busy) {
+        (true, true) => 60,
+        (true, false) => 200,
+        (false, true) => 100,
+        (false, false) => 600,
+    }
+}
 /// how long the screen gets to show what the mouse and keyboard did before its picture
 const SETTLE_MS: u32 = 120;
+/// the same in a fluid view, where the next picture shows what this one missed
+const SETTLE_FLUID_MS: u64 = 25;
 /// blobs sent to the relay in one request at most (bytes)
 const PACK_MAX: usize = 16 << 20;
 /// how long the thread stays after its view to let go of a button whose release did not go out
@@ -80,6 +97,10 @@ pub struct View {
     pub inline: bool,
     /// the screen it wants to see: 0 all, n the n-th of LiveFrame::screens
     pub screen: u32,
+    /// it wants a fluid view (LiveFrame::fluid), and how often it asked for all of the picture
+    /// anew
+    pub fluid: bool,
+    pub again: u64,
 }
 
 /// mouse buttons (bit 0 left, 1 right, 2 middle) at a place, in pixels of a picture of `pic`
@@ -129,6 +150,8 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
     view.until = tick_ms() + LIVE_SECS * 1000;
     view.inline = v.get("inline").and_then(Value::as_bool) == Some(true);
     view.screen = j::u64_of(v, "screen").min(64) as u32;
+    view.fluid = v.get("fluid").and_then(Value::as_bool) == Some(true);
+    view.again = j::u64_of(v, "again");
     // (the mouse and keyboard of an order are used once: by the run of the view whose frame
     // the main machine answered -- not by a new one that reads the order again)
     if j::u64_of(v, "run") == view.run {
@@ -186,9 +209,16 @@ struct Sent {
     /// the screen is not looked at again before then (tick_ms), unless the mouse and keyboard
     /// were used
     next_at: u64,
+    /// a fluid view: what the main machine has of the screen, the way there, and the last
+    /// View::again
+    painter: Painter,
+    outbox: Option<Outbox>,
+    again: u64,
 }
 
 fn run(w: &Arc<Worker>) {
+    // (a picture now and then has to be ready in time also while jobs use every processor)
+    bb_exec::sys::urgent();
     let relay = w.relay.fork();
     let (me, main) = {
         let c = w.cfg.lock();
@@ -207,7 +237,7 @@ fn run(w: &Arc<Worker>) {
     let mut served = false;
     loop {
         // what the view asks for now
-        let (session, events, seen, run, inline, screen) = {
+        let (session, events, seen, run, inline, screen, fluid, again) = {
             let mut v = w.live.lock();
             // (releases that did not go out before: tried again first)
             retry_stuck(&mut v);
@@ -244,7 +274,7 @@ fn run(w: &Arc<Worker>) {
                 break;
             }
             retry_until = 0;
-            (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run, v.inline, v.screen)
+            (v.session.clone(), core::mem::take(&mut v.events), v.seen, v.run, v.inline, v.screen, v.fluid, v.again)
         };
         if session != s.session {
             if !s.session.is_empty() {
@@ -295,9 +325,9 @@ fn run(w: &Arc<Worker>) {
                 }
             } else {
                 // (no picture yet: one, for the places to be mapped onto)
-                let pictured = match s.last {
-                    Some(_) => Ok(()),
-                    None => screen::grab_screen(&scratch, screen).map(|shown| noted(&mut s, &shown)),
+                let pictured = match s.pictures.is_empty() {
+                    false => Ok(()),
+                    true => screen::grab_screen(&scratch, screen).map(|shown| noted(&mut s, &shown)),
                 };
                 match pictured.and_then(|()| take_steps(w, &session, &mut s, &events, inline)) {
                     Ok(()) => s.input_error.clear(),
@@ -309,8 +339,20 @@ fn run(w: &Arc<Worker>) {
                         s.input_error = e;
                     }
                 }
-                plat::sleep_ms(SETTLE_MS);
+                if fluid {
+                    s.next_at = tick_ms() + SETTLE_FLUID_MS;
+                } else {
+                    plat::sleep_ms(SETTLE_MS);
+                }
             }
+        }
+        if fluid {
+            if s.again != again {
+                s.again = again;
+                s.painter.again();
+            }
+            fluid_step(w, &mut s, &Ask { session: &session, seen, run, screen, channel: &channel, aad: &aad, scratch: &scratch });
+            continue;
         }
         // a frame, if the main machine keeps up and something is to be seen -- the screen is
         // looked at every `pace` ms from one look to the next (what a look takes is part of it),
@@ -362,6 +404,93 @@ fn run(w: &Arc<Worker>) {
         // wakes this)
         wait(w, if s.n < seen + LIVE_AHEAD { s.next_at.saturating_sub(tick_ms()).clamp(10, pace) } else { pace });
     }
+}
+
+/// what a fluid view asks for, and where it goes
+struct Ask<'a> {
+    session: &'a str,
+    seen: u64,
+    run: u64,
+    screen: u32,
+    channel: &'a str,
+    aad: &'a [u8],
+    scratch: &'a str,
+}
+
+/// One look at the screen in a fluid view, when it is time for one: the pieces that changed
+/// (paint.rs) go to the outbox as a frame, as good as the line carries them.  It waits for
+/// what comes first -- the next look, the way out being free, an order -- and returns.
+fn fluid_step(w: &Arc<Worker>, s: &mut Sent, a: &Ask) {
+    if s.outbox.is_none() {
+        s.outbox = Outbox::open(w, a.channel, a.aad);
+    }
+    let Some(out) = &s.outbox else {
+        plat::log_warn("worker", "no live view of the screen: no thread for it");
+        return wait(w, 2000);
+    };
+    if let Some(e) = out.failed() {
+        plat::log_warn("worker", &format!("the live view of the screen did not reach the relay: {}", e));
+        // (the main machine may have nothing of it: all anew)
+        s.painter.again();
+        s.owed = true;
+        return wait(w, 1000);
+    }
+    let ahead = s.n.saturating_sub(a.seen);
+    if !out.ready() || ahead >= LIVE_AHEAD_FLUID {
+        // (woken by the outbox, and by the main machine's answer; not for long, as the word of
+        // it may have come just before this waits)
+        return wait(w, 10);
+    }
+    let now_ms = tick_ms();
+    if now_ms < s.next_at {
+        return wait(w, s.next_at - now_ms);
+    }
+    let head = LiveFrame { session: String::from(a.session), n: s.n + 1, time: now(), inputs: s.inputs, input_error: s.input_error.clone(), run: a.run, fluid: true, ..LiveFrame::default() };
+    let shown = match screen::grab_screen(a.scratch, a.screen) {
+        Ok(shown) => shown,
+        Err(e) => {
+            // (the machine is locked, the tool failed: said, and looked at again a little later)
+            s.painter.again();
+            out.put(alloc::vec![proto::live_message(&LiveFrame { error: e, ..head }, &[])]);
+            s.n += 1;
+            s.owed = true;
+            s.next_at = tick_ms() + 2000;
+            return;
+        }
+    };
+    noted(s, &shown);
+    let moved = shown.screen != s.shown || s.layout != s.sent_layout;
+    let (width, height) = (shown.grab.width, shown.grab.height);
+    // (the main machine falls behind: its own line carries less than this one)
+    let budget = s.outbox.as_ref().map_or(0, Outbox::budget) / if ahead > LIVE_AHEAD_FLUID / 2 { 2 } else { 1 };
+    let painted = s.painter.paint(shown.grab, budget, now_ms.max(1));
+    if painted.changed {
+        s.busy_at = now_ms;
+    }
+    s.next_at = now_ms + pace_fluid(now_ms - s.busy_at < IDLE_AFTER || s.painter.rough());
+    if painted.patches.is_empty() && !s.owed && !moved {
+        return;
+    }
+    (s.shown, s.sent_layout) = (shown.screen, s.layout);
+    let frame = LiveFrame { width, height, screens: s.screens.clone(), screen: s.shown, layout: s.layout, ..head };
+    // (what does not fit into one message goes before it, in parts)
+    let mut messages = Vec::new();
+    let mut pack = Vec::new();
+    for p in &painted.patches {
+        if !pack.is_empty() && pack.len() + paint::size(p) > LIVE_MSG_MAX - 8192 {
+            messages.push(proto::live_message(&LiveFrame { part: true, screens: Vec::new(), ..frame.clone() }, &pack));
+            pack.clear();
+        }
+        paint::write(core::slice::from_ref(p), &mut pack);
+    }
+    messages.push(proto::live_message(&frame, &pack));
+    if let Some(out) = &s.outbox {
+        out.put(messages);
+    }
+    s.n += 1;
+    // (an input_error stays in the frames until a step works again: the next frame is there
+    // too soon for anyone to read it in this one)
+    s.owed = false;
 }
 
 /// Send a frame: the tiles that travel in the messages and do not fit into the frame's go

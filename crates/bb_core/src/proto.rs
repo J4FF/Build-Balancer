@@ -12,6 +12,7 @@
 //   Shot            a picture of a worker's screen, asked for by the main machine (its status)
 //   Input           the mouse and keyboard on a worker's screen, main machine -> worker
 //   LiveFrame       the live view of a worker's screen, worker -> main machine
+//   FilesReply      the folder a worker shares: what is in it, files brought and taken
 //   Event           what happens to a job, worker -> main machine (the job's channel)
 //
 // Channel names: "<worker id>/in" is a worker's inbox, "<main id>/job/<job id>" a job's
@@ -288,6 +289,9 @@ record! {
         /// the main machine may use its mouse and keyboard in the live view (ORDER_LIVE; false:
         /// its owner switched that off, or a worker before 0.1.11)
         pub control: bool,
+        /// the folder it shares with the main machine (ORDER_FILES): its path, "all" (every
+        /// drive), or "" (none: its owner switched it off, or a worker before 0.1.14)
+        pub files: String,
         /// how each limit is held: "affinity", "job-object", "watchdog", "quota", "none"
         pub enforce_cpu: String,
         pub enforce_ram: String,
@@ -342,6 +346,11 @@ impl WorkerStatus {
     /// worker from 0.1.11 on
     pub fn knows_live(&self) -> bool {
         self.since(0, 1, 11)
+    }
+
+    /// whether it shares a folder with the main machine (ORDER_FILES): a worker from 0.1.14 on
+    pub fn knows_files(&self) -> bool {
+        self.since(0, 1, 14)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -538,6 +547,10 @@ record! {
         /// the layout of `screens` the picture was taken with: it counts up in the view
         /// whenever they change (Input::layout)
         pub layout: u32,
+        /// a frame of a fluid view (the order's "fluid"): no tiles, the message holds the
+        /// pieces of the picture that changed since the frame before (bb_exec::paint) -- each
+        /// frame and part is to be used, in their order
+        pub fluid: bool,
     }
 }
 
@@ -547,6 +560,8 @@ pub const LIVE_TILE: u32 = 256;
 pub const LIVE_SECS: u64 = 20;
 /// frames a worker sends before the main machine says it has them
 pub const LIVE_AHEAD: u64 = 3;
+/// the same in a fluid view, whose frames are small
+pub const LIVE_AHEAD_FLUID: u64 = 8;
 /// the most a message of the live view holds with its tiles inline (the relay takes 1 MiB)
 pub const LIVE_MSG_MAX: usize = 900 << 10;
 
@@ -566,13 +581,18 @@ pub fn live_message(frame: &LiveFrame, pack: &[u8]) -> Vec<u8> {
 /// the tiles a message of the live view holds: id and the tile as it travels
 pub type LiveTiles<'a> = Vec<([u8; 32], &'a [u8])>;
 
-/// A message of the live view (opened) -> its frame and the tiles it holds (None: damaged).
-pub fn live_message_read(m: &[u8]) -> Option<(LiveFrame, LiveTiles<'_>)> {
-    let (text, mut pack) = match m.iter().position(|&b| b == 0) {
+/// A message of the live view (opened) -> its frame and what follows it: a pack of tiles
+/// (live_tiles), or the pieces of a fluid view (bb_exec::paint::read).  None: damaged.
+pub fn live_message_read(m: &[u8]) -> Option<(LiveFrame, &[u8])> {
+    let (text, pack) = match m.iter().position(|&b| b == 0) {
         Some(at) => (&m[..at], &m[at + 1..]),
         None => (m, &m[m.len()..]),
     };
-    let frame = j::parse(text).and_then(|v| LiveFrame::from_json(&v))?;
+    Some((j::parse(text).and_then(|v| LiveFrame::from_json(&v))?, pack))
+}
+
+/// the tiles of a message's pack (None: damaged)
+pub fn live_tiles(mut pack: &[u8]) -> Option<LiveTiles<'_>> {
     let mut tiles = Vec::new();
     while !pack.is_empty() {
         if pack.len() < 36 {
@@ -587,7 +607,47 @@ pub fn live_message_read(m: &[u8]) -> Option<(LiveFrame, LiveTiles<'_>)> {
         tiles.push((id, &rest[..len]));
         pack = &rest[len..];
     }
-    Some((frame, tiles))
+    Some(tiles)
+}
+
+record! {
+    /// something in the folder a worker shares
+    pub struct FileItem {
+        pub name: String,
+        pub dir: bool,
+        pub size: u64,
+        /// when it was changed last (seconds since 1970)
+        pub time: i64,
+    }
+}
+
+record! {
+    /// A worker's answer to ORDER_FILES, on files_channel: several while files travel, the last
+    /// one `done`.
+    pub struct FilesReply {
+        pub done: bool,
+        /// why it was not done ("": it was)
+        pub error: String,
+        /// the folder it shares, as its own system names it
+        pub root: String,
+        /// "list": the folder asked for, below `root` ("": itself; '/' between the parts), what
+        /// is in it, and whether that is not all of it
+        pub path: String,
+        pub items: Vec<FileItem>,
+        pub more: bool,
+        /// "put": what is there already and was to stay (nothing was written then)
+        pub there: Vec<String>,
+        /// "get": the files as a tree at the relay
+        pub tree: TreeRef,
+        /// how far it is (bytes)
+        pub moved: u64,
+        pub total: u64,
+    }
+}
+
+/// the channel a worker answers one order for its files on
+pub fn files_channel(main: &str, worker: &str, id: &str) -> String {
+    format!("{}/files/{}/{}", main, worker, id)
 }
 
 /// the channel a worker sends the live view of its screen to: an inbox of the main machine
@@ -722,8 +782,22 @@ pub const ORDER_SHOT: &str = "screenshot";
 /// answers with a frame after them.  Pictures of the screen switched off there
 /// (WorkerStatus::shots) switch this off too.  From 0.1.13 on: "inline": true asks for the
 /// tiles in the messages (live_message) instead of at the relay, and "screen": n for the n-th
-/// of the frame's `screens` only (0: all); a worker before passes both over.
+/// of the frame's `screens` only (0: all); a worker before passes both over.  From 0.1.14 on:
+/// "fluid": true asks for a fluid view (LiveFrame::fluid), and "again": a number that counts up
+/// when the main machine's picture is of no use any more (a message was damaged): the next
+/// frame brings all of it.
 pub const ORDER_LIVE: &str = "screen.live";
+/// The folder the worker shares (WorkerStatus::files): {"id": the answers' channel
+/// (files_channel), "op", "path": a folder below the shared one ("": itself)} and
+///   "list"                     what is in it
+///   "put"    "tree", "replace" write the tree's files there; one that is there already stops
+///                              all of it unless "replace" is true
+///   "get"    "names", "most"   the files and folders of these names in it, as a tree of so many
+///                              bytes at the most (0: any)
+///   "mkdir"  "names"           make the folders
+///   "stop"                     the order `id` is given up
+/// Known from 0.1.14 on.
+pub const ORDER_FILES: &str = "files";
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet

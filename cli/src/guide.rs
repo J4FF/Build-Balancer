@@ -127,6 +127,11 @@ job waits for, when your person asks for it: click X Y (pixels of the screenshot
 X Y -3, key enter, key ctrl+s, type TEXT; -o brings the screen afterwards.  Look before
 every click (bb screenshot), and click nothing your person did not ask for.  Where its
 owner switched that off (\"control\": false in bb workers --json) it is refused.
+bb files NAME lists the folder a worker shares; bb files NAME put FILE.. [--to FOLDER]
+brings files there, bb files NAME get NAME.. [-o FOLDER] brings them here (for a project's
+files use bb run: it sends what changed and brings the outputs).  Nothing is written over
+without --replace.  Where its owner shares none (\"files\": \"\" in bb workers --json) it is
+refused.
 
 Rules of thumb.
   - Look at bb workers before every batch: owners change what they lend, machines go offline.

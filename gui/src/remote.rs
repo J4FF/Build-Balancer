@@ -2,10 +2,12 @@
 // machine's mouse and keyboard going there (bb_main::live)
 //
 // The window shows the worker's screen as the last frame showed it, as large as the window
-// lets it.  A click, the wheel and the keys over it go to the worker as they happen; the next
-// frame shows what they did.  The view waits on JFLib's blocking pool one frame at a time:
-// the Live goes into the task and comes back with the frame (remote_next), and the orders
-// that carry the mouse and keyboard do the same (remote_send).  Closing the window ends the
+// lets it -- of several screens the main one first.  A click, the wheel and the keys over it go
+// to the worker as they happen, and where the pointer is while the picture has the keyboard;
+// the next frame shows what they did.  The view waits on JFLib's blocking pool for the newest
+// frame: the Live goes into the task and comes back with it (remote_next; the Live's own
+// threads read and unpack what comes), and the orders that carry the mouse and keyboard do
+// the same (remote_send).  Closing the window ends the
 // view at the worker.  Where its owner switched the mouse and keyboard off, the window only
 // shows the screen.  Above the picture: how many frames come a second, a button for each of
 // the machine's screens where it has several (and one for all of them, where its pictures
@@ -37,8 +39,8 @@ const QUEUE_MAX: usize = 256;
 /// a press this soon after the last one, this close to it, counts as its next click (ms, px)
 const DOUBLE_MS: u64 = 500;
 const DOUBLE_PX: i32 = 4;
-/// a drag tells where the pointer is this often at most (ms)
-const DRAG_MS: u64 = 60;
+/// a drag, and the pointer over the picture, tell where it is this often at most (ms)
+const DRAG_MS: u64 = 50;
 /// text typed this soon after the last shows as one (ms)
 const TYPED_MS: u64 = 2000;
 /// how long the app waits, when it closes, for the worker to be told that the view ends (ms)
@@ -169,6 +171,11 @@ impl Remote {
                 last.text.push_str(&e.text);
                 true
             }
+            // (where the pointer was before it is where it is now tells nobody anything)
+            Some(last) if last.kind == "move" && e.kind == "move" => {
+                *last = e;
+                true
+            }
             _ if room => {
                 self.queue.push(e);
                 true
@@ -185,7 +192,10 @@ impl Remote {
 /// copy of its own then, and the window's surface can take the next frame's pixels in place --
 /// a new one would make the view show the whole picture again, whatever was zoomed.
 fn surface_of(live: &Live) -> gfx::Surface {
-    let (w, h, px) = live.picture();
+    live.picture(surface_from)
+}
+
+fn surface_from(w: u32, h: u32, px: &[u8]) -> gfx::Surface {
     let mut sf = gfx::Surface::new(w as i32, h as i32, gfx::FMT_XRGB);
     let (row, stride) = (w as usize * 4, sf.stride as usize);
     for y in 0..h as usize {
@@ -232,7 +242,7 @@ impl Gui {
         let (dir, worker) = (self.main_dir.clone(), worker.clone());
         self.remote_open = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
-            Live::open(&ctx, &worker, false)
+            Live::open(&ctx, &worker, false, true)
         })));
     }
 
@@ -301,6 +311,11 @@ impl Gui {
                                     }
                                 }
                                 if f.screens.len() > 1 && f.screen == 0 {
+                                    // (the view opens on the main screen: three of them in one
+                                    // picture are small to read and three times as much to send)
+                                    if !rm.all_screens && rm.want_screen.is_none() {
+                                        rm.want_screen = f.screens.iter().position(|s| s.primary).map(|i| i as u32 + 1);
+                                    }
                                     rm.all_screens = true;
                                 }
                                 rm.error.clear();
@@ -346,18 +361,7 @@ impl Gui {
     /// wait for the next frame of the view
     fn next_frame(&mut self, ui: &mut Ui, mut live: Live) {
         self.remote_next = Some(ui.spawn(spawn_blocking(move || {
-            // (the relay may be away for a moment: the view goes on after it)
-            let mut tries = 0;
-            let frame = loop {
-                match live.next(5) {
-                    Ok(f) => break f,
-                    Err(e) if tries >= 2 => return Err(e),
-                    Err(_) => {
-                        tries += 1;
-                        plat::sleep_ms(1000);
-                    }
-                }
-            };
+            let frame = live.next(5)?;
             let sf = frame.as_ref().filter(|f| f.error.is_empty()).map(|_| surface_of(&live));
             Ok((live, frame, sf))
         })));
@@ -450,6 +454,7 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
     let title = tf("Fernsteuerung: {}", &[&r.worker.name]);
     let busy = g.remote_open.is_some();
     let mut reconnect = false;
+    let mut dropped: Vec<String> = Vec::new();
     if ui.window_begin(id::REMOTE, &title, Some(&open), WF_APP | WF_RESIZABLE, Some(&rect)) {
         ui.titlebar_begin(&title, IC_POINTER);
         ui.titlebar_end();
@@ -555,6 +560,10 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
                 ui.canvas_label(&tf("Bildschirm von „{}“", &[&r.worker.name]));
                 let inp = ui.canvas(id::REMOTE + 11, None, 0, 0);
                 let (ev, x, y, pressed, released, held, mut wx, mut wy, mods) = (inp.ev, inp.x, inp.y, inp.pressed, inp.released, inp.btn, inp.wheel_x, inp.wheel_y, inp.mods);
+                // (files dropped on the picture go to the folder the device shares)
+                if ui.drop_target(id::REMOTE + 12, DT_FILES) & DS_DROP != 0 {
+                    dropped = ui.drop_list().to_vec();
+                }
                 if !r.focused {
                     r.focused = true;
                     ui.focus_quiet(id::REMOTE + 11);
@@ -585,8 +594,11 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
         ui.box_end();
     }
     ui.window_end();
+    let w = r.worker.clone();
+    if !dropped.is_empty() {
+        g.send_files(ui, &w, dropped, "");
+    }
     if reconnect {
-        let w = r.worker.clone();
         g.open_remote(ui, &w);
     }
 }
@@ -692,7 +704,10 @@ fn take_input(ui: &mut Ui, r: &mut Remote, sf: &gfx::Surface, area: [i32; 4], ev
         }
     }
     // a drag: where the pointer is, now and then
-    if held & r.down != 0 && (px, py) != (r.drag.1, r.drag.2) && t_now - r.drag.0 >= DRAG_MS {
+    // -- and without one, while the picture has the keyboard: menus and buttons there show
+    // what lies under the pointer (a worker before 0.1.14 stops for every step: not there)
+    let over = r.frame.fluid && inside && r.down == 0 && held == 0 && ev & EV_FOCUS != 0;
+    if (held & r.down != 0 || over) && (px, py) != (r.drag.1, r.drag.2) && t_now - r.drag.0 >= DRAG_MS {
         r.drag = (t_now, px, py);
         r.push(at("move"), r.last.clone());
     }
