@@ -565,11 +565,15 @@ dropped fails with a message that says so, and sending the project again repairs
   for a thread that has not started yet on a machine that builds. The outbox sends on a
   thread of its own while the next picture is taken, and measures the line on each message
   (its bytes over the time beyond the relay's answer): a frame's budget is what goes in
-  80 ms, the answer included. At most eight frames are ahead of `seen`, and the budget is
-  halved from five on (the main machine's own line is the narrow one then). A message that did
-  not arrive makes the next picture a whole one; a main machine that could not use a piece
-  asks for that (`again`). There, one thread reads and unpacks, another answers, and the
-  window takes the newest picture when it draws. Main machines and workers before 0.1.14 do
+  80 ms, the answer included. At most eight frames are at the relay and not `seen`, and the
+  budget is halved from five on (the main machine's own line is the narrow one then). Each
+  frame builds on the one before: it says how many parts went before it (`parts`) and whether
+  it is all of the picture (`whole`). One that did not reach the relay takes the one made
+  meanwhile with it, and the next is a whole one; so it is when a frame is not answered for
+  10 s. The main machine puts a frame in place at once when all of it is there and the one
+  before is, else it shows nothing of it and asks for a whole one (`again`). There, one thread
+  reads and unpacks, another answers, and the window takes the newest frame with the picture
+  of that very frame. Main machines and workers before 0.1.14 do
   not know `fluid` and go on with the tiles above.
 - **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the
   app's `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`,
@@ -581,13 +585,19 @@ dropped fails with a message that says so, and sending the project again repairs
   each chunk is checked against its id. `Config::files` says what is shared: "" a folder
   "Build Balancer" in the downloads of the worker's user (in the data folder for a service
   without one), a path, "all" or "no"; the status tells it (`files`), and only the machine
-  itself sets it. A path from the main machine has to be a plain relative one
-  (`util::rel_ok`), and each part of it has to be a folder of its own: a link is no way out of
-  the shared folder (with "all" there is no out, and links are followed). Before anything is
-  written the tree is compared with what is there (`named::in_the_way`): another file of the
-  same name stops all of it unless the order says `replace`, and a link or a file where a
-  folder belongs always does -- a workspace is the program's own and `transfer::apply` makes
-  room in it, this folder is somebody's. The disk keeps 1 GiB free. The relay keeps
+  itself sets it. The shared folder is opened (it is no link itself) and everything below is
+  reached from that handle (`plat::fs::Dir`), never through a link, also when one takes a
+  folder's place while files travel; with "all" there is no out, and links are followed on the
+  way to a folder. A path from the main machine has to be a plain relative one
+  (`util::rel_ok`). `named::lay` writes: first it compares the tree with what is there, and
+  another file of the same name stops all of it unless the order says `replace`; a link, or a
+  file where a folder belongs, always does, and so do two names of the tree that are one on
+  this machine ("a" and "A" on Windows). Nothing is ever removed -- a workspace is the
+  program's own and `transfer::apply` makes room in it, this folder is somebody's. Each file is
+  written beside its place and moved there when it is complete; a free name is taken by making
+  the file, which fails where something came up meanwhile. The disk keeps 1 GiB free, also
+  when several transfers are on their way to it. An answer comes every 15 s at least, however
+  long a step takes: the main machine gives up after 90 s of silence. The relay keeps
   `--store-limit` of blobs and drops the oldest, so no more than half of that goes at once.
 - **The screen of a Linux desktop** (`bb_exec::desk`). No program has to be installed for
   the pictures or the mouse and keyboard: the worker speaks what the desktop offers itself,

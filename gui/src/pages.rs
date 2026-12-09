@@ -477,8 +477,15 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
         ui.box_end();
         let (open, mut path) = (g.share_pick.clone(), String::new());
         if ui.filedlg(id::SHARE_FILEDLG, FD_FOLDER, &open, &mut path, 1024, &[]) & EV_ACT != 0 && !path.is_empty() {
-            c.files = config::clean_path(&path);
-            changed |= EV_ACT << 1;
+            match config::files_folder(&path) {
+                Ok(p) => {
+                    c.files = p;
+                    changed |= EV_ACT << 1;
+                }
+                Err(e) => {
+                    ui.toast(IB_WARNING, t("Dieser Ordner geht nicht"), &e, 0);
+                }
+            }
         }
     }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);

@@ -55,6 +55,8 @@ pub mod id {
     pub const FILES: u32 = 9200;
     pub const FILES_FILEDLG: u32 = 0x18000;
     pub const FILES_LIST: u32 = 0x20000;
+    /// which devices get the files that were dropped: the list, + 1 per device
+    pub const FILES_TO: u32 = 0x24000;
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;

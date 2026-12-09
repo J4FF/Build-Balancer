@@ -2,8 +2,11 @@
 //
 //   Outbox::open(w, channel, aad)    a thread of its own sends them, in their order
 //   out.ready()                      it takes the next frame (the one before is on its way)
-//   out.put(messages)                the messages of a frame, sealed there
+//   out.put(n, messages) -> bool     the messages of frame n, sealed there (false: the one
+//                                    before did not arrive, and this one builds on it)
 //   out.failed() -> Option<String>   one did not arrive: what follows builds on nothing
+//   out.ahead(seen) -> u64           frames on their way, or at the relay and not seen yet
+//   out.lost() -> bool               one of those has been there for so long that it is lost
 //   out.budget() -> usize            what a frame may take (bytes), so that FRAME_MS is enough
 //                                    for it on this line
 //
@@ -35,10 +38,19 @@ const BUDGET: (f64, f64) = (12_000.0, 600_000.0);
 const LINE: f64 = 500.0;
 /// messages smaller than this tell how long an answer takes, larger ones what the line carries
 const SMALL: usize = 8_000;
+/// a frame at the relay that the main machine does not name for this long (ms) is lost: it
+/// answers a frame at once
+const LOST_MS: u64 = 10_000;
 
 #[derive(Default)]
 struct State {
-    next: Option<Vec<Vec<u8>>>,
+    /// a frame's number and messages
+    next: Option<(u64, Vec<Vec<u8>>)>,
+    /// one is being sent
+    going: bool,
+    /// the frames that reached the relay and that the main machine has not named yet, and when
+    /// they did (tick_ms)
+    there: Vec<(u64, u64)>,
     failed: Option<String>,
     /// bytes a ms
     line: f64,
@@ -79,9 +91,35 @@ impl Outbox {
         self.shared.st.lock().next.is_none()
     }
 
-    pub fn put(&self, messages: Vec<Vec<u8>>) {
-        self.shared.st.lock().next = Some(messages);
+    pub fn put(&self, n: u64, messages: Vec<Vec<u8>>) -> bool {
+        let mut st = self.shared.st.lock();
+        // (one failed while this frame was made: failed() has not told it yet)
+        if st.failed.is_some() {
+            return false;
+        }
+        st.next = Some((n, messages));
+        drop(st);
         self.shared.wake.notify_all();
+        true
+    }
+
+    /// The frames the main machine has not seen, up to `seen` it has.  Those that never reached
+    /// the relay do not count: nobody will ever name them.
+    pub fn ahead(&self, seen: u64) -> u64 {
+        let mut st = self.shared.st.lock();
+        st.there.retain(|f| f.0 > seen);
+        st.there.len() as u64 + st.going as u64 + st.next.is_some() as u64
+    }
+
+    /// Whether a frame is lost between the relay and the main machine; asked once for each.
+    /// (The next frame would tell it there, but nothing may move any more.)
+    pub fn lost(&self) -> bool {
+        let mut st = self.shared.st.lock();
+        let lost = st.there.first().is_some_and(|f| tick_ms().saturating_sub(f.1) > LOST_MS);
+        if lost {
+            st.there.clear();
+        }
+        lost
     }
 
     pub fn failed(&self) -> Option<String> {
@@ -107,13 +145,14 @@ fn send(w: &Arc<Worker>, channel: &str, aad: &[u8], s: &Shared) {
         s.st.lock().answer = least;
     }
     loop {
-        let messages = {
+        let (n, messages) = {
             let mut st = s.st.lock();
             loop {
                 if st.stop {
                     return;
                 }
                 if let Some(m) = st.next.take() {
+                    st.going = true;
                     break m;
                 }
                 st = s.wake.wait(st);
@@ -132,16 +171,20 @@ fn send(w: &Arc<Worker>, channel: &str, aad: &[u8], s: &Shared) {
         }
         let took = (tick_ms() - start).max(1) as f64;
         let mut st = s.st.lock();
+        st.going = false;
         if failed.is_some() {
             st.failed = failed;
             // (what waits builds on what did not arrive)
             st.next = None;
-        } else if bytes < SMALL {
-            // (slowly up again: a line may have become a longer one)
-            st.answer = if took < st.answer { took } else { st.answer * 0.98 + took * 0.02 };
         } else {
-            let line = bytes as f64 / (took - st.answer * parts as f64).max(took * 0.2).max(1.0);
-            st.line = st.line * 0.6 + line.min(20_000.0) * 0.4;
+            st.there.push((n, tick_ms()));
+            if bytes < SMALL {
+                // (slowly up again: a line may have become a longer one)
+                st.answer = if took < st.answer { took } else { st.answer * 0.98 + took * 0.02 };
+            } else {
+                let line = bytes as f64 / (took - st.answer * parts as f64).max(took * 0.2).max(1.0);
+                st.line = st.line * 0.6 + line.min(20_000.0) * 0.4;
+            }
         }
         drop(st);
         w.live_wake.notify_all();

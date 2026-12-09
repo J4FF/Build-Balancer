@@ -435,7 +435,11 @@ fn fluid_step(w: &Arc<Worker>, s: &mut Sent, a: &Ask) {
         s.owed = true;
         return wait(w, 1000);
     }
-    let ahead = s.n.saturating_sub(a.seen);
+    let ahead = out.ahead(a.seen);
+    if out.lost() {
+        s.painter.again();
+        s.owed = true;
+    }
     if !out.ready() || ahead >= LIVE_AHEAD_FLUID {
         // (woken by the outbox, and by the main machine's answer; not for long, as the word of
         // it may have come just before this waits)
@@ -451,8 +455,9 @@ fn fluid_step(w: &Arc<Worker>, s: &mut Sent, a: &Ask) {
         Err(e) => {
             // (the machine is locked, the tool failed: said, and looked at again a little later)
             s.painter.again();
-            out.put(alloc::vec![proto::live_message(&LiveFrame { error: e, ..head }, &[])]);
-            s.n += 1;
+            if out.put(head.n, alloc::vec![proto::live_message(&LiveFrame { error: e, ..head }, &[])]) {
+                s.n += 1;
+            }
             s.owed = true;
             s.next_at = tick_ms() + 2000;
             return;
@@ -472,7 +477,7 @@ fn fluid_step(w: &Arc<Worker>, s: &mut Sent, a: &Ask) {
         return;
     }
     (s.shown, s.sent_layout) = (shown.screen, s.layout);
-    let frame = LiveFrame { width, height, screens: s.screens.clone(), screen: s.shown, layout: s.layout, ..head };
+    let mut frame = LiveFrame { width, height, screens: s.screens.clone(), screen: s.shown, layout: s.layout, whole: painted.whole, ..head };
     // (what does not fit into one message goes before it, in parts)
     let mut messages = Vec::new();
     let mut pack = Vec::new();
@@ -483,9 +488,13 @@ fn fluid_step(w: &Arc<Worker>, s: &mut Sent, a: &Ask) {
         }
         paint::write(core::slice::from_ref(p), &mut pack);
     }
+    frame.parts = messages.len() as u32;
     messages.push(proto::live_message(&frame, &pack));
-    if let Some(out) = &s.outbox {
-        out.put(messages);
+    if !s.outbox.as_ref().is_some_and(|out| out.put(frame.n, messages)) {
+        // (the frame before did not arrive, and this one builds on it: the next step hears
+        // that and begins anew, with this number)
+        s.owed = true;
+        return;
     }
     s.n += 1;
     // (an input_error stays in the frames until a step works again: the next frame is there

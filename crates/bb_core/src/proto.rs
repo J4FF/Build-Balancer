@@ -551,6 +551,10 @@ record! {
         /// pieces of the picture that changed since the frame before (bb_exec::paint) -- each
         /// frame and part is to be used, in their order
         pub fluid: bool,
+        /// fluid: how many parts went before this message, and whether frame and parts are all
+        /// of the picture (else the frame before, n - 1, has to be in place)
+        pub parts: u32,
+        pub whole: bool,
     }
 }
 

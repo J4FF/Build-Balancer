@@ -191,10 +191,6 @@ impl Remote {
 /// The screen of a live view as a surface the window can show.  XRGB: the image view draws a
 /// copy of its own then, and the window's surface can take the next frame's pixels in place --
 /// a new one would make the view show the whole picture again, whatever was zoomed.
-fn surface_of(live: &Live) -> gfx::Surface {
-    live.picture(surface_from)
-}
-
 fn surface_from(w: u32, h: u32, px: &[u8]) -> gfx::Surface {
     let mut sf = gfx::Surface::new(w as i32, h as i32, gfx::FMT_XRGB);
     let (row, stride) = (w as usize * 4, sf.stride as usize);
@@ -361,9 +357,9 @@ impl Gui {
     /// wait for the next frame of the view
     fn next_frame(&mut self, ui: &mut Ui, mut live: Live) {
         self.remote_next = Some(ui.spawn(spawn_blocking(move || {
-            let frame = live.next(5)?;
-            let sf = frame.as_ref().filter(|f| f.error.is_empty()).map(|_| surface_of(&live));
-            Ok((live, frame, sf))
+            // (the surface is the picture of that very frame: a click is mapped with both)
+            let (frame, sf) = live.next(5, |f, w, h, px| f.error.is_empty().then(|| surface_from(w, h, px)))?.unzip();
+            Ok((live, frame, sf.flatten()))
         })));
     }
 

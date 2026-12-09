@@ -341,6 +341,9 @@ impl Gui {
                 (s, _) if s == Stage::Reading as u32 => {
                     if done > 0 { tf("wird gelesen: {}", &[&size_text(done)]) } else { String::from(t("wird vorbereitet …")) }
                 }
+                (s, _) if s == Stage::Comparing as u32 => {
+                    if done > 0 { tf("wird mit dem verglichen, was schon da ist: {}", &[&size_text(done)]) } else { String::from(t("wird vorbereitet …")) }
+                }
                 (s, true) if s == Stage::Up as u32 => tf("1 von 2 · wird gesendet: {} von {}", &[&size_text(done), &size_text(total)]),
                 (_, true) => tf("2 von 2 · das Gerät holt sie: {} von {}", &[&size_text(done), &size_text(total)]),
                 (s, false) if s == Stage::Up as u32 => tf("1 von 2 · das Gerät sendet: {} von {}", &[&size_text(done), &size_text(total)]),
@@ -589,8 +592,17 @@ pub fn dialogs(g: &mut Gui, ui: &mut Ui) {
         let n = g.files.dropped.len();
         let first = g.files.dropped.first().map_or("", |p| p.rsplit(['/', '\\']).next().unwrap_or(p));
         ui.text(TS_BODY | TX_WRAP, &if n == 1 { tf("„{}“ landet dort in dem Ordner, den das Gerät freigibt.", &[first]) } else { tf("{} Dateien und Ordner landen dort in dem Ordner, den das Gerät freigibt.", &[&format!("{}", n)]) });
-        for (i, (w, on)) in g.files.wanted.iter_mut().enumerate().take(32) {
-            ui.checkbox(id::DIALOG + 20 + i as u32, &w.name, on);
+        // (every one of them can be seen: what is ticked gets the files)
+        let many = g.files.wanted.len() > 10;
+        if many {
+            ui.next_size(-1, 320);
+            ui.scroll_begin(id::FILES_TO, SC_V | BOX_V);
+        }
+        for (i, (w, on)) in g.files.wanted.iter_mut().enumerate() {
+            ui.checkbox(id::FILES_TO + 1 + i as u32, &w.name, on);
+        }
+        if many {
+            ui.scroll_end();
         }
         if ui.dialog_buttons(Some(t("Verteilen")), None, Some(t("Abbrechen"))) == DLG_PRIMARY {
             let paths = core::mem::take(&mut g.files.dropped);

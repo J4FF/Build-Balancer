@@ -21,7 +21,8 @@ use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, FilesReply, TreeRef};
 use bb_core::util::{size_text, tick_ms};
-use bb_sync::{Apply, Known};
+use bb_sync::Lay;
+use plat::fs::Dir;
 
 /// what put() and get() end with when `on` said to stop
 pub use bb_sync::STOPPED;
@@ -33,12 +34,14 @@ const SILENT_MS: u64 = 90_000;
 /// this machine's disk keeps this much free, whatever is fetched
 const RESERVE: u64 = 512 << 20;
 
-/// what is being done: the files are read where they are, go to the relay, come from it
+/// what is being done: the files are read where they are, go to the relay, are compared with
+/// what is there already, come from the relay
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Stage {
     #[default]
     Reading,
     Up,
+    Comparing,
     Down,
 }
 
@@ -160,14 +163,15 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
     let mut all = Moved::default();
     let most = most(ctx);
     for (dir, names) in &from {
-        let (tree, skipped) = bb_sync::gather(dir, names, &ctx.data, &mut |read| on(Stage::Reading, read, 0))?;
+        let dir = Dir::open(dir).ok_or_else(|| format!("{} cannot be opened", dir))?;
+        let (tree, skipped) = bb_sync::gather(&dir, names, &ctx.data, &mut |read| on(Stage::Reading, read, 0))?;
         if most > 0 && tree.bytes() > most {
             return Err(format!("{} at once is more than the relay keeps ({} at most): send it in parts", size_text(tree.bytes()), size_text(most)));
         }
         let (files, bytes) = (tree.files.len() as u64, tree.bytes());
-        let (tref, _) = bb_sync::upload(&ctx.relay, &ctx.data, dir, &tree, &mut |done, total| on(Stage::Up, done, total))?;
+        let (tref, _) = bb_sync::send(&ctx.relay, &ctx.data, &dir, &tree, &mut |done, total| on(Stage::Up, done, total))?;
         let fields = j::obj([("path", j::s(folder)), ("tree", tref.to_json()), ("replace", Value::Bool(replace))]);
-        let r = ask(ctx, worker, "put", fields, &mut |done, total| on(Stage::Down, done, total))?;
+        let r = ask(ctx, worker, "put", fields, &mut |done, total| on(down(total), done, total))?;
         all.to = shown(&r);
         all.skipped += skipped;
         if r.there.is_empty() {
@@ -189,14 +193,17 @@ pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to:
     if !plat::mkdir(to) && plat::file_exists(to) != 2 {
         return Err(format!("{} cannot be made", to));
     }
-    let there = bb_sync::in_the_way(to, &t, &ctx.data)?;
-    if !there.is_empty() && !replace {
-        return Ok(Moved { to: String::from(to), there, ..Moved::default() });
+    let dir = Dir::open(to).ok_or_else(|| format!("{} cannot be opened", to))?;
+    let r = bb_sync::lay(&ctx.relay, &ctx.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut |done, total| on(down(total), done, total))?;
+    if !r.there.is_empty() && !replace {
+        return Ok(Moved { to: String::from(to), there: r.there, ..Moved::default() });
     }
-    let free = plat::fs::free_space(to).map_or(u64::MAX, |f| f.0);
-    let how = Apply { delete: false, compare: true, budget: free.saturating_sub(RESERVE) };
-    bb_sync::apply(&ctx.relay, &ctx.data, to, &t, &mut Known::default(), &how, &mut |done, total| on(Stage::Down, done, total))?;
     Ok(Moved { files: tree.files, bytes: tree.bytes, to: String::from(to), ..Moved::default() })
+}
+
+/// what lay() does: how much there is to write is known once it compared
+fn down(total: u64) -> Stage {
+    if total == 0 { Stage::Comparing } else { Stage::Down }
 }
 
 /// the folder an answer is about, as its machine names it

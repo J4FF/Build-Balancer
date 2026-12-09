@@ -498,6 +498,7 @@ fn files(args: &[String], json: bool) -> CmdResult {
             let what = match stage {
                 Stage::Reading => "reading",
                 Stage::Up => "sending",
+                Stage::Comparing => "comparing with what is there:",
                 Stage::Down => "writing",
             };
             say(&if total > 0 { format!("{} {} of {}", what, size_text(done), size_text(total)) } else { format!("{} {}", what, size_text(done)) });
@@ -597,15 +598,17 @@ fn input_on(live: &mut bb_main::live::Live, step: &mut bb_core::proto::Input, ou
     if !live.control {
         return Err(format!("the owner of \"{}\" switched its mouse and keyboard off (there: bb-worker config --control yes)", name));
     }
-    let frame = |live: &mut bb_main::live::Live, after: u64| -> Result<bb_core::proto::LiveFrame, String> {
+    // the first frame after so many steps, and its picture as a PNG file where one is wanted
+    let frame = |live: &mut bb_main::live::Live, after: u64, png: bool| -> Result<(bb_core::proto::LiveFrame, Vec<u8>), String> {
         let end = bb_core::util::tick_ms() + 60_000;
         loop {
-            if let Some(f) = live.next(5)? {
+            let look = |f: &bb_core::proto::LiveFrame, w: u32, h: u32, px: &[u8]| if png && f.error.is_empty() && f.inputs >= after { bb_exec::screen::png(w, h, px) } else { Vec::new() };
+            if let Some((f, file)) = live.next(5, look)? {
                 if !f.error.is_empty() {
                     return Err(format!("\"{}\" shows no picture of its screen: {}", name, f.error));
                 }
                 if f.inputs >= after {
-                    return Ok(f);
+                    return Ok((f, file));
                 }
             }
             if bb_core::util::tick_ms() > end {
@@ -614,17 +617,17 @@ fn input_on(live: &mut bb_main::live::Live, step: &mut bb_core::proto::Input, ou
         }
     };
     // the places are pixels of the picture the worker sends, of the screen it shows
-    let first = frame(live, 0)?;
+    let (first, _) = frame(live, 0, false)?;
     (step.w, step.h, step.screen, step.layout) = (first.width, first.height, first.screen, first.layout);
     live.orders().send(core::slice::from_ref(step))?;
-    let after = frame(live, first.inputs + 1)?;
+    let (after, picture) = frame(live, first.inputs + 1, out_file.is_some())?;
     if !after.input_error.is_empty() {
         return Err(format!("the mouse and keyboard of \"{}\" did nothing: {}", name, after.input_error));
     }
     let file = match out_file {
         Some(f) => {
             let f = bb_core::util::abs_path(f);
-            if !bb_core::util::put_file(&f, &live.png()) {
+            if !bb_core::util::put_file(&f, &picture) {
                 return Err(format!("{} cannot be written", f));
             }
             Some(f)

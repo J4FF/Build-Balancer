@@ -131,6 +131,9 @@ pub fn read(mut b: &[u8]) -> Option<Vec<Patch>> {
 
 // ------------------------------------------------------------------ the side that shows it
 
+/// the most pixels a picture has (512 MiB of them: four screens of 8K beside each other)
+const PIXELS_MAX: usize = 1 << 27;
+
 /// the picture on the other side: width, height, B, G, R, 255 for each pixel
 #[derive(Default)]
 pub struct Canvas {
@@ -140,14 +143,19 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// a picture of this size from now on (an unchanged size keeps what is there)
+    /// a picture of this size from now on (an unchanged size keeps what is there); None: too
+    /// large, or no memory for it -- what is there stays
     pub fn sized(&mut self, width: u32, height: u32) -> Option<()> {
         if width == 0 || height == 0 || width > SIDE_MAX || height > SIDE_MAX {
             return None;
         }
         if (self.width, self.height) != (width, height) {
-            (self.width, self.height) = (width, height);
-            self.px = [0, 0, 0, 255].repeat(width as usize * height as usize);
+            let pixels = (width as usize).checked_mul(height as usize).filter(|&n| n <= PIXELS_MAX)?;
+            let mut px: Vec<u8> = Vec::new();
+            px.try_reserve_exact(pixels * 4).ok()?;
+            px.resize(pixels * 4, 0);
+            px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+            (self.width, self.height, self.px) = (width, height, px);
         }
         Some(())
     }
@@ -250,6 +258,8 @@ pub struct Painted {
     pub patches: Vec<Patch>,
     /// the picture differs from the last one (false: what is there only got sharper)
     pub changed: bool,
+    /// the patches are all of the picture: it needs nothing that was there before
+    pub whole: bool,
 }
 
 /// what the other side has of the screen
@@ -288,7 +298,8 @@ impl Painter {
         let g = Arc::new(g);
         let (across, down) = (g.width.div_ceil(BLOCK), g.height.div_ceil(BLOCK));
         let last = self.last.take().filter(|l| l.width == g.width && l.height == g.height);
-        if last.is_none() {
+        let whole = last.is_none();
+        if whole {
             (self.across, self.down) = (across, down);
             self.rough = alloc::vec![0; (across * down) as usize];
         }
@@ -359,7 +370,7 @@ impl Painter {
                 self.mark(r, 0);
             }
         }
-        Painted { patches, changed }
+        Painted { patches, changed, whole }
     }
 
     /// what went up or down since the last picture: copies of it, and their blocks no longer

@@ -4,14 +4,15 @@
 //                             for the view
 //   live.orders()             a LiveOrders, which sends the mouse and keyboard (it may go to
 //                             another thread: live.next waits)
-//   live.next(wait)           the newest frame that came since, its picture in place
-//   live.picture(f)           the screen as it is now: f(width, height, B, G, R, 255 pixels)
+//   live.next(wait, look)     the newest frame that came since, and what look(frame, width,
+//                             height, B, G, R, 255 pixels) makes of its picture
 //   live.stop()               end the view at the worker, remove its channel
 //
 // The worker sends a frame whenever its screen changed (proto::ORDER_LIVE, LiveFrame).  In a
 // fluid view (a worker from 0.1.14 on) its message holds the pieces that changed, rough while
-// something moves and sharp once it rests (bb_exec::paint): each is put in place, in their
-// order.  Otherwise a frame is a list of tiles; those that are new travel in its messages
+// something moves and sharp once it rests (bb_exec::paint): they are put in place together
+// when all of the frame is there, and a frame that misses something is made up for by a whole
+// one the worker is asked for.  Otherwise a frame is a list of tiles; those that are new travel in its messages
 // ("inline"; a worker before 0.1.13 puts each at the relay as a blob of the data key, fetched
 // from there).  Two threads serve the view, so that nothing waits for anything else: one reads
 // the channel and puts the pictures in place, one answers the newest frame with its number
@@ -34,7 +35,7 @@ use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, Input, LiveFrame, LIVE_TILE};
 use bb_core::util::tick_ms;
 use bb_exec::{paint, screen};
-use plat::sync::{Condvar, Mutex};
+use plat::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::conf::{Ctx, PairedWorker};
 
@@ -130,8 +131,17 @@ impl LiveOrders {
 struct Shared {
     st: Mutex<State>,
     wake: Condvar,
-    /// the picture in place (its lock is taken after `st`'s or alone, never before it)
+    /// The picture in place.  It changes together with State::frame, under this lock: the
+    /// frame that waits there is always the one the picture shows.  (Taken before `st`'s lock
+    /// or alone, never after it.)
     picture: Mutex<paint::Canvas>,
+}
+
+/// `f` and the picture just put in place are there for next()
+fn show(shared: &Shared, f: LiveFrame, picture: MutexGuard<paint::Canvas>) {
+    shared.st.lock().frame = Some(f);
+    drop(picture);
+    shared.wake.notify_all();
 }
 
 #[derive(Default)]
@@ -217,6 +227,9 @@ impl Live {
             tiles: Vec::new(),
             have: BTreeMap::new(),
             pending: BTreeMap::new(),
+            coming: Coming::default(),
+            placed: None,
+            asked: false,
         };
         // (made before its threads: dropped, it ends them)
         let live = Live { worker: worker.clone(), relay: ctx.relay.fork(), channel, orders: orders.clone(), control: s.control, shared: shared.clone() };
@@ -232,14 +245,12 @@ impl Live {
     }
 
     /// Wait up to `wait` seconds for a frame that came since the last one was taken -> the
-    /// newest, its picture in place (a frame with an error has none); None when none came.
-    pub fn next(&mut self, wait: u32) -> Result<Option<LiveFrame>, String> {
+    /// newest, and what `look` makes of it and its picture: width, height, B, G, R, 255 for each
+    /// pixel (of a frame with an error: the picture before).  None when none came.
+    pub fn next<T>(&mut self, wait: u32, look: impl FnOnce(&LiveFrame, u32, u32, &[u8]) -> T) -> Result<Option<(LiveFrame, T)>, String> {
         let end = tick_ms() + wait as u64 * 1000;
         let mut st = self.shared.st.lock();
-        loop {
-            if let Some(f) = st.frame.take() {
-                return Ok(Some(f));
-            }
+        while st.frame.is_none() {
             if let Some(e) = &st.error {
                 return Err(e.clone());
             }
@@ -249,17 +260,12 @@ impl Live {
             }
             st = self.shared.wake.wait_timeout(st, Some(left as u32)).0;
         }
-    }
-
-    /// the screen as the last frame showed it: width, height, B, G, R, 255 for each pixel
-    pub fn picture<T>(&self, f: impl FnOnce(u32, u32, &[u8]) -> T) -> T {
+        drop(st);
+        // (it may be a newer one by now; none is taken but here)
         let p = self.shared.picture.lock();
-        f(p.width, p.height, &p.px)
-    }
-
-    /// the screen as the last frame showed it, as a PNG file
-    pub fn png(&self) -> Vec<u8> {
-        self.picture(screen::png)
+        let Some(f) = self.shared.st.lock().frame.take() else { return Ok(None) };
+        let made = look(&f, p.width, p.height, &p.px);
+        Ok(Some((f, made)))
     }
 
     /// End the view: the worker stops looking at its screen, the channel goes.
@@ -310,6 +316,24 @@ struct Reader {
     have: BTreeMap<[u8; 32], Vec<u8>>,
     /// tiles that came in parts before their frame, which has not come yet
     pending: BTreeMap<[u8; 32], Vec<u8>>,
+    /// a fluid view: what came of the next frame, the frame in place (run, n), and whether all
+    /// of the picture was asked for as none is
+    coming: Coming,
+    placed: Option<(u64, u64)>,
+    asked: bool,
+}
+
+/// the parts of a frame that came before it, unpacked
+#[derive(Default)]
+struct Coming {
+    /// the run and number of that frame
+    of: (u64, u64),
+    parts: u32,
+    pieces: Vec<(paint::Rect, paint::Piece)>,
+    /// the pixels of the pieces: no more than twice what the picture has (what was copied may
+    /// follow sharp in the same frame)
+    pixels: u64,
+    damaged: bool,
 }
 
 impl Reader {
@@ -338,12 +362,6 @@ impl Reader {
         self.orders.seen.store(f.n, Relaxed);
         self.orders.run.store(f.run, Relaxed);
         self.shared.st.lock().answer = true;
-        self.shared.wake.notify_all();
-    }
-
-    /// `f` and its picture are there for next()
-    fn show(&self, f: LiveFrame) {
-        self.shared.st.lock().frame = Some(f);
         self.shared.wake.notify_all();
     }
 
@@ -387,45 +405,76 @@ impl Reader {
             known.append(&mut upto);
             // (a frame whose tiles did not all come is read again next time, with the messages
             // before it in the batch)
-            if let Err(e) = self.apply(&f, known) {
+            if let Err(e) = self.apply(f, known) {
                 self.pending = earlier;
                 return Err(e);
             }
+        } else {
+            show(&self.shared, f, self.shared.picture.lock());
         }
         self.pending = later;
         self.after = read;
-        self.show(f);
         Ok(())
     }
 
-    /// A frame of a fluid view, or a part before it: its pieces put in place.  Unpacked while
-    /// the picture is free to be looked at, then all at once.
+    /// A frame of a fluid view, or a part before it.  They are unpacked as they come and put in
+    /// place when all of them are there, at once; a frame that is not complete, or builds on
+    /// one that is not in place, is not shown: all of the picture is asked for then.
     fn fluid(&mut self, f: LiveFrame, pack: &[u8]) {
         if !f.part {
             self.seen(&f);
         }
-        if f.error.is_empty() {
-            let placed = paint::read(pack).and_then(|patches| patches.iter().map(|p| paint::open(p).map(|piece| (p.at, piece))).collect::<Option<Vec<_>>>()).and_then(|pieces| {
-                let mut c = self.shared.picture.lock();
-                c.sized(f.width, f.height)?;
-                c.put(pieces)
+        let of = (f.run, f.n);
+        if self.coming.of != of {
+            self.coming = Coming { of, ..Coming::default() };
+        }
+        let c = &mut self.coming;
+        if f.error.is_empty() && !c.damaged {
+            let pieces = paint::read(pack).and_then(|patches| {
+                c.pixels += patches.iter().map(|p| p.at.w as u64 * p.at.h as u64).sum::<u64>();
+                (c.pixels <= 2 * f.width as u64 * f.height as u64).then_some(patches)?.iter().map(|p| paint::open(p).map(|piece| (p.at, piece))).collect::<Option<Vec<_>>>()
             });
-            if placed.is_none() {
-                // (what follows builds on it: the worker sends all of the picture anew)
-                self.orders.again.fetch_add(1, Relaxed);
-                self.shared.st.lock().answer = true;
+            match pieces {
+                Some(p) => c.pieces.extend(p),
+                None => (c.damaged, c.pieces) = (true, Vec::new()),
+            }
+        }
+        if f.part {
+            c.parts += 1;
+            return;
+        }
+        let c = core::mem::take(&mut self.coming);
+        if !f.error.is_empty() {
+            // (no picture: the next one is a whole one)
+            return show(&self.shared, f, self.shared.picture.lock());
+        }
+        let follows = f.whole || self.placed.is_some_and(|(run, n)| (run, n + 1) == of);
+        if follows && !c.damaged && c.parts == f.parts {
+            let mut p = self.shared.picture.lock();
+            if f.whole && p.sized(f.width, f.height).is_none() {
+                drop(p);
+                self.shared.st.lock().error = Some(format!("the picture of the screen is too large to be shown here ({} x {})", f.width, f.height));
                 self.shared.wake.notify_all();
                 return;
             }
+            if (p.width, p.height) == (f.width, f.height) && p.put(c.pieces).is_some() {
+                (self.placed, self.asked) = (Some(of), false);
+                return show(&self.shared, f, p);
+            }
         }
-        if !f.part {
-            self.show(f);
+        // (asked for once, until a whole one comes -- and again when that one is of no use)
+        self.placed = None;
+        if !self.asked || f.whole {
+            self.asked = true;
+            self.orders.again.fetch_add(1, Relaxed);
+            self.shared.st.lock().answer = true;
+            self.shared.wake.notify_all();
         }
     }
 
-    /// Put a frame's new tiles in place: from `known` (what the messages brought), from those
-    /// in place already, or from the relay.
-    fn apply(&mut self, f: &LiveFrame, mut known: BTreeMap<[u8; 32], Vec<u8>>) -> Result<(), String> {
+    /// Put a frame's new tiles in place and show it: from `known` (what the messages brought),
+    /// from those in place already, or from the relay.
+    fn apply(&mut self, f: LiveFrame, mut known: BTreeMap<[u8; 32], Vec<u8>>) -> Result<(), String> {
         let ids = f.tile_ids().ok_or("a picture of the live view is damaged")?;
         let (width, height) = {
             let c = self.shared.picture.lock();
@@ -434,6 +483,7 @@ impl Reader {
         let resized = f.width != width || f.height != height || self.tiles.len() != ids.len();
         let new: Vec<usize> = (0..ids.len()).filter(|&i| resized || ids[i] != self.tiles[i]).collect();
         if new.is_empty() {
+            show(&self.shared, f, self.shared.picture.lock());
             return Ok(());
         }
         let mut want: Vec<[u8; 32]> = new.iter().map(|&i| ids[i]).filter(|id| !known.contains_key(id) && !self.have.contains_key(id)).collect();
@@ -472,6 +522,7 @@ impl Reader {
                 c.put(alloc::vec![(paint::Rect { x, y, w, h }, paint::Piece::Pixels(px))]).ok_or("a piece of the picture is damaged")?;
                 self.tiles[i] = ids[i];
             }
+            show(&self.shared, f, c);
         }
         // the tiles in place now, kept as they travel
         let mut old = core::mem::take(&mut self.have);

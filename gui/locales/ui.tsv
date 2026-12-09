@@ -383,6 +383,7 @@ Es muss online sein, Version 0.1.14 oder neuer haben und den Dateiaustausch erla
 {} ← {}	{} ← {}
 wird abgebrochen …	stopping …
 wird gelesen: {}	reading: {}
+wird mit dem verglichen, was schon da ist: {}	comparing with what is there: {}
 wird vorbereitet …	getting ready …
 1 von 2 · wird gesendet: {} von {}	1 of 2 · sending: {} of {}
 2 von 2 · das Gerät holt sie: {} von {}	2 of 2 · the device fetches them: {} of {}
@@ -422,6 +423,7 @@ Nicht übertragen	Do not transfer
 alle Laufwerke	all drives
 Ordner: {}	Folder: {}
 Anderer Ordner …	Another folder …
+Dieser Ordner geht nicht	This folder cannot be used
 Wieder die Downloads	Back to the downloads
 Dateien unterwegs	Files on their way
 Dateien …	Files …

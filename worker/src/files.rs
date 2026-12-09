@@ -8,10 +8,11 @@
 // Which folder that is, is up to whoever owns this machine (Config::files, `bb-worker config
 // --files`, the switch in the app); the main machine cannot change it.  As a rule it is one
 // made for it, "Build Balancer" in the downloads: nothing else of the machine can be seen or
-// written then.  A path of the main machine is taken below the shared folder only, never
-// through a link out of it (except where every drive is shared: a link leads nowhere there
-// that is not shared as well).  What is there already stays, unless the main machine says
-// that it is to be replaced.  Whatever is brought or taken is noted in the worker's log.
+// written then.  The folder is opened and everything below is reached from there
+// (plat::fs::Dir), never through a link -- also not through one that takes a folder's place
+// while files travel (except where every drive is shared: a link leads nowhere there that is
+// not shared as well).  What is there already stays, unless the main machine says that it is
+// to be replaced (bb_sync::lay).  Whatever is brought or taken is noted in the worker's log.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -24,8 +25,9 @@ use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, FileItem, FilesReply, TreeRef};
 use bb_core::util::{rel_ok, size_text, tick_ms};
-use bb_sync::{Apply, Known};
-use plat::sync::Mutex;
+use bb_sync::Lay;
+use plat::fs::Dir;
+use plat::sync::{Condvar, Mutex};
 
 use crate::config::Config;
 use crate::engine::Worker;
@@ -34,6 +36,8 @@ use crate::engine::Worker;
 const ITEMS_MAX: usize = 4000;
 /// how often an order that takes long says how far it is (ms)
 const TOLD_MS: u64 = 400;
+/// ... and one whose step takes longer than this says that it is still at it
+const ALIVE_MS: u64 = 15_000;
 /// the disk keeps this much free, whatever is brought
 const RESERVE: u64 = 1 << 30;
 /// orders served at once
@@ -101,7 +105,7 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
         let r = if RUNNING.fetch_add(1, Relaxed) < AT_ONCE { serve(&w2, &v2, &a) } else { Err(String::from("too much at once: try again in a moment")) };
         RUNNING.fetch_sub(1, Relaxed);
         let reply = r.unwrap_or_else(|error| FilesReply { error, ..FilesReply::default() });
-        a.send(FilesReply { done: true, ..reply });
+        a.end(reply);
     });
     if plat::thread_spawn(0, task).is_none() {
         plat::log_warn("worker", "an order for files was dropped: no thread for it");
@@ -110,11 +114,45 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
 
 /// the way back of one order
 struct Answers {
+    line: Arc<Line>,
+    /// for the files themselves: a request of theirs may take minutes
+    relay: bb_core::client::Relay,
+    id: String,
+}
+
+struct Line {
+    /// a connection of its own, so that a word gets through meanwhile
     relay: bb_core::client::Relay,
     key: [u8; 32],
     aad: Vec<u8>,
     channel: String,
-    id: String,
+    /// held while something is sent: nothing follows the last word
+    st: Mutex<Told>,
+    wake: Condvar,
+}
+
+/// what was said last
+#[derive(Default)]
+struct Told {
+    moved: u64,
+    total: u64,
+    /// when (tick_ms), and whether that was the last word
+    at: u64,
+    over: bool,
+}
+
+impl Line {
+    fn send(&self, r: &FilesReply) -> bool {
+        let sealed = crypt::seal(&self.key, &self.aad, j::text(&r.to_json()).as_bytes());
+        // (the last one is worth a second try: the main machine waits for it)
+        self.relay.ch_append(&self.channel, &sealed).is_ok() || (r.done && self.relay.ch_append(&self.channel, &sealed).is_ok())
+    }
+
+    /// how far it is, now
+    fn far(&self, st: &mut Told) {
+        self.send(&FilesReply { moved: st.moved, total: st.total, ..FilesReply::default() });
+        st.at = tick_ms();
+    }
 }
 
 impl Answers {
@@ -124,24 +162,53 @@ impl Answers {
             (c.id.clone(), c.main_id.clone())
         };
         let channel = proto::files_channel(&main, &me, id);
-        Answers { relay: w.relay.fork(), key: w.pair, aad: crypt::aad(&me, &channel), channel, id: String::from(id) }
+        let line = Line { relay: w.relay.fork(), key: w.pair, aad: crypt::aad(&me, &channel), channel, st: Mutex::new(Told::default()), wake: Condvar::new() };
+        Answers { line: Arc::new(line), relay: w.relay.fork(), id: String::from(id) }
     }
 
-    fn send(&self, r: FilesReply) -> bool {
-        let sealed = crypt::seal(&self.key, &self.aad, j::text(&r.to_json()).as_bytes());
-        // (the last one is worth a second try: the main machine waits for it)
-        self.relay.ch_append(&self.channel, &sealed).is_ok() || (r.done && self.relay.ch_append(&self.channel, &sealed).is_ok())
+    /// the last word
+    fn end(&self, r: FilesReply) {
+        let mut st = self.line.st.lock();
+        st.over = true;
+        self.line.send(&FilesReply { done: true, ..r });
+        drop(st);
+        self.line.wake.notify_all();
+    }
+
+    /// From now on it says every ALIVE_MS that it is still at it, whatever the step is that
+    /// takes so long (a few large pieces over a slow line): the main machine gives up one
+    /// that is silent.
+    fn alive(&self) {
+        let l = self.line.clone();
+        l.st.lock().at = tick_ms();
+        // (no thread for it: the steps themselves still say how far they are)
+        let _ = plat::thread_spawn(
+            0,
+            Box::new(move || {
+                let mut st = l.st.lock();
+                while !st.over {
+                    let quiet = tick_ms().saturating_sub(st.at);
+                    if quiet >= ALIVE_MS {
+                        l.far(&mut st);
+                        continue;
+                    }
+                    st = l.wake.wait_timeout(st, Some((ALIVE_MS - quiet) as u32)).0;
+                }
+            }),
+        );
     }
 
     /// how far it is, now and then -- and whether to go on
     fn meter(&self) -> impl FnMut(u64, u64) -> bool + '_ {
-        let mut last = (0u64, 0u64);
         move |moved, total| {
+            let mut st = self.line.st.lock();
             // (another total is another step: said at once, as the next word may take long)
-            if total != last.1 || tick_ms().saturating_sub(last.0) >= TOLD_MS {
-                last = (tick_ms(), total);
-                self.send(FilesReply { moved, total, ..FilesReply::default() });
+            let due = st.at == 0 || total != st.total || tick_ms().saturating_sub(st.at) >= TOLD_MS;
+            (st.moved, st.total) = (moved, total);
+            if due {
+                self.line.far(&mut st);
             }
+            drop(st);
             !STOPPED.lock().contains(&self.id)
         }
     }
@@ -156,115 +223,121 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
         return Err(String::from("this machine shares no folder (there: bb-worker config --files yes, or the switch in the app)"));
     }
     let names: Vec<String> = v.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-    let root = match &shared {
-        Shared::Folder(p) => {
-            // (made when it is needed first)
-            if plat::file_exists(p) != 2 && !plat::mkdir(p) {
-                return Err(format!("the shared folder {} is not there and cannot be made", p));
-            }
-            p.clone()
-        }
-        _ => String::from(if cfg!(windows) { "" } else { "/" }),
-    };
     let told = FilesReply { root: told(&shared), path: String::from(rel), ..FilesReply::default() };
-    // the drives, where all of them are shared
-    if rel.is_empty() && root.is_empty() {
-        if op != "list" {
-            return Err(String::from("open a drive first"));
+    let gone = || format!("\"{}\" is no folder here (any more)", rel);
+    let dir = match &shared {
+        Shared::Folder(p) => {
+            let root = shared_folder(p)?;
+            match rel {
+                "" => root,
+                _ if !rel_ok(rel) => return Err(gone()),
+                _ => root.open_dir(rel).ok_or_else(gone)?,
+            }
         }
-        let items = bb_exec::sys::volumes().into_iter().map(|v| FileItem { name: String::from(v.path.trim_end_matches(['/', '\\'])), dir: true, ..FileItem::default() }).collect();
-        return Ok(FilesReply { items, ..told });
-    }
-    let dir = place(&shared, &root, rel)?;
+        // the drives, where all of them are shared
+        _ if cfg!(windows) && rel.is_empty() => {
+            if op != "list" {
+                return Err(String::from("open a drive first"));
+            }
+            let items = bb_exec::sys::volumes().into_iter().map(|v| FileItem { name: String::from(v.path.trim_end_matches(['/', '\\'])), dir: true, ..FileItem::default() }).collect();
+            return Ok(FilesReply { items, ..told });
+        }
+        _ => anywhere(rel).and_then(|p| Dir::open(&p)).ok_or_else(gone)?,
+    };
     match op {
-        "list" => list(&dir, &shared).map(|(items, more)| FilesReply { items, more, ..told }),
+        "list" => list(&dir, shared == Shared::All).map(|(items, more)| FilesReply { items, more, ..told }),
         "mkdir" => {
             for n in &names {
                 if !rel_ok(n) {
                     return Err(format!("\"{}\" is no name for a folder here", n));
                 }
-                // (each part of the way by itself: one that is there has to be a folder, not a
-                // link out of what is shared -- nor a file)
-                let mut d = dir.clone();
-                for part in n.split('/') {
-                    d = plat::fs::join(&d, part);
-                    let there = if shared == Shared::All { plat::fs::stat(&d) } else { plat::fs::lstat(&d) };
-                    match there {
-                        Some(m) if !m.is_dir() => return Err(format!("{} is no folder: nothing was made there", d)),
-                        None if !plat::mkdir(&d) => return Err(format!("{} cannot be made", d)),
-                        _ => {}
-                    }
-                }
-                plat::log_info("worker", &format!("the main machine made the folder {}", d));
+                plat::log_info("worker", &format!("the main machine made the folder {}", mkdir(&dir, n, shared == Shared::All)?));
             }
             Ok(told)
         }
         "put" => {
             let tree: TreeRef = v.get("tree").and_then(TreeRef::from_json).ok_or("the order names no files")?;
             let replace = v.get("replace").and_then(Value::as_bool) == Some(true);
-            put(w, a, &dir, &tree, replace).map(|there| FilesReply { there, ..told })
+            a.alive();
+            let t = bb_sync::fetch_tree(&a.relay, &w.data, &tree)?;
+            let r = bb_sync::lay(&a.relay, &w.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut a.meter())?;
+            if !r.there.is_empty() && !replace {
+                return Ok(FilesReply { there: r.there, ..told });
+            }
+            plat::log_info("worker", &format!("the main machine brought {} files ({}) to {}", r.written, size_text(r.bytes), dir.path()));
+            Ok(told)
         }
         "get" => {
+            a.alive();
             let mut meter = a.meter();
             let (tree, skipped) = bb_sync::gather(&dir, &names, &w.data, &mut |read| meter(read, 0))?;
             let most = j::u64_of(v, "most");
             if most > 0 && tree.bytes() > most {
                 return Err(format!("{} at once is more than the relay keeps ({} at most): take it in parts", size_text(tree.bytes()), size_text(most)));
             }
-            let (tree, _) = bb_sync::upload(&a.relay, &w.data, &dir, &tree, &mut meter)?;
-            plat::log_info("worker", &format!("the main machine took {} files ({}) from {}{}", tree.files, size_text(tree.bytes), dir, if skipped > 0 { format!("; {} links and odd names were left out", skipped) } else { String::new() }));
+            let (tree, _) = bb_sync::send(&a.relay, &w.data, &dir, &tree, &mut meter)?;
+            plat::log_info("worker", &format!("the main machine took {} files ({}) from {}{}", tree.files, size_text(tree.bytes), dir.path(), if skipped > 0 { format!("; {} links and odd names were left out", skipped) } else { String::new() }));
             Ok(FilesReply { tree, ..told })
         }
         _ => Err(String::from("this worker does not know how to do that: update it first")),
     }
 }
 
-/// The folder `rel` below what is shared.  Each part of the way is a folder of its own there:
-/// a link could lead out of it.
-fn place(shared: &Shared, root: &str, rel: &str) -> Result<String, String> {
-    let gone = || format!("\"{}\" is no folder here (any more)", rel);
-    let (mut dir, rest) = match rel.split_once('/').unwrap_or((rel, "")) {
-        // (every drive of Windows: "D:/Games")
-        (drive, rest) if root.is_empty() => {
-            let b = drive.as_bytes();
-            if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-                return Err(gone());
-            }
-            (format!("{}/", drive), rest)
-        }
-        _ => (String::from(root), rel),
-    };
-    if !rest.is_empty() && !named_here(rest, shared) {
-        return Err(gone());
+/// The shared folder, opened (made when it is needed first).  It is no link: one that took its
+/// place would lead to what nobody shared.  What was opened has to be what lies there.
+fn shared_folder(p: &str) -> Result<Dir, String> {
+    if plat::fs::lstat(p).is_none() && !plat::mkdir(p) {
+        return Err(format!("the shared folder {} is not there and cannot be made", p));
     }
-    for part in rest.split('/').filter(|p| !p.is_empty()) {
-        dir = plat::fs::join(&dir, part);
-        if *shared != Shared::All && !plat::fs::lstat(&dir).is_some_and(|m| m.is_dir()) {
-            return Err(gone());
-        }
+    let there = plat::fs::lstat(p).ok_or_else(|| format!("the shared folder {} cannot be read", p))?;
+    if !there.is_dir() {
+        return Err(format!("the shared folder {} is a link or no folder: nothing is shared there (bb-worker config --files FOLDER names another)", p));
     }
-    if plat::file_exists(&dir) != 2 {
-        return Err(gone());
-    }
-    Ok(dir)
+    Dir::open(p).filter(|d| d.lstat("").is_some_and(|m| (m.dev, m.ino) == (there.dev, there.ino))).ok_or_else(|| format!("the shared folder {} cannot be opened", p))
 }
 
-/// whether a path may be looked at: one that stays below -- and, on this system, names what it
-/// says (a folder here may have a name rel_ok refuses for what is to be written elsewhere)
-fn named_here(rel: &str, shared: &Shared) -> bool {
-    rel_ok(rel) || (*shared == Shared::All && !cfg!(windows) && rel.len() <= 4096 && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains('\0')))
+/// a path where every drive is shared: "D:/Games" on Windows, below "/" elsewhere
+fn anywhere(rel: &str) -> Option<String> {
+    if !cfg!(windows) {
+        // (a folder here may have a name rel_ok refuses for what is to be written elsewhere)
+        let ok = rel.len() <= 4096 && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains('\0'));
+        return (rel.is_empty() || ok).then(|| format!("/{}", rel));
+    }
+    let (drive, rest) = rel.split_once('/').unwrap_or((rel, ""));
+    let b = drive.as_bytes();
+    let ok = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (rest.is_empty() || rel_ok(rest));
+    ok.then(|| bb_core::util::below(&format!("{}/", drive), rest))
 }
 
-/// what is in a folder, folders first
-fn list(dir: &str, shared: &Shared) -> Result<(Vec<FileItem>, bool), String> {
-    let all = plat::fs::read_dir(dir).ok_or_else(|| format!("{} cannot be listed (its rights?)", dir))?;
+/// Make a folder below `dir`, with those on the way to it -> its path.  Each part of the way
+/// by itself: one that is there has to be a folder, not a link out of what is shared (`links`:
+/// nothing is out of it) -- nor a file.
+fn mkdir(dir: &Dir, name: &str, links: bool) -> Result<String, String> {
+    let mut at: Option<Dir> = None;
+    for part in name.split('/') {
+        let d = at.as_ref().unwrap_or(dir);
+        let abs = plat::fs::join(d.path(), part);
+        let there = d.lstat(part);
+        if there.is_none() {
+            d.mkdir(part);
+        }
+        let next = if links && there.is_some_and(|m| m.is_symlink()) { Dir::open(&abs) } else { d.open_dir(part) };
+        at = Some(next.ok_or_else(|| if there.is_some() { format!("{} is no folder: nothing was made there", abs) } else { format!("{} cannot be made", abs) })?);
+    }
+    Ok(at.map_or_else(String::new, |d| String::from(d.path())))
+}
+
+/// what is in a folder, folders first (`links`: one is shown as what it leads to; elsewhere
+/// it is not shown)
+fn list(dir: &Dir, links: bool) -> Result<(Vec<FileItem>, bool), String> {
+    let all = dir.read_dir().ok_or_else(|| format!("{} cannot be listed (its rights?)", dir.path()))?;
     let mut items: Vec<FileItem> = Vec::new();
     let mut more = false;
     for e in all {
-        let abs = plat::fs::join(dir, &e.name);
-        let link = e.kind == plat::fs::FileKind::Symlink;
-        // (a link is followed where everything is shared, and not shown elsewhere)
-        let meta = if link && *shared != Shared::All { None } else { plat::fs::stat(&abs) };
+        let meta = match e.kind {
+            plat::fs::FileKind::Symlink if links => plat::fs::stat(&plat::fs::join(dir.path(), &e.name)),
+            _ => dir.lstat(&e.name),
+        };
         let Some(m) = meta.filter(|m| m.is_dir() || m.is_file()) else { continue };
         if items.len() >= ITEMS_MAX {
             more = true;
@@ -274,20 +347,4 @@ fn list(dir: &str, shared: &Shared) -> Result<(Vec<FileItem>, bool), String> {
     }
     items.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok((items, more))
-}
-
-/// Write the files of a tree into `dir` -> what is there already, when nothing was written for
-/// that.
-fn put(w: &Arc<Worker>, a: &Answers, dir: &str, tree: &TreeRef, replace: bool) -> Result<Vec<String>, String> {
-    let t = bb_sync::fetch_tree(&a.relay, &w.data, tree)?;
-    let there = bb_sync::in_the_way(dir, &t, &w.data)?;
-    if !there.is_empty() && !replace {
-        return Ok(there);
-    }
-    let free = plat::fs::free_space(dir).map_or(0, |f| f.0);
-    let how = Apply { delete: false, compare: true, budget: free.saturating_sub(RESERVE) };
-    let mut meter = a.meter();
-    let s = bb_sync::apply(&a.relay, &w.data, dir, &t, &mut Known::default(), &how, &mut meter)?;
-    plat::log_info("worker", &format!("the main machine brought {} files ({}) to {}", s.written, size_text(s.bytes), dir));
-    Ok(Vec::new())
 }

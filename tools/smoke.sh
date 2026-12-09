@@ -430,7 +430,29 @@ if [ "$win" != 1 ]; then
     "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
     "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1
     check "... also not through a link" 0 "$(ls -A "$work/outside" | wc -l | tr -d ' ')"
+    # (the shared folder itself: a link in its place shares nothing)
+    mv "$work/shared" "$work/shared.real"
+    ln -s "$work/outside" "$work/shared"
+    "$bb" files smoke-worker put "$work/mine/small.txt" >"$work/files.out" 2>&1
+    check "... nor through one in its own place" "1 0" "$(grep -c "is a link or no folder" "$work/files.out") $(ls -A "$work/outside" | wc -l | tr -d ' ')"
+    rm "$work/shared"
+    mv "$work/shared.real" "$work/shared"
 fi
+# (a folder where a file is to go stays, with what is in it, whatever is asked for)
+mkdir -p "$work/shared/mine.txt"
+echo keep >"$work/shared/mine.txt/keep.txt"
+echo file >"$work/mine/mine.txt"
+"$bb" files smoke-worker put "$work/mine/mine.txt" --replace >"$work/files.out" 2>&1
+check "a folder is never replaced by a file" "1 keep" "$(grep -c "is there and no file" "$work/files.out") $(cat "$work/shared/mine.txt/keep.txt")"
+# (two names that differ in their case: both arrive, or -- where they are one name -- none)
+mkdir -p "$work/mine/case"
+echo upper >"$work/mine/case/A.txt"
+echo lower >"$work/mine/case/a.txt"
+if [ "$(ls "$work/mine/case" | wc -l | tr -d ' ')" = 2 ]; then
+    "$bb" files smoke-worker put "$work/mine/case" >"$work/files.out" 2>&1
+    check "names that differ in their case only arrive both" "upper lower" "$(cat "$work/shared/case/A.txt") $(cat "$work/shared/case/a.txt")"
+fi
+check "nothing half done is left" "" "$(find "$work/shared" "$work/outside" -name "*.part")"
 "$bin/bb-worker$ext" config --data "$work/worker" --files no >/dev/null
 shares_none() { "$bb" workers --json | grep -q '"files": ""' && echo yes; }
 wait_for 30 shares_none >/dev/null || die "the worker did not say that it shares no folder" "$work/worker.out"

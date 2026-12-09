@@ -274,11 +274,7 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
             "no" => String::from("no"),
             "all" => String::from("all"),
             path if !path.is_empty() => {
-                let path = clean_path(path);
-                if plat::file_exists(&path) != 2 {
-                    return Err(format!("{} is no folder here: --files takes a folder, yes (the one in the downloads), all (every drive) or no", path));
-                }
-                path
+                files_folder(path)?
             }
             _ => return Err(String::from("--files takes a folder, yes (the one in the downloads), all (every drive) or no")),
         };
@@ -395,6 +391,18 @@ pub fn offer_text(c: &Config) -> String {
         },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )
+}
+
+/// a folder of the owner's choice for the main machine's files (Config::files), as it is kept
+pub fn files_folder(path: &str) -> Result<String, String> {
+    let path = clean_path(path);
+    if plat::file_exists(&path) != 2 {
+        return Err(format!("{} is no folder here: --files takes a folder, yes (the one in the downloads), all (every drive) or no", path));
+    }
+    if plat::fs::lstat(&path).is_some_and(|m| m.is_symlink()) {
+        return Err(format!("{} is a link: name the folder it leads to (a link could lead elsewhere tomorrow)", path));
+    }
+    Ok(path)
 }
 
 /// A drive or a folder as it was named, in one spelling: forward slashes, no slash at the end

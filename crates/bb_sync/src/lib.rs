@@ -5,7 +5,7 @@
 //             remembers of files it hashed or wrote
 //   scan      from a folder to its Tree (ignore rules, unchanged files are not read again)
 //   transfer  upload a Tree's content to the relay, fetch a Tree, make a folder hold it
-//   named     files and folders somebody picked, and what is in their way elsewhere
+//   named     files and folders somebody picked, and how they go into a folder of somebody's
 //
 // The same three steps carry a project to a worker and a job's outputs back:
 //
@@ -22,7 +22,7 @@ pub mod scan;
 pub mod transfer;
 pub mod tree;
 
-pub use named::{gather, in_the_way};
+pub use named::{gather, lay, send, Laid, Lay};
 pub use scan::{expand, scan, scan_files, Options, ScanStats};
 pub use transfer::{apply, fetch_tree, need_bytes, upload, Apply, ApplyStats, UploadStats, STOPPED};
 pub use tree::{Entry, Known, KnownFile, Tree};
