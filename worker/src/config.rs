@@ -111,6 +111,10 @@ record! {
         pub inbox_after: u64,
         /// the newest job ids taken, so an order that arrives twice runs once
         pub seen: Vec<String>,
+        /// the worker id of the pairing this is about ("": written before 0.1.15).  A worker
+        /// that still runs while the machine is paired anew may write its position once more,
+        /// and in the new inbox that would hide the first orders.
+        pub worker: String,
     }
 }
 

@@ -28,7 +28,8 @@ own="$HOME/.local/share/buildbalancer"
 system=/var/lib/buildbalancer
 account=buildbalancer
 open=/opt/bb-service-test # programs in a place that every user can reach
-if id "$account" >/dev/null 2>&1 || [ -e "$open" ] || [ -e "$own" ] || sudo test -e "$system" || [ -e /etc/systemd/system/buildbalancer-relay.service ] || [ -e /etc/systemd/system/buildbalancer-worker.service ]; then
+roots=/srv/bb-service-test # folders where only root may write, on the way there as well
+if id "$account" >/dev/null 2>&1 || [ -e "$open" ] || [ -e "$roots" ] || [ -e "$own" ] || sudo test -e "$system" || [ -e /etc/systemd/system/buildbalancer-relay.service ] || [ -e /etc/systemd/system/buildbalancer-worker.service ]; then
     echo "this machine has Build Balancer data or services already: not a place for this test"
     exit 2
 fi
@@ -51,7 +52,7 @@ cleanup() {
     sudo "$bin/bb-worker" service uninstall >/dev/null 2>&1
     sudo "$bin/bb-relay" service uninstall >/dev/null 2>&1
     sudo userdel -r "$account" >/dev/null 2>&1
-    sudo rm -rf "$system" "$open" /root/bb-service-test
+    sudo rm -rf "$system" "$open" "$roots" /root/bb-service-test
     rm -rf "$own" "$work"
 }
 trap cleanup EXIT
@@ -144,6 +145,9 @@ cd "$work" || exit 1
 sudo "$bin/bb-worker" service install >"$work/wagain.out" 2>&1
 check "bb-worker service install on a worker that has its service" 0 $?
 check "... stops nothing: a worker comes to new programs by itself" 1 "$(grep -c "is installed already and running" "$work/wagain.out")"
+sudo systemctl disable --quiet buildbalancer-worker
+sudo "$bin/bb-worker" service install >"$work/wagain.out" 2>&1
+check "... and has one that was installed halfway start with the machine" enabled "$(systemctl is-enabled buildbalancer-worker)"
 
 # --- an update never stops the service: the worker sees that another file took its program's
 # place (here a copy of itself), ends with an error once no job runs, and systemd starts it
@@ -248,6 +252,20 @@ check "... under its name" 1 "$("$bb" workers --json | grep -c '"name": "root-wo
 check "... with what it was set to lend" 1 "$(as_root config | grep -c "processors *1 of ")"
 wait_for 40 online >/dev/null
 check "... and its service works with the new pairing" "$account" "$(cd "$work/proj" && says 'id -un')"
+# a worker that still ran while the machine was paired anew may have written down how far it
+# had read the old orders: that hides none of the new ones
+sudo systemctl stop buildbalancer-worker
+sudo python3 - "$theirs/state.json" <<'EOF'
+import json, sys
+with open(sys.argv[1], "r+") as f:
+    state = json.load(f)
+    state.update(worker="w-before", inbox_after=state["inbox_after"] + 1000)
+    f.seek(0)
+    json.dump(state, f)
+    f.truncate()
+EOF
+sudo systemctl start buildbalancer-worker
+check "where the old pairing's orders were read to hides no new one" "$account" "$(cd "$work/proj" && says 'id -un')"
 as_root leave --purge >"$work/leave.out" 2>&1
 check "bb-worker leave --purge as root" 0 $?
 check "... removes the service" "" "$(runs_as)"
@@ -261,8 +279,9 @@ check "... and says how the user goes" 1 "$(grep -c "userdel -r $account" "$work
 # also where its folder is yet to be made.  It keeps projects in a second place, too, where
 # only root may write.
 sudo rm -rf "$system/worker"
-drive="$open/drive"
-sudo mkdir -p "$drive"
+drive="$roots/drive"
+loose="$roots/open/drive" # (root's as well, but anybody can put another folder in its place)
+sudo mkdir -p "$drive" "$loose" && sudo chmod 777 "$roots/open"
 on_drive() { sudo find "$drive" -mindepth 2 -maxdepth 2 -printf '%u
 '; }
 new_code
@@ -287,6 +306,9 @@ check "... with a folder of its own in the other place" "$account" "$(on_drive)"
 check "... and leaves none with root" no "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no)"
 wait_for 40 online >/dev/null || die "the worker that was taken over did not come online" "$work/takes.out"
 check "... whose jobs run" "$account" "$(cd "$work/proj" && says 'id -un')"
+as_root config --store "$loose=1G" >"$work/loose.out" 2>&1
+check "root gives no folder away where others could lead it elsewhere" "1 no" "$(grep -c "has no folder on $loose" "$work/loose.out") $([ -e "$loose/BuildBalancer" ] && echo yes || echo no)"
+as_root config --store "$loose=off" >>"$work/loose.out" 2>&1
 as_root leave --purge >"$work/leave2.out" 2>&1
 check "... until it leaves" "0 " "$? $(runs_as)"
 check "... with nothing left in either place" "no " "$(sudo test -e "$theirs/worker.json" && echo yes || echo no) $(on_drive)"
@@ -302,6 +324,18 @@ wait_for 40 online >/dev/null || die "the worker paired with sudo did not come o
 check "... whose jobs run as that user" "$me" "$(cd "$work/proj" && says 'id -un')"
 sudo "$open/bb-worker" leave --purge >"$work/leave3.out" 2>&1
 check "... and it leaves the same way" "0 " "$? $(runs_as)"
+"$bb" unpair sudo-worker >/dev/null
+
+# a worker that is to run as root, in a folder of its own: root's commands find it there
+new_code
+as_root join "127.0.0.1:$port" "$code" --name rooted --data "$roots/worker" --no-run >"$work/rooted.out" 2>&1
+paired
+as_root service install --as-root --data "$roots/worker" >>"$work/rooted.out" 2>&1
+check "a service that runs as root, on request" "0 1" "$? $(grep -c -- "--data $roots/worker" /etc/systemd/system/buildbalancer-worker.service)"
+check "... is the one root's commands are about" 1 "$(as_root status 2>&1 | grep -c '^worker "rooted"')"
+as_root leave --purge >"$work/leave4.out" 2>&1
+check "... and root's leave ends it" "0 no no" "$? $([ -e /etc/systemd/system/buildbalancer-worker.service ] && echo yes || echo no) $(sudo test -e "$roots/worker/worker.json" && echo yes || echo no)"
+"$bb" unpair rooted >/dev/null
 sudo "$bin/bb-relay" service uninstall >/dev/null
 check "bb-relay service uninstall" 0 $?
 rm -rf "$own"
@@ -354,7 +388,7 @@ check "... and starts its relay again, too" yes "$([ "$(entered)" != "$was" ] &&
 echo
 if [ "$fails" = 0 ]; then echo "all service checks passed"; else
     echo "$fails service check(s) failed"
-    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out leave2.out sjoin.out leave3.out fresh.out line.out plain.out; do
+    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out loose.out leave2.out sjoin.out leave3.out rooted.out leave4.out fresh.out line.out plain.out; do
         echo "--- $f"
         cat "$work/$f" 2>/dev/null
     done

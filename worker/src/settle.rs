@@ -98,8 +98,10 @@ pub fn keeper(cli: &Cli, command: &str) -> Result<Option<(User, String)>, String
         return Ok(None);
     }
     let named = cli.value("--user").map(known_user).transpose()?;
-    if let Some(unit) = svc::unit(SERVICE) {
-        let Some(user) = svc::user_named(&unit.user).filter(|u| u.uid != 0 && !unit.data.is_empty()) else { return Ok(None) };
+    // (one that runs as root has a folder of its own choice, too: --as-root --data FOLDER)
+    if let Some(unit) = svc::unit(SERVICE).filter(|u| !u.data.is_empty()) {
+        let name = if unit.user.is_empty() { "root" } else { &unit.user };
+        let user = svc::user_named(name).ok_or_else(|| format!("the service {} runs as {}, and this machine has no such user any more.  To remove it:\n\n    {} service uninstall", SERVICE, name, own_exe()))?;
         return match named {
             Some(n) if n.uid != user.uid => Err(format!("the worker that is the service of this machine is {}'s, not {}'s: nothing was done.  Leave --user away to mean that one; `bb-worker leave` ends it", user.name, n.name)),
             _ => Ok(Some((user, unit.data))),
@@ -159,6 +161,10 @@ pub fn as_keeper(cli: &Cli, command: &str, args: &[String], user: &User, data: &
         // no pairing, nothing to lend: the service would only fail at every start
         "leave" => {
             if svc::installed(SERVICE) {
+                // (removing a service does not say when its program could not be stopped)
+                if plat::service::state(SERVICE) != ServiceState::Stopped {
+                    svc::stop(SERVICE).map_err(|e| format!("the service {} could not be stopped, so nothing was removed: {}", SERVICE, e))?;
+                }
                 svc::uninstall(SERVICE)?;
                 out(&format!("The service {} is removed.\n", SERVICE));
             }
@@ -218,18 +224,39 @@ fn give_named_drives(cli: &Cli, user: &User, data: &str) {
     }
 }
 
-/// Make a worker's folder on a drive and give it to the user it works as.  The folder above
-/// it, which all workers share on a drive, goes with it when it is made here: the last worker
-/// to leave removes it.
+/// Have a worker's folder on a drive, for the user it works as.  That user makes it where it
+/// may.  Else root does, and gives it away -- but only below folders that are root's alone: in
+/// any other, somebody could put a link in the way between a look and the making, and root
+/// would give away a folder in another place.  The folder above it, which all workers share on
+/// a drive, goes with it when it is made here: the last worker to leave removes it.
 fn give_drive(user: &User, path: &str, worker_id: &str) {
     let (shared, own) = (plat::fs::join(path, "BuildBalancer"), config::store_root(path, worker_id));
+    if user.uid == 0 || svc::mkdir_as(user, &own) {
+        return;
+    }
     let made = plat::fs::lstat(&shared).is_none();
     let owner = format!("{}:", user.name);
     let give = |p: &str| matches!(bb_exec::tools::run_brief("chown", &["-h", &owner, p], 10_000), Some((0, _)));
-    // (a link in that place would have root make and give away a folder somewhere else)
-    let ok = !plat::fs::lstat(&shared).is_some_and(|m| m.is_symlink()) && plat::mkdir(&own) && give(&own) && (!made || give(&shared));
+    // (the shared folder last: until then nobody but root can change anything in it)
+    let ok = roots_alone(if made { path } else { &shared }) && plat::mkdir(&own) && give(&own) && (!made || give(&shared));
     if !ok {
-        out(&format!("Note: {} could not be made for {}: no project is kept there until that user can write to it\n", own, user.name));
+        out(&format!("Note: {} has no folder on {}: no project is kept there until that user can write to  {}\n", user.name, path, own));
+    }
+}
+
+/// whether nobody but root can change what a path leads to: no link on the way, and every
+/// folder root's, closed to others' writing
+fn roots_alone(path: &str) -> bool {
+    let mut at = path;
+    loop {
+        if !plat::fs::lstat(at).is_some_and(|m| m.is_dir() && !m.is_symlink() && m.uid == 0 && m.mode & 0o022 == 0) {
+            return false;
+        }
+        let up = plat::fs::parent(at);
+        if up.is_empty() || up == at {
+            return at == "/";
+        }
+        at = up;
     }
 }
 
@@ -322,7 +349,8 @@ fn runnable(u: &User) -> Result<(), String> {
 /// Give a pairing that was made as root to the user the jobs run as.  The projects' files
 /// stay behind and are removed: they are copies of root's, and the next job brings them again.
 fn hand_over(from: &str, user: &User, to: &str) -> Result<(), String> {
-    let Some(lock) = plat::FileLock::acquire(&plat::fs::join(from, "worker.lock")) else {
+    // (held to the end: a worker started here meanwhile would work with the same pairing)
+    let Some(_lock) = plat::FileLock::acquire(&plat::fs::join(from, "worker.lock")) else {
         return Err(String::from("a worker lends here as root right now, in another terminal (`bb-worker run` or `join`): end it there with Ctrl+C, then run this again"));
     };
     let config = config::load(from).ok_or_else(|| engine::not_paired(from))?;
@@ -337,7 +365,6 @@ fn hand_over(from: &str, user: &User, to: &str) -> Result<(), String> {
     if svc::run_as(user, &own_exe(), &[TAKE_PAIRING, to], Some(doc.as_bytes()))? != 0 {
         return Err(format!("the pairing could not be given to {}: nothing was changed", user.name));
     }
-    drop(lock);
     let purged = cleanup::purge(from);
     // From here on the pairing is that user's alone, whatever else could not be removed: two
     // workers with one pairing would both run its orders.
@@ -392,6 +419,7 @@ pub fn install(cli: &Cli, dir: &str) -> Result<String, String> {
     if cfg!(target_os = "linux") && !svc::systemd() {
         return Err(lend_always());
     }
+    svc::answers().map_err(|e| format!("systemd does not answer, so no service can be installed, and nothing was changed: {}", e))?;
     let Place { dir, user, made, taken } = place(cli, dir)?;
     let path = user.as_ref().map(svc::login_path);
     let args = alloc::vec![String::from("run"), String::from("--service"), String::from("--data"), dir.clone()];
@@ -445,15 +473,17 @@ pub fn install(cli: &Cli, dir: &str) -> Result<String, String> {
 fn again(exe: &str) -> Result<String, String> {
     svc::refresh_program(SERVICE, exe)?;
     let kept = svc::keep_jobs(SERVICE)?;
+    let enabled = svc::enable(SERVICE)?;
     // (only one that stands still is started: one on its way up or down is left to get there)
     let stopped = plat::service::state(SERVICE) == ServiceState::Stopped;
     if stopped {
         svc::start(SERVICE)?;
     }
     Ok(format!(
-        "The service {} is installed already{}.{}\nA worker that runs sees new programs by itself and starts again with them; the jobs that run then run on\n(a worker before 0.1.9 waits until no job runs, and one from before 0.1.2 does not start again by itself:\n`bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs).\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
+        "The service {} is installed already{}.{}\nA worker that runs sees new programs by itself and starts again with them; the jobs that run then run on\n(a worker before 0.1.9 waits until no job runs, and one from before 0.1.2 does not start again by itself:\n`bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs).{}\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
         SERVICE,
         if stopped { ": it was started" } else { " and running" },
-        if kept { "\nIts unit now lets the jobs run on when the program starts again (KillMode=process)." } else { "" }
+        if kept { "\nIts unit now lets the jobs run on when the program starts again (KillMode=process)." } else { "" },
+        if enabled { "\nIt did not start with the machine: it does now." } else { "" }
     ))
 }

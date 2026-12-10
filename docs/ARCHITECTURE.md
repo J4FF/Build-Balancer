@@ -120,7 +120,10 @@ there, without running the jobs as root:
 - What lies in another user's home is that user's word. Root alone never pairs, changes or
   ends such a worker unless it is the service here, or named with `--user`.
 - On a drive where only root may write, root makes the worker's folder and gives it to that
-  user -- for the drives root named, and for those of a pairing it hands over.
+  user -- for the drives root named, and for those of a pairing it hands over, and only where
+  every folder on the way is root's alone: nobody can lead it to another place meanwhile.
+- `state.json` names the pairing it is about (`State::worker`): what an engine that still runs
+  writes after the machine was paired anew does not count for the new inbox.
 
 A program in a folder that is closed to the service's user is refused with the command that
 puts it elsewhere; systemd would only say so in its log. `join` on a machine that is paired

@@ -147,8 +147,17 @@ fn runuser() -> Result<&'static str, String> {
 /// Whether a user can start a program: one that lies in root's home is closed to everybody
 /// else, and a service that cannot start its program only fails in the system's log.
 pub fn can_run(u: &User, exe: &str) -> bool {
+    if u.uid == 0 {
+        return true;
+    }
     let Ok(tool) = runuser() else { return true };
     !matches!(crate::tools::run_brief(tool, &["-u", &u.name, "--", exe, "--version"], 10_000), Some((code, _)) if code != 0)
+}
+
+/// Make a folder as a user (root asks) -> whether that user can write to it
+pub fn mkdir_as(u: &User, path: &str) -> bool {
+    let Ok(tool) = runuser() else { return false };
+    matches!(crate::tools::run_brief(tool, &["-u", &u.name, "--", "/bin/sh", "-c", "mkdir -p -- \"$1\" && test -w \"$1\"", "sh", path], 10_000), Some((0, _)))
 }
 
 /// Root does something as another user: what is written then belongs to that user, and a link
@@ -158,8 +167,9 @@ pub fn can_run(u: &User, exe: &str) -> bool {
 /// is gone (Ctrl+C reaches only this program), which the other one can wait for.
 /// -> its exit code
 pub fn run_as(u: &User, exe: &str, args: &[&str], input: Option<&[u8]>) -> Result<i32, String> {
-    let tool = runuser()?;
-    let mut all: Vec<&str> = alloc::vec!["-u", &u.name, "--", exe];
+    // (as root itself where the worker is root's)
+    let tool = if u.uid == 0 { exe } else { runuser()? };
+    let mut all: Vec<&str> = if u.uid == 0 { Vec::new() } else { alloc::vec!["-u", &u.name, "--", exe] };
     all.extend_from_slice(args);
     // (runuser leaves the environment as it is: root's folders are none of that user's)
     let env = [
@@ -379,6 +389,34 @@ fn unit_read(text: &str) -> Unit {
 /// whether this is a Linux that systemd runs: where a service can be installed
 pub fn systemd() -> bool {
     cfg!(target_os = "linux") && plat::fs::stat("/run/systemd/system").is_some()
+}
+
+/// Whether systemd answers: a container can show its folder and still not let anybody talk to
+/// it.  Asked before anything is changed for a service.  -> why not
+#[cfg(target_os = "linux")]
+pub fn answers() -> Result<(), String> {
+    systemctl(&["show", "--property=Version"])
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn answers() -> Result<(), String> {
+    Ok(())
+}
+
+/// Have an installed service start with the machine, where it does not: an `install` that was
+/// cut off before that leaves one that is gone after the next restart.  -> whether it was so
+#[cfg(target_os = "linux")]
+pub fn enable(name: &str) -> Result<bool, String> {
+    if systemctl(&["is-enabled", name]).is_ok() {
+        return Ok(false);
+    }
+    need_admin()?;
+    systemctl(&["enable", name]).map(|_| true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn enable(_name: &str) -> Result<bool, String> {
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]

@@ -187,7 +187,8 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
     // (Linux: a service may be about another data folder than the one that was paired now)
     let other = unit.as_ref().is_some_and(|u| u.data != dir);
     if svc::installed(SERVICE) && !other {
-        if !settle::root() || cli.flag("--no-run") {
+        // (a folder named with --data is in its owner's hands, jobs that run there as well)
+        if !settle::root() || cli.flag("--no-run") || cli.value("--data").is_some() {
             out(&format!("The service {} is installed: restart it so that it works with this pairing\n(`bb-worker service stop`, then `bb-worker service start`).\n", SERVICE));
             return 0;
         }
