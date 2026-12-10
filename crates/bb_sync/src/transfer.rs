@@ -349,8 +349,9 @@ pub(crate) fn bring(relay: &Relay, key: &DataKey, need: &[&Entry], total: u64, s
                 }
                 sink.whole(e, &plain)?;
                 *done += e.size;
+                told(progress(*done, total))?;
             }
-            told(progress(*done, total))
+            Ok(())
         })
     };
     for e in small {

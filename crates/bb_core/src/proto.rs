@@ -630,8 +630,10 @@ record! {
     /// one `done`.
     pub struct FilesReply {
         pub done: bool,
-        /// why it was not done ("": it was)
+        /// why it was not done ("": it was), and what "put" had written by then (it stays)
         pub error: String,
+        pub written: u64,
+        pub bytes: u64,
         /// the folder it shares, as its own system names it
         pub root: String,
         /// "list": the folder asked for, below `root` ("": itself; '/' between the parts), what

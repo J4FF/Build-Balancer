@@ -399,7 +399,9 @@ pub fn files_folder(path: &str) -> Result<String, String> {
     let path = if cfg!(windows) {
         clean_path(path)
     } else {
-        let p = bb_core::util::abs_path(path.trim());
+        // (abs_path takes one that begins with it for a whole path, as Windows does)
+        let p = path.trim();
+        let p = if p.starts_with('/') { String::from(p) } else { format!("{}/{}", plat::cwd().trim_end_matches('/'), p) };
         String::from(if p.trim_end_matches('/').is_empty() { "/" } else { p.trim_end_matches('/') })
     };
     if plat::file_exists(&path) != 2 {

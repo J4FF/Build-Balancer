@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use bb_core::proto::FileItem;
 use bb_core::util::{now, size_text};
 use bb_main::conf::{Ctx, PairedWorker};
-use bb_main::files::{self, Moved, Replace, Stage};
+use bb_main::files::{self, Broken, Moved, Replace, Stage};
 use bb_main::fleet::WorkerView;
 use plat::task::{spawn_blocking, Task};
 use ui::*;
@@ -63,10 +63,16 @@ impl Job {
     }
 }
 
+struct Failed {
+    worker: String,
+    title: String,
+    text: String,
+}
+
 struct Transfer {
     job: Job,
     far: Arc<Progress>,
-    task: Task<Result<Moved, String>>,
+    task: Task<Result<Moved, Broken>>,
 }
 
 /// a transfer that did nothing, as files were there with other content
@@ -106,6 +112,8 @@ pub struct Window {
 pub struct State {
     pub win: Option<Window>,
     moving: Vec<Transfer>,
+    /// the last one with each device, where it failed
+    failed: Vec<Failed>,
     asked: Vec<Asked>,
     ask: Option<Shared<i32>>,
     /// dropped files that wait for an answer to "which devices"
@@ -202,6 +210,7 @@ impl Gui {
             self.demo_move(ui, &job);
             return;
         }
+        self.files.failed.retain(|f| f.worker != job.worker.id);
         let far = Arc::new(Progress::default());
         let (dir, j, f) = (self.main_dir.clone(), job.clone(), far.clone());
         let task = ui.spawn(spawn_blocking(move || {
@@ -235,11 +244,27 @@ impl Gui {
             match tr.task.take() {
                 Some(Ok(m)) if !m.there.is_empty() => self.files.asked.push(Asked { job, there: m.there, count: m.count, what: m.what }),
                 Some(Ok(m)) => self.moved(ui, &job, &m),
-                Some(Err(e)) if e.contains(files::STOPPED) => {
-                    ui.toast(IB_INFO, t("Übertragung abgebrochen"), &what, 0);
-                }
                 Some(Err(e)) => {
-                    ui.toast(IB_ERROR, &tf("„{}“ wurde nicht übertragen", &[&what]), &e, 15_000);
+                    // (what is there by then stays, and is said)
+                    let came = match e.written {
+                        0 => String::new(),
+                        1 => tf("Eine Datei ({}) kam noch an und bleibt", &[&size_text(e.bytes)]),
+                        n => tf("{} Dateien ({}) kamen noch an und bleiben", &[&format!("{}", n), &size_text(e.bytes)]),
+                    };
+                    let short = if came.is_empty() { what.clone() } else { came.clone() };
+                    if e.stopped() {
+                        ui.toast(IB_INFO, t("Übertragung abgebrochen"), &short, if came.is_empty() { 0 } else { 8000 });
+                    } else {
+                        // (a toast has one line: why it was is told where there is room)
+                        ui.toast(IB_ERROR, t("Nicht übertragen"), &short, 8000);
+                        let text = if came.is_empty() { e.why } else { format!("{}. {}.", e.why, came) };
+                        self.files.failed.retain(|f| f.worker != job.worker.id);
+                        self.files.failed.push(Failed { worker: job.worker.id.clone(), title: tf("„{}“ wurde nicht übertragen", &[&what]), text });
+                    }
+                    let path = self.files.win.as_ref().filter(|w| e.written > 0 && job.up && w.worker.id == job.worker.id).map(|w| w.path.clone());
+                    if let Some(p) = path {
+                        self.list_files(ui, &p);
+                    }
                 }
                 None => {}
             }
@@ -320,6 +345,31 @@ impl Gui {
         }
         self.files.dropped = paths;
         self.files.ask_where.get_or_insert_with(|| Shared::new(0)).set(1);
+    }
+
+    /// Why the last transfer with a device failed, until it is closed or the next one begins.
+    /// `only`: with this device; else with those whose window is not open.
+    pub fn failed_rows(&mut self, ui: &mut Ui, base: u32, only: Option<&str>) {
+        let open = self.files.win.as_ref().map(|w| w.worker.id.clone());
+        let mut closed = None;
+        for (i, f) in self.files.failed.iter().enumerate() {
+            let here = match only {
+                Some(w) => w == f.worker,
+                None => open.as_ref() != Some(&f.worker),
+            };
+            if !here {
+                continue;
+            }
+            if ui.infobar(base + i as u32 * 2, IB_ERROR, &f.title, "") & EV_ACT != 0 {
+                closed = Some(i);
+            }
+            // (the bar has one line only)
+            ui.next_size(-1, 0);
+            ui.text(TS_BODY | TX_WRAP, &f.text);
+        }
+        if let Some(i) = closed {
+            self.files.failed.remove(i);
+        }
     }
 
     /// The transfers on their way, each with its button to stop it.  `only`: those of this
@@ -542,6 +592,7 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
         ui.tooltip(t("In deine Downloads, in den Ordner „Build Balancer“."));
         ui.box_end();
         g.transfer_rows(ui, id::FILES_MOVE, Some(&worker.id));
+        g.failed_rows(ui, id::FILES_FAILED, Some(&worker.id));
         ui.box_end();
         // a new folder's name
         if ui.dialog_begin(id::FILES + 10, t("Neuer Ordner"), &ask_new) {

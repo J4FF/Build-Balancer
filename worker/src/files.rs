@@ -32,12 +32,13 @@ use plat::sync::{Condvar, Mutex};
 use crate::config::Config;
 use crate::engine::Worker;
 
-/// the most of a folder one answer lists: so many things, and so many bytes of names (the
-/// relay takes messages of 1 MiB)
+/// the most of a folder one answer lists: so many things, and so many bytes as they are sent
+/// (the relay takes messages of 1 MiB, and the paths of the folder go along)
 const ITEMS_MAX: usize = 4000;
-const NAMES_MAX: usize = 500_000;
-/// how many of the files that are there already are named
+const ITEMS_BYTES: usize = 700_000;
+/// how many of the files that are there already are named, and in how many bytes
 const THERE_MAX: usize = 100;
+const THERE_BYTES: usize = 200_000;
 /// how often an order that takes long says how far it is (ms)
 const TOLD_MS: u64 = 400;
 /// ... and one whose step takes longer than this says that it is still at it
@@ -280,10 +281,20 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
             let relay = w.relay.fork();
             let t = bb_sync::fetch_tree(&relay, &w.data, &tree)?;
             let r = bb_sync::lay(&relay, &w.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut a.meter());
-            let r = r.inspect_err(|e| plat::log_info("worker", &format!("the main machine's files for {} did not arrive, or not all of them: {}", dir.path(), e)))?;
+            let r = match r {
+                Ok(r) => r,
+                Err(b) => {
+                    plat::log_info("worker", &format!("the main machine's files for {} did not arrive, or not all of them: {}", dir.path(), b));
+                    return Ok(FilesReply { error: b.why, written: b.written, bytes: b.bytes, ..told });
+                }
+            };
             if !r.there.is_empty() {
-                let count = r.there.len() as u64;
-                return Ok(FilesReply { there: r.there.into_iter().take(THERE_MAX).collect(), count, what: r.what, ..told });
+                let (count, mut bytes) = (r.there.len() as u64, 0);
+                let some = r.there.into_iter().take(THERE_MAX).take_while(|n| {
+                    bytes += j::text(&j::s(n)).len() + 1;
+                    bytes <= THERE_BYTES
+                });
+                return Ok(FilesReply { there: some.collect(), count, what: r.what, ..told });
             }
             plat::log_info("worker", &format!("the main machine brought {} files ({}) to {}", r.written, size_text(r.bytes), dir.path()));
             Ok(told)
@@ -361,12 +372,13 @@ fn list(dir: &Place, links: bool) -> Result<(Vec<FileItem>, bool), String> {
             _ => dir.lstat(&e.name),
         };
         let Some(m) = meta.filter(|m| m.is_dir() || m.is_file()) else { continue };
-        bytes += e.name.len();
-        if items.len() >= ITEMS_MAX || bytes > NAMES_MAX {
+        let item = FileItem { name: e.name, dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.size }, time: m.mtime_ns / 1_000_000_000 };
+        bytes += j::text(&item.to_json()).len() + 1;
+        if items.len() >= ITEMS_MAX || bytes > ITEMS_BYTES {
             more = true;
             break;
         }
-        items.push(FileItem { name: e.name, dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.size }, time: m.mtime_ns / 1_000_000_000 });
+        items.push(item);
     }
     items.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok((items, more))

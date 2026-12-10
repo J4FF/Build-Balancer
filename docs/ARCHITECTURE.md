@@ -589,26 +589,31 @@ dropped fails with a message that says so, and sending the project again repairs
   itself) and everything below is reached from that handle (`bb_sync::place`), never through a
   link, also when one takes a folder's place while files travel (on Windows nobody can move or
   remove a folder as long as it is open here, and one that somebody holds to do so is not
-  opened); with "all" there is no out, and links are followed on the way to a folder. A path
-  from the main machine has to be a plain relative one (`util::rel_ok`). `named::lay` writes:
-  first it compares the tree with what is there, and another file of the same name stops all of
-  it. The answer then names such files and a hash that stands for them as they are (`what`:
-  their names, sizes and times); an order with that `what` writes over just those, if they are
-  still so, and one with `replace` over any. A link, or a file where a folder belongs, always
-  stops it, and so do two names of the tree that are one in the folder they go to ("a" and "A"
-  on Windows; asked of each folder by itself). What was picked in several folders of the main
-  machine goes as one tree, so it is all or nothing also then. Nothing is ever removed -- a
-  workspace is the program's own and `transfer::apply` makes room in it, this folder is
-  somebody's. Each file is written beside its place and moved there when it is complete; to a
-  free name in one step that fails where something came up meanwhile (`renameat2`,
-  `renameatx_np`, `NtSetInformationFile`, or a hard link; only a file system that has neither
-  takes the name with an empty file first). A transfer begins only when each disk it goes to (a
-  folder below may be on another one) has room for it and 1 GiB more, with the program's other
-  transfers on their way there counted (not what other programs write meanwhile). Where one ends
-  half way, the files that are complete stay, and the answer says how many. While an order is
-  served, a thread with a connection of its own says every 15 s that it still is: the main
-  machine gives up after 90 s of silence. The relay keeps `--store-limit` of blobs and drops the
-  oldest, so no more than half of that goes at once.
+  opened); with "all" there is no out, and links are followed on the way to a folder. A path to
+  look into is taken apart and opened name by name, so it may have names only this system can
+  have ("lab:old"); what is to be written has to have a plain relative path every system can
+  have (`util::rel_ok`). `named::lay` writes: first it compares the tree with what is there, and
+  another file of the same name stops all of it. The answer then names such files and a hash
+  that stands for them as they are (`what`: their names and content); an order with that `what`
+  writes over just those, if they still have that content, and one with `replace` over any. With
+  `what` each file is read once more when the new one is complete, put aside, and only then is
+  its name given to the new one: a file that changed while the new one was on its way stays, and
+  the transfer ends. A link, or a file where a folder belongs, always stops it, and so do two
+  names of the tree that are one in the folder they go to ("a" and "A" on Windows; asked of each
+  folder by itself). What was picked in several folders of the main machine goes as one tree, so
+  it is all or nothing also then. Nothing is ever removed -- a workspace is the program's own
+  and `transfer::apply` makes room in it, this folder is somebody's. Each file is written beside
+  its place and moved there when it is complete; to a free name in one step that fails where
+  something came up meanwhile (`renameat2`, `renameatx_np`, `NtSetInformationFile`, or a hard
+  link; where a file system has neither, such as exFAT on a Mac, nothing new can be brought
+  there without `replace`). A transfer begins only when each disk it goes to (a folder below may
+  be on another one) has room for it and 1 GiB more, with the program's other transfers on their
+  way there counted (not what other programs write meanwhile); volumes that share their space
+  (btrfs, APFS) count as one. Where one ends half way or is stopped, the files that are complete
+  stay, and the answer says how many. While an order is served, a thread with a connection of
+  its own says every 15 s that it still is: the main machine gives up after 90 s of silence. The
+  relay keeps `--store-limit` of blobs and drops the oldest, so no more than half of that goes
+  at once.
 - **The screen of a Linux desktop** (`bb_exec::desk`). No program has to be installed for
   the pictures or the mouse and keyboard: the worker speaks what the desktop offers itself,
   each protocol written out by hand (the programs link no C library, so neither libdbus nor
@@ -658,5 +663,5 @@ Linux: system calls and `/proc`; macOS: libSystem, CoreGraphics, CoreFoundation 
 ApplicationServices) -- and `crates/bb_exec/src/desk/unix.rs`, the Linux system calls of the
 desktop's own ways (Unix sockets with descriptors passed along, `poll`, `mmap` of shared
 memory, eventfd) -- and `crates/bb_sync/src/place.rs`, which holds a folder and gives a new
-file its name without ever writing over one (Windows: kernel32 and ntdll; Linux: system
-calls; macOS: libSystem).
+file its name in one step, over another file only where that is asked for (Windows: kernel32
+and ntdll; Linux: system calls; macOS: libSystem).

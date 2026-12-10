@@ -449,6 +449,18 @@ if [ "$win" != 1 ]; then
     mkdir -p "$work/shared/lab:old"
     echo odd >"$work/shared/lab:old/it.txt"
     check "a folder with a name only this system can have opens" 1 "$("$bb" files smoke-worker ls lab:old | grep -c it.txt)"
+    # (names whose letters take six bytes each on their way: the list ends before it is more
+    # than the relay takes)
+    mkdir -p "$work/shared/odd"
+    long=$(printf '%0200d' 0 | tr 0 '')
+    n=1000
+    while [ $n -lt 2500 ]; do
+        : >"$work/shared/odd/$long$n"
+        n=$((n + 1))
+    done
+    "$bb" files smoke-worker ls odd >"$work/files.out" 2>&1
+    check "a folder with long odd names is listed as far as it goes" "0 yes" "$? $([ "$(wc -l <"$work/files.out")" -gt 300 ] && echo yes)"
+    rm -rf "$work/shared/odd"
     ln -s "$work/outside" "$work/shared/link"
     "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
     "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1
@@ -516,6 +528,13 @@ if [ "$(ls "$work/mine/case" | wc -l | tr -d ' ')" = 2 ]; then
     check "names that differ in their case only arrive both" "upper lower" "$(cat "$work/shared/case/A.txt") $(cat "$work/shared/case/a.txt")"
 fi
 check "nothing half done is left" "" "$(find "$work/shared" "$work/outside" -name "*.part")"
+if [ "$win" != 1 ]; then
+    # (a backslash is a letter here, also the first one: below the folder one is in)
+    here=$(pwd)
+    mkdir "$work/"'\odd'
+    (cd "$work" && "$(cd "$here" && cd "$bin" && pwd)/bb-worker$ext" config --data "$work/worker" --files '\odd') >"$work/files.out" 2>&1
+    check "a folder whose name begins with a backslash is the one that is shared" 1 "$(grep -c "$work/.odd" "$work/files.out")"
+fi
 "$bin/bb-worker$ext" config --data "$work/worker" --files no >/dev/null
 shares_none() { "$bb" workers --json | grep -q '"files": ""' && echo yes; }
 wait_for 30 shares_none >/dev/null || die "the worker did not say that it shares no folder" "$work/worker.out"

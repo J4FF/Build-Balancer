@@ -6,6 +6,9 @@
 //   .create() -> New                     a new file under a name of its own
 //   New::put(name, replace)              ... which takes its place in one step when it is
 //                                        complete; one that does not is gone when it is dropped
+//   .old(name) -> Old, .replace(new)     a file that is to be replaced as it is now: read it
+//                                        first; one that changed since then stays
+//   .disk() -> Disk                      what is free where the folder is
 //
 // On Linux and macOS plat::fs::Dir does all of it but the last step: its rename() writes over
 // whatever has the name by then.  On Windows (JFLib 0.2.1) it does not hold the folder: it
@@ -76,8 +79,9 @@ impl Place {
         self.0.dir.lstat(name)
     }
 
+    /// all of it; None also where the system cut it short
     pub fn read_dir(&self) -> Option<Vec<DirEntry>> {
-        self.0.dir.read_dir()
+        sys::read_dir(&self.0)
     }
 
     /// a regular file, to read
@@ -94,11 +98,35 @@ impl Place {
         self.0.dir.set_mode(name, mode)
     }
 
+    /// how much is free on the disk the folder is on, asked of the folder itself
+    pub fn disk(&self) -> Option<Disk> {
+        sys::disk(&self.0)
+    }
+
+    /// a file that is there and is to be replaced
+    pub fn old(&self, name: &str) -> Option<Old> {
+        let file = sys::Old::open(&self.0, name)?;
+        Some(Old { at: self.clone(), name: String::from(name), file })
+    }
+
     pub fn create(&self) -> Option<New> {
-        let name = format!(".{}.part", new_id("f"));
+        let name = hidden();
         let file = sys::Part::create(&self.0, &name)?;
         Some(New { at: self.clone(), name, file, there: false })
     }
+}
+
+/// a name nobody else has, for a file on its way
+fn hidden() -> String {
+    format!(".{}.part", new_id("f"))
+}
+
+/// the disk a folder is on
+pub struct Disk {
+    pub free: u64,
+    /// a number for what that is free of: volumes that share their space (btrfs, APFS) have the
+    /// same one, others never
+    pub pool: u64,
 }
 
 /// a file that is being read
@@ -164,10 +192,64 @@ impl Drop for New {
     }
 }
 
+/// A file that is to be replaced.  On Windows nobody changes it while this lives.
+pub struct Old {
+    at: Place,
+    name: String,
+    file: sys::Old,
+}
+
+/// what came of Old::replace
+#[derive(Clone, PartialEq, Debug)]
+pub enum Swap {
+    Done,
+    /// it is not what it was, or another one has its name now: what is there stays
+    Changed,
+    Failed,
+    /// ... and it has this name now, as its own was taken in that moment
+    Kept(String),
+}
+
+impl Content for Old {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+        self.file.read_at(off, buf)
+    }
+}
+
+impl Old {
+    /// `new` takes its place, if it is what it was when old() opened it.  It is put aside first
+    /// and looked at there: a rename over it would also take a file that came there just now.
+    pub fn replace(self, new: New) -> Swap {
+        let (d, aside) = (&self.at.0, hidden());
+        match self.file.put_aside(d, &self.name, &aside) {
+            Put::Done => {}
+            Put::Taken => return Swap::Changed,
+            Put::Failed => return Swap::Failed,
+        }
+        let r = match self.file.is_at(d, &aside).then(|| new.put(&self.name, false)) {
+            Some(Put::Done) => {
+                self.file.remove(d, &aside);
+                return Swap::Done;
+            }
+            Some(Put::Failed) => Swap::Failed,
+            _ => Swap::Changed,
+        };
+        if self.file.put_back(d, &aside, &self.name) {
+            return r;
+        }
+        let kept = match self.name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
+            Some((stem, ext)) => format!("{} ({}).{}", stem, new_id("kept"), ext),
+            None => format!("{} ({})", self.name, new_id("kept")),
+        };
+        Swap::Kept(if self.file.keep(d, &aside, &kept) { kept } else { aside })
+    }
+}
+
 #[cfg(windows)]
 mod sys {
-    use super::{Held, Put};
+    use super::{Disk, Held, Put};
     use alloc::vec::Vec;
+    use plat::fs::DirEntry;
 
     const READ_DATA: u32 = 1; // of a folder: list it
     const TRAVERSE: u32 = 0x20;
@@ -199,10 +281,17 @@ mod sys {
     // NtSetInformationFile
     const RENAME: u32 = 10;
     const DISPOSITION: u32 = 13;
+    const DISPOSITION_EX: u32 = 64;
     const RENAME_EX: u32 = 65;
     const REPLACE: u32 = 1;
     const POSIX: u32 = 2;
+    /// DISPOSITION_EX: it goes at once, also one that is only to be read
+    const GONE: u32 = 1 | POSIX | 0x10;
 
+    /// NtQueryVolumeInformationFile: FILE_FS_FULL_SIZE_INFORMATION
+    const FULL_SIZE: u32 = 7;
+
+    const NAME_INVALID: u32 = 0xC000_0033;
     const COLLISION: u32 = 0xC000_0035;
     const ACCESS_DENIED: u32 = 0xC000_0022;
     const SHARING_VIOLATION: u32 = 0xC000_0043;
@@ -266,6 +355,7 @@ mod sys {
     unsafe extern "system" {
         #[allow(clippy::too_many_arguments)]
         fn NtCreateFile(h: *mut isize, access: u32, object: *const Object, io: *mut [usize; 2], size: usize, attributes: u32, share: u32, disposition: u32, options: u32, ea: usize, ea_len: u32) -> i32;
+        fn NtQueryVolumeInformationFile(h: isize, io: *mut [usize; 2], info: *mut [u64; 4], len: u32, class: u32) -> i32;
         fn NtSetInformationFile(h: isize, io: *mut [usize; 2], info: *const u8, len: u32, class: u32) -> i32;
     }
 
@@ -311,6 +401,68 @@ mod sys {
             // (a folder of a cloud drive has a tag as well, and is one)
             !ok || tag[1] & NAME_SURROGATE != 0
         }
+
+        /// Give it a name in that folder.
+        fn rename(&self, at: &Held, name: &str, replace: bool) -> Put {
+            let w: Vec<u16> = name.encode_utf16().collect();
+            let from = core::mem::offset_of!(RenameTo, name);
+            let to = |flags: u32| {
+                let mut b = alloc::vec![0u8; (from + w.len() * 2).max(core::mem::size_of::<RenameTo>())];
+                b[..4].copy_from_slice(&flags.to_le_bytes());
+                let root = core::mem::offset_of!(RenameTo, root);
+                b[root..root + core::mem::size_of::<isize>()].copy_from_slice(&at.hold.0.0.to_le_bytes());
+                let len = core::mem::offset_of!(RenameTo, len);
+                b[len..len + 4].copy_from_slice(&((w.len() * 2) as u32).to_le_bytes());
+                for (i, c) in w.iter().enumerate() {
+                    b[from + i * 2..from + i * 2 + 2].copy_from_slice(&c.to_le_bytes());
+                }
+                b
+            };
+            let over = if replace { REPLACE } else { 0 };
+            let mut wait = 1;
+            loop {
+                // (the first takes over a file others have open as well, where they let it be
+                // deleted; older systems, FAT and network folders only know the second)
+                let mut s = self.set(RENAME_EX, &to(over | POSIX));
+                if s != 0 && s != COLLISION {
+                    s = self.set(RENAME, &to(over));
+                }
+                match s {
+                    0 => return Put::Done,
+                    COLLISION => return Put::Taken,
+                    // (a virus scanner or the search has it open for a moment)
+                    ACCESS_DENIED | SHARING_VIOLATION if wait <= WAIT_MAX => pause(&mut wait),
+                    _ => return Put::Failed,
+                }
+            }
+        }
+
+        fn delete(&self) {
+            if self.set(DISPOSITION_EX, &GONE.to_le_bytes()) != 0 {
+                self.set(DISPOSITION, &[1]);
+            }
+        }
+
+        /// the bytes read (none at the end of the file)
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+            let n = buf.len().min(1 << 30);
+            let (mut at, mut read) = (Overlapped::at(off), 0u32);
+            // SAFETY: an owned handle for synchronous use; `n` bytes of `buf` are writable.
+            unsafe {
+                if ReadFile(self.0, buf.as_mut_ptr(), n as u32, &mut read, &mut at) == 0 && GetLastError() != ERROR_HANDLE_EOF {
+                    return None;
+                }
+            }
+            Some(read as usize)
+        }
+    }
+
+    /// as long as one waits for a file that is in use (ms, each time twice as long)
+    const WAIT_MAX: u32 = 128;
+
+    fn pause(wait: &mut u32) {
+        plat::sleep_ms(*wait);
+        *wait *= 2;
     }
 
     pub struct Hold(H);
@@ -323,13 +475,13 @@ mod sys {
             (h != INVALID).then(|| Hold(H(h)))
         }
 
-        /// `name` in this folder, opened or made
-        fn at(&self, name: &str, access: u32, share: u32, disposition: u32, options: u32) -> Option<H> {
+        /// `name` in this folder, opened or made; or what the system said
+        fn at(&self, name: &str, access: u32, share: u32, disposition: u32, options: u32) -> Result<H, u32> {
             let w: Vec<u16> = name.encode_utf16().collect();
-            let len = u16::try_from(w.len() * 2).ok()?;
+            let len = u16::try_from(w.len() * 2).map_err(|_| NAME_INVALID)?;
             // (one name: a root takes "a\b" as well, and "" is the root itself)
             if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
-                return None;
+                return Err(NAME_INVALID);
             }
             let n = Name { len, max: len, text: w.as_ptr() };
             let o = Object { len: core::mem::size_of::<Object>() as u32, root: self.0.0, name: &n, attributes: CASE_INSENSITIVE, security: 0, quality: 0 };
@@ -337,11 +489,29 @@ mod sys {
             let options = options | SYNCHRONOUS | BACKUP_INTENT;
             // SAFETY: the structures above and the name live until it returns.
             let s = unsafe { NtCreateFile(&mut h, access | SYNCHRONIZE | READ_ATTRIBUTES, &o, &mut io, 0, ATTR_NORMAL, share, disposition, options, 0, 0) };
-            (s == 0).then(|| H(h))
+            if s == 0 { Ok(H(h)) } else { Err(s as u32) }
+        }
+
+        /// a regular file with its content
+        fn file(&self, name: &str, access: u32, share: u32) -> Result<H, u32> {
+            let h = self.at(name, access, share, OPEN, NON_DIRECTORY_FILE | OPEN_REPARSE_POINT)?;
+            let i = h.info().ok_or(NAME_INVALID)?;
+            if i[0] & ATTR_REPARSE == 0 {
+                return Ok(h);
+            }
+            if h.is_link() {
+                return Err(NAME_INVALID);
+            }
+            // (one of a cloud drive, or whose content is kept with that of others: it has to be
+            // opened without the flag to get its content -- if the name still leads to it)
+            drop(h);
+            let h = self.at(name, access, share, OPEN, NON_DIRECTORY_FILE)?;
+            let same = h.info().is_some_and(|n| (n[7], n[11], n[12]) == (i[7], i[11], i[12]));
+            if same { Ok(h) } else { Err(NAME_INVALID) }
         }
 
         pub fn open_dir(&self, name: &str) -> Option<Hold> {
-            let h = self.at(name, FOLDER, SHARE_READ | SHARE_WRITE, OPEN, DIRECTORY_FILE | OPEN_REPARSE_POINT)?;
+            let h = self.at(name, FOLDER, SHARE_READ | SHARE_WRITE, OPEN, DIRECTORY_FILE | OPEN_REPARSE_POINT).ok()?;
             (!h.is_link()).then(|| Hold(h))
         }
 
@@ -352,39 +522,72 @@ mod sys {
     }
 
     pub fn mkdir(at: &Held, name: &str) -> bool {
-        at.hold.at(name, READ_DATA, SHARE_READ | SHARE_WRITE, CREATE, DIRECTORY_FILE | OPEN_REPARSE_POINT).is_some()
+        at.hold.at(name, READ_DATA, SHARE_READ | SHARE_WRITE, CREATE, DIRECTORY_FILE | OPEN_REPARSE_POINT).is_ok()
+    }
+
+    pub fn read_dir(at: &Held) -> Option<Vec<DirEntry>> {
+        at.dir.read_dir()
+    }
+
+    pub fn disk(at: &Held) -> Option<Disk> {
+        // (units in all, those this user may take, those that are free; sectors in a unit and
+        // bytes in a sector)
+        let (mut io, mut i) = ([0usize; 2], [0u64; 4]);
+        // SAFETY: an owned handle; the structure is 32 bytes.
+        let s = unsafe { NtQueryVolumeInformationFile(at.hold.0.0, &mut io, &mut i, 32, FULL_SIZE) };
+        let unit = (i[3] & 0xFFFF_FFFF) * (i[3] >> 32);
+        (s == 0).then_some(Disk { free: i[1].saturating_mul(unit), pool: at.hold.id()?.0 })
     }
 
     pub struct Reader(H);
 
     impl Reader {
         pub fn open(at: &Held, name: &str) -> Option<Reader> {
-            let h = at.hold.at(name, READ_DATA, SHARE_ALL, OPEN, NON_DIRECTORY_FILE | OPEN_REPARSE_POINT)?;
-            let i = h.info()?;
-            if i[0] & ATTR_REPARSE == 0 {
-                return Some(Reader(h));
-            }
-            if h.is_link() {
-                return None;
-            }
-            // (one of a cloud drive, or whose content is kept with that of others: it has to be
-            // opened without the flag to get its content -- if the name still leads to it)
-            let h = at.hold.at(name, READ_DATA, SHARE_ALL, OPEN, NON_DIRECTORY_FILE)?;
-            let same = h.info().is_some_and(|n| (n[7], n[11], n[12]) == (i[7], i[11], i[12]));
-            same.then(|| Reader(h))
+            at.hold.file(name, READ_DATA, SHARE_ALL).ok().map(Reader)
         }
 
-        /// the bytes read (none at the end of the file)
         pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
-            let n = buf.len().min(1 << 30);
-            let (mut at, mut read) = (Overlapped::at(off), 0u32);
-            // SAFETY: an owned handle for synchronous use; `n` bytes of `buf` are writable.
-            unsafe {
-                if ReadFile(self.0.0, buf.as_mut_ptr(), n as u32, &mut read, &mut at) == 0 && GetLastError() != ERROR_HANDLE_EOF {
-                    return None;
+            self.0.read_at(off, buf)
+        }
+    }
+
+    /// Held so that others can only read it: what was read is what is replaced.
+    pub struct Old(H);
+
+    impl Old {
+        pub fn open(at: &Held, name: &str) -> Option<Old> {
+            let mut wait = 1;
+            loop {
+                match at.hold.file(name, READ_DATA | DELETE, SHARE_READ) {
+                    Ok(h) => return Some(Old(h)),
+                    Err(SHARING_VIOLATION) if wait <= WAIT_MAX => pause(&mut wait),
+                    Err(_) => return None,
                 }
             }
-            Some(read as usize)
+        }
+
+        pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+            self.0.read_at(off, buf)
+        }
+
+        pub fn put_aside(&self, at: &Held, _name: &str, aside: &str) -> Put {
+            self.0.rename(at, aside, false)
+        }
+
+        pub fn is_at(&self, _at: &Held, _aside: &str) -> bool {
+            true
+        }
+
+        pub fn put_back(&self, at: &Held, _aside: &str, name: &str) -> bool {
+            self.0.rename(at, name, false) == Put::Done
+        }
+
+        pub fn keep(&self, at: &Held, aside: &str, name: &str) -> bool {
+            self.put_back(at, aside, name)
+        }
+
+        pub fn remove(&self, _at: &Held, _aside: &str) {
+            self.0.delete();
         }
     }
 
@@ -392,7 +595,7 @@ mod sys {
 
     impl Part {
         pub fn create(at: &Held, name: &str) -> Option<Part> {
-            at.hold.at(name, GENERIC_WRITE | DELETE, SHARE_READ, CREATE, NON_DIRECTORY_FILE | OPEN_REPARSE_POINT).map(Part)
+            at.hold.at(name, GENERIC_WRITE | DELETE, SHARE_READ, CREATE, NON_DIRECTORY_FILE | OPEN_REPARSE_POINT).ok().map(Part)
         }
 
         pub fn write_at(&self, mut off: u64, mut data: &[u8]) -> bool {
@@ -416,52 +619,20 @@ mod sys {
         }
 
         pub fn put(&self, at: &Held, _tmp: &str, name: &str, replace: bool) -> Put {
-            let w: Vec<u16> = name.encode_utf16().collect();
-            let from = core::mem::offset_of!(RenameTo, name);
-            let to = |flags: u32| {
-                let mut b = alloc::vec![0u8; (from + w.len() * 2).max(core::mem::size_of::<RenameTo>())];
-                b[..4].copy_from_slice(&flags.to_le_bytes());
-                let root = core::mem::offset_of!(RenameTo, root);
-                b[root..root + core::mem::size_of::<isize>()].copy_from_slice(&at.hold.0.0.to_le_bytes());
-                let len = core::mem::offset_of!(RenameTo, len);
-                b[len..len + 4].copy_from_slice(&((w.len() * 2) as u32).to_le_bytes());
-                for (i, c) in w.iter().enumerate() {
-                    b[from + i * 2..from + i * 2 + 2].copy_from_slice(&c.to_le_bytes());
-                }
-                b
-            };
-            let over = if replace { REPLACE } else { 0 };
-            let mut wait = 1;
-            loop {
-                // (the first takes over a file others have open as well, where they let it be
-                // deleted; older systems, FAT and network folders only know the second)
-                let mut s = self.0.set(RENAME_EX, &to(over | POSIX));
-                if s != 0 && s != COLLISION {
-                    s = self.0.set(RENAME, &to(over));
-                }
-                match s {
-                    0 => return Put::Done,
-                    COLLISION => return Put::Taken,
-                    // (a virus scanner or the search has it open for a moment)
-                    ACCESS_DENIED | SHARING_VIOLATION if wait <= 128 => {
-                        plat::sleep_ms(wait);
-                        wait *= 2;
-                    }
-                    _ => return Put::Failed,
-                }
-            }
+            self.0.rename(at, name, replace)
         }
 
         pub fn remove(&self, _at: &Held, _tmp: &str) {
-            self.0.set(DISPOSITION, &[1]);
+            self.0.delete();
         }
     }
 }
 
 #[cfg(not(windows))]
 mod sys {
-    use super::{Held, Put};
+    use super::{Disk, Held, Put};
     use alloc::vec::Vec;
+    use plat::fs::{DirEntry, Meta};
     use plat::File;
 
     use os::{close, id, link, open, rename_new};
@@ -499,6 +670,80 @@ mod sys {
         at.dir.mkdir(name)
     }
 
+    pub fn read_dir(at: &Held) -> Option<Vec<DirEntry>> {
+        os::read_dir(at)
+    }
+
+    pub fn disk(at: &Held) -> Option<Disk> {
+        os::disk(at.hold.0.0)
+    }
+
+    /// `tmp` gets a name nobody has, in one step that fails on one that is taken.  Where the
+    /// file system has no such step it fails: anything else could write over a file that comes
+    /// up in that moment.
+    fn give(at: &Held, tmp: &str, name: &str) -> Put {
+        let (fd, a, b) = (at.hold.0.0, z(tmp), z(name));
+        if let Some(r) = rename_new(fd, &a, &b) {
+            return r;
+        }
+        // (a network folder: a second name for the file, then the first one goes)
+        let r = link(fd, &a, &b).unwrap_or(Put::Failed);
+        if r == Put::Done {
+            at.dir.remove(tmp);
+        }
+        r
+    }
+
+    /// A file as it was when it was opened.  Nothing keeps others from writing to it here.
+    pub struct Old {
+        file: File,
+        was: Meta,
+    }
+
+    impl Old {
+        pub fn open(at: &Held, name: &str) -> Option<Old> {
+            let was = at.dir.lstat(name)?;
+            Some(Old { file: at.dir.open_file(name)?, was })
+        }
+
+        pub fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+            self.file.read_at(off, buf)
+        }
+
+        fn same(&self, m: Option<Meta>) -> bool {
+            let w = &self.was;
+            m.is_some_and(|m| (m.dev, m.ino, m.size, m.mtime_ns) == (w.dev, w.ino, w.size, w.mtime_ns))
+        }
+
+        pub fn put_aside(&self, at: &Held, name: &str, aside: &str) -> Put {
+            // (its ctime tells also of a change that left its time as it was; the rename itself
+            // counts as one)
+            let now = at.dir.lstat(name);
+            if !self.same(now) || now.is_some_and(|m| m.ctime_ns != self.was.ctime_ns) {
+                return Put::Taken;
+            }
+            if at.dir.rename(name, &at.dir, aside) { Put::Done } else { Put::Failed }
+        }
+
+        /// whether that is what was put aside, and not a file that took its name just before
+        pub fn is_at(&self, at: &Held, aside: &str) -> bool {
+            self.same(at.dir.lstat(aside))
+        }
+
+        pub fn put_back(&self, at: &Held, aside: &str, name: &str) -> bool {
+            give(at, aside, name) == Put::Done
+        }
+
+        /// (a name with a number that nobody else has)
+        pub fn keep(&self, at: &Held, aside: &str, name: &str) -> bool {
+            at.dir.rename(aside, &at.dir, name)
+        }
+
+        pub fn remove(&self, at: &Held, aside: &str) {
+            at.dir.remove(aside);
+        }
+    }
+
     pub struct Reader(File);
 
     impl Reader {
@@ -528,36 +773,10 @@ mod sys {
         }
 
         pub fn put(&self, at: &Held, tmp: &str, name: &str, replace: bool) -> Put {
-            let d = &at.dir;
-            if replace {
-                return if d.rename(tmp, d, name) { Put::Done } else { Put::Failed };
+            if !replace {
+                return give(at, tmp, name);
             }
-            let (fd, a, b) = (at.hold.0.0, z(tmp), z(name));
-            if let Some(r) = rename_new(fd, &a, &b) {
-                return r;
-            }
-            // a file system without such a rename (NFS): a second name for the file, which is
-            // taken in one step or not at all as well
-            if let Some(r) = link(fd, &a, &b) {
-                if r == Put::Done {
-                    d.remove(tmp);
-                }
-                return r;
-            }
-            // ... and without that (some of FUSE): an empty file takes the name.  Only here
-            // another one could still come in between, in the place of that empty file
-            let number = || d.lstat(name).map(|m| (m.dev, m.ino, m.size));
-            if d.create_new(name).is_none() {
-                return if number().is_some() { Put::Taken } else { Put::Failed };
-            }
-            let mine = number();
-            if d.rename(tmp, d, name) {
-                return Put::Done;
-            }
-            if mine.is_some() && number() == mine {
-                d.remove(name);
-            }
-            Put::Failed
+            if at.dir.rename(tmp, &at.dir, name) { Put::Done } else { Put::Failed }
         }
 
         pub fn remove(&self, at: &Held, tmp: &str) {
@@ -579,10 +798,33 @@ mod sys {
 
     #[cfg(target_os = "linux")]
     mod os {
-        use super::{took, Put};
-        use rt::os::{syscall3, syscall6, Stat, AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, SYS_CLOSE, SYS_FSTAT, SYS_LINKAT, SYS_OPENAT, SYS_RENAMEAT2};
+        use super::{took, Disk, Held, Put};
+        use alloc::vec::Vec;
+        use plat::fs::DirEntry;
+        use rt::os::{syscall3, syscall6, Stat, AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, SYS_CLOSE, SYS_FSTAT, SYS_LINKAT, SYS_OPENAT, SYS_RENAMEAT2, SYS_STATFS};
 
         const RENAME_NOREPLACE: usize = 1;
+        /// (the next one, on x86-64 as on ARM64)
+        const SYS_FSTATFS: usize = SYS_STATFS + 1;
+        const BTRFS: u64 = 0x9123_683E;
+
+        pub fn read_dir(at: &Held) -> Option<Vec<DirEntry>> {
+            at.dir.read_dir()
+        }
+
+        pub fn disk(fd: i32) -> Option<Disk> {
+            // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree, fsid (two u32),
+            // namelen, frsize, flags, spare
+            let mut b = [0u64; 15];
+            // SAFETY: an owned descriptor; struct statfs is 120 bytes.
+            if unsafe { syscall3(SYS_FSTATFS, fd as usize, b.as_mut_ptr() as usize, 0) } != 0 {
+                return None;
+            }
+            let unit = if b[9] != 0 { b[9] } else { b[1] };
+            // (each subvolume of btrfs is a device; they share the first half of the fsid)
+            let pool = if b[0] == BTRFS { 1 << 63 | b[7] & 0xFFFF_FFFF } else { id(fd)?.0 };
+            Some(Disk { free: b[4].saturating_mul(unit), pool })
+        }
 
         pub fn close(fd: i32) {
             // SAFETY: an owned descriptor.
@@ -617,7 +859,10 @@ mod sys {
 
     #[cfg(target_vendor = "apple")]
     mod os {
-        use super::{took, Put};
+        use super::{took, Disk, Held, Put};
+        use alloc::string::String;
+        use alloc::vec::Vec;
+        use plat::fs::{DirEntry, FileKind};
 
         const AT_FDCWD: i32 = -2;
         const O_NOFOLLOW: i32 = 0x100;
@@ -635,6 +880,93 @@ mod sys {
             fn renameatx_np(from_dir: i32, from: *const u8, to_dir: i32, to: *const u8, flags: u32) -> i32;
             fn linkat(from_dir: i32, from: *const u8, to_dir: i32, to: *const u8, flags: i32) -> i32;
             fn __error() -> *mut i32;
+            #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
+            fn fstatfs(fd: i32, st: *mut [u64; 271]) -> i32;
+            #[cfg_attr(target_arch = "x86_64", link_name = "fdopendir$INODE64")]
+            fn fdopendir(fd: i32) -> *mut core::ffi::c_void;
+            #[cfg_attr(target_arch = "x86_64", link_name = "readdir$INODE64")]
+            fn readdir(dir: *mut core::ffi::c_void) -> *const Dirent;
+            fn closedir(dir: *mut core::ffi::c_void) -> i32;
+        }
+
+        /// struct dirent with 64-bit inodes
+        #[repr(C, packed(4))]
+        struct Dirent {
+            ino: u64,
+            seekoff: u64,
+            reclen: u16,
+            namlen: u16,
+            kind: u8,
+            name: [u8; 1024],
+        }
+
+        /// plat's own takes an error in the middle for the end (JFLib 0.2.1)
+        pub fn read_dir(at: &Held) -> Option<Vec<DirEntry>> {
+            // SAFETY: an owned descriptor; a name that ends with NUL.
+            let fd = unsafe { openat(at.hold.0.0, c".".as_ptr().cast(), O_DIRECTORY | O_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: the descriptor is the stream's from here on.
+            let dir = unsafe { fdopendir(fd) };
+            if dir.is_null() {
+                close(fd);
+                return None;
+            }
+            let mut all = Vec::new();
+            let whole = loop {
+                // SAFETY: an open stream, whose entry lives until the next call; the thread's
+                // errno, which tells the end from an error.
+                let e = unsafe {
+                    *__error() = 0;
+                    readdir(dir)
+                };
+                if e.is_null() {
+                    // SAFETY: as above.
+                    break unsafe { *__error() } == 0;
+                }
+                // SAFETY: an entry with `namlen` bytes of name (it may be shorter than the
+                // structure: no reference to all of it).
+                let (name, kind) = unsafe {
+                    let n = ((*e).namlen as usize).min(1024);
+                    let name = core::ptr::addr_of!((*e).name) as *const u8;
+                    (String::from_utf8_lossy(core::slice::from_raw_parts(name, n)).into_owned(), (*e).kind)
+                };
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let kind = match kind {
+                    4 => FileKind::Dir,
+                    8 => FileKind::File,
+                    10 => FileKind::Symlink,
+                    0 => at.dir.lstat(&name).and_then(|m| m.kind).unwrap_or(FileKind::Other),
+                    _ => FileKind::Other,
+                };
+                all.push(DirEntry { name, kind });
+            };
+            // SAFETY: our stream.
+            unsafe { closedir(dir) };
+            whole.then_some(all)
+        }
+
+        pub fn disk(fd: i32) -> Option<Disk> {
+            // struct statfs, 2168 bytes: bsize (u32) at 0, bavail at 24, the file system's name
+            // at 72, what is mounted at 1112
+            let mut b = [0u64; 271];
+            // SAFETY: an owned descriptor and room for the structure.
+            if unsafe { fstatfs(fd, &mut b) } != 0 {
+                return None;
+            }
+            let bytes: Vec<u8> = b.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            // (the volumes of an APFS container are "/dev/disk3s1", "/dev/disk3s5": they share
+            // what is free)
+            let container = bytes[1112..].strip_prefix(b"/dev/disk").filter(|_| bytes[72..].starts_with(b"apfs\0"));
+            let number = container.map(|d| d.iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |n, c| n.wrapping_mul(10) + (c - b'0') as u64));
+            let pool = match number {
+                Some(n) => 1 << 63 | n,
+                None => id(fd)?.0,
+            };
+            Some(Disk { free: b[3].saturating_mul(b[0] & 0xFFFF_FFFF), pool })
         }
 
         fn error(r: i32) -> i32 {

@@ -734,6 +734,7 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
         }
         return;
     }
+    g.failed_rows(ui, id::FILES_FAILED + 0x1000, None);
     if g.files.moving() {
         card_begin(ui, t("Dateien unterwegs"));
         g.transfer_rows(ui, id::FILES_MOVE + 0x2000, None);

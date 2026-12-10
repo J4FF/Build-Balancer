@@ -25,13 +25,15 @@ use bb_core::proto::{self, FilesReply};
 use bb_core::util::{size_text, tick_ms};
 use bb_sync::{Lay, Pick, Place};
 
-/// what put() and get() end with when `on` said to stop
-pub use bb_sync::STOPPED;
+/// Why put() or get() ended early, and how much was written by then.  stopped(): `on` said so.
+pub use bb_sync::Broken;
 
 use crate::conf::{Ctx, PairedWorker};
 
 /// a worker that says nothing for this long (ms) is given up
 const SILENT_MS: u64 = 90_000;
+/// ... and for this long when it was told to stop: it says then what it has written
+const STOP_MS: u64 = 6_000;
 /// this machine's disk keeps this much free, whatever is fetched
 const RESERVE: u64 = 512 << 20;
 
@@ -95,8 +97,8 @@ pub fn ready(ctx: &Ctx, worker: &PairedWorker) -> Result<String, String> {
 }
 
 /// One order, and the worker's answer to it.  `on`: how far it says it is.
-fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut dyn FnMut(u64, u64) -> bool) -> Result<FilesReply, String> {
-    let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
+fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut dyn FnMut(u64, u64) -> bool) -> Result<FilesReply, Broken> {
+    let key = ctx.pair_key(worker).ok_or_else(|| String::from("the worker's key is damaged"))?;
     let relay = ctx.relay.fork();
     let inbox = proto::inbox(&worker.id);
     let id = bb_core::util::new_id("f");
@@ -107,10 +109,11 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
     fields.insert("op", j::s(op));
     // (stopped just before: the worker hears nothing of it)
     if !on(0, 0) {
-        return Err(String::from(bb_sync::STOPPED));
+        return Err(String::from(bb_sync::STOPPED).into());
     }
-    send(fields)?;
+    send(fields).map_err(String::from)?;
     let (mut after, mut heard, mut far) = (0u64, tick_ms(), (0u64, 0u64));
+    let mut stopping: Option<u64> = None;
     let r = loop {
         match relay.ch_read(&channel, after, 2) {
             Ok(msgs) => {
@@ -126,20 +129,25 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
                     far = (r.moved, r.total);
                 }
                 if let Some(r) = last {
-                    break if r.error.is_empty() { Ok(r) } else { Err(format!("\"{}\": {}", worker.name, r.error)) };
+                    // (that it was stopped is for this program to know: it stays as it is)
+                    let why = if r.error == bb_sync::STOPPED { r.error.clone() } else { format!("\"{}\": {}", worker.name, r.error) };
+                    break if r.error.is_empty() { Ok(r) } else { Err(Broken { why, written: r.written, bytes: r.bytes }) };
                 }
             }
             // (the relay restarts, the line is gone for a moment)
             Err(_) => plat::sleep_ms(1000),
         }
-        if !on(far.0, far.1) {
+        if stopping.is_none() && !on(far.0, far.1) {
             let _ = send(j::obj([("id", j::s(&id)), ("op", j::s("stop"))]));
-            break Err(String::from(bb_sync::STOPPED));
+            stopping = Some(tick_ms());
+        }
+        if stopping.is_some_and(|t| tick_ms().saturating_sub(t) > STOP_MS) {
+            break Err(String::from(bb_sync::STOPPED).into());
         }
         if tick_ms().saturating_sub(heard) > SILENT_MS {
             // (should it still be at it: nobody waits for that any more)
             let _ = send(j::obj([("id", j::s(&id)), ("op", j::s("stop"))]));
-            break Err(format!("\"{}\" does not answer", worker.name));
+            break Err(format!("\"{}\" does not answer", worker.name).into());
         }
     };
     let _ = relay.ch_delete(&channel);
@@ -157,7 +165,7 @@ fn words(list: &[String]) -> Value {
 }
 
 pub fn list(ctx: &Ctx, worker: &PairedWorker, folder: &str) -> Result<FilesReply, String> {
-    ask(ctx, worker, "list", j::obj([("path", j::s(folder))]), &mut |_, _| true)
+    ask(ctx, worker, "list", j::obj([("path", j::s(folder))]), &mut |_, _| true).map_err(String::from)
 }
 
 pub fn mkdir(ctx: &Ctx, worker: &PairedWorker, folder: &str, name: &str) -> Result<(), String> {
@@ -169,12 +177,12 @@ pub fn mkdir(ctx: &Ctx, worker: &PairedWorker, folder: &str, name: &str) -> Resu
     if !bb_core::util::rel_ok(name) {
         return Err(format!("\"{}\" is no name every system can have for a folder", name));
     }
-    ask(ctx, worker, "mkdir", j::obj([("path", j::s(folder)), ("names", words(&[String::from(name)]))]), &mut |_, _| true).map(|_| ())
+    ask(ctx, worker, "mkdir", j::obj([("path", j::s(folder)), ("names", words(&[String::from(name)]))]), &mut |_, _| true).map(|_| ()).map_err(String::from)
 }
 
 /// Bring files and folders of this machine into a worker's folder: all of them, or none where
 /// something of them is there with other content.
-pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, replace: &Replace, on: On) -> Result<Moved, String> {
+pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, replace: &Replace, on: On) -> Result<Moved, Broken> {
     // (what lies in one folder here is picked there at once)
     let mut from: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in paths {
@@ -184,7 +192,7 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
         let p = p.trim_end_matches('/');
         match p.rsplit_once('/').filter(|(_, name)| !name.is_empty() && !name.ends_with(':')) {
             Some((dir, name)) => from.entry(if dir.is_empty() || dir.ends_with(':') { format!("{}/", dir) } else { String::from(dir) }).or_default().push(String::from(name)),
-            None => return Err(format!("{} is a whole drive: pick what is on it", p)),
+            None => return Err(format!("{} is a whole drive: pick what is on it", p).into()),
         }
     }
     let mut picks = Vec::new();
@@ -194,7 +202,7 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
     let (tree, skipped) = bb_sync::gather(&picks, &ctx.data, &mut |read| on(Stage::Reading, read, 0))?;
     let most = most(ctx);
     if most > 0 && tree.bytes() > most {
-        return Err(format!("{} at once is more than the relay keeps ({} at most): send it in parts", size_text(tree.bytes()), size_text(most)));
+        return Err(format!("{} at once is more than the relay keeps ({} at most): send it in parts", size_text(tree.bytes()), size_text(most)).into());
     }
     let (tref, _) = bb_sync::send(&ctx.relay, &ctx.data, &picks, &tree, &mut |done, total| on(Stage::Up, done, total))?;
     let mut fields = j::obj([("path", j::s(folder)), ("tree", tref.to_json()), ("replace", Value::Bool(*replace == Replace::All))]);
@@ -210,13 +218,13 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
 }
 
 /// Bring files and folders (`names`) of a worker's folder into the folder `to` here.
-pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to: &str, replace: &Replace, on: On) -> Result<Moved, String> {
+pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to: &str, replace: &Replace, on: On) -> Result<Moved, Broken> {
     let fields = j::obj([("path", j::s(folder)), ("names", words(names)), ("most", j::n(most(ctx)))]);
     // (first it reads them, then it sends them: it knows how much only then)
     let r = ask(ctx, worker, "get", fields, &mut |done, total| on(if total == 0 { Stage::Reading } else { Stage::Up }, done, total))?;
     let t = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &r.tree)?;
     if !plat::mkdir(to) && plat::file_exists(to) != 2 {
-        return Err(format!("{} cannot be made", to));
+        return Err(format!("{} cannot be made", to).into());
     }
     let dir = Place::open(to).ok_or_else(|| format!("{} cannot be opened", to))?;
     let replace = match replace {

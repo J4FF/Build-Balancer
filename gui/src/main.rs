@@ -60,6 +60,8 @@ pub mod id {
     /// the transfers on their way, + 4 each: in the window of a device, and 0x2000 on in the
     /// card of all of them
     pub const FILES_MOVE: u32 = 0x28000;
+    /// why they failed, + 2 each: in the window, and 0x1000 on on the page of the devices
+    pub const FILES_FAILED: u32 = 0x2C000;
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;
