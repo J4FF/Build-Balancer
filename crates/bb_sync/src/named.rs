@@ -399,8 +399,9 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
     }
     for (path, mode) in programs {
         let (up, name) = split(path);
-        if let Some(d) = sink.way.dir(up) {
-            d.set_mode(name, mode);
+        if !sink.way.dir(up).is_some_and(|d| d.set_mode(name, mode)) {
+            let why = format!("everything is there, but {} cannot be made a program (its rights?)", below(root.path(), path));
+            return Err(Broken { why, written: out.written, bytes: out.bytes });
         }
     }
     Ok(out)

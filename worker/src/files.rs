@@ -33,7 +33,7 @@ use crate::config::Config;
 use crate::engine::Worker;
 
 /// the most of a folder one answer lists: so many things, and so many bytes as they are sent
-/// (the relay takes messages of 1 MiB, and the paths of the folder go along)
+/// (the relay takes messages of 1 MiB)
 const ITEMS_MAX: usize = 4000;
 const ITEMS_BYTES: usize = 700_000;
 /// how many of the files that are there already are named, and in how many bytes
@@ -365,7 +365,8 @@ fn mkdir(dir: &Place, name: &str, links: bool) -> Result<String, String> {
 fn list(dir: &Place, links: bool) -> Result<(Vec<FileItem>, bool), String> {
     let all = dir.read_dir().ok_or_else(|| format!("{} cannot be listed (its rights?)", dir.path()))?;
     let mut items: Vec<FileItem> = Vec::new();
-    let (mut bytes, mut more) = (0, false);
+    // (the folder's own path goes along, in the same message)
+    let (mut bytes, mut more) = (j::text(&j::s(dir.path())).len(), false);
     for e in all {
         let meta = match e.kind {
             plat::fs::FileKind::Symlink if links => plat::fs::stat(&plat::fs::join(dir.path(), &e.name)).filter(|m| m.is_dir()),
