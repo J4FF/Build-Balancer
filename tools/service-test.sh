@@ -275,6 +275,11 @@ sudo env -u SUDO_USER /root/bb-service-test/bb-worker service install >"$work/cl
 check "a program that user cannot start is no service" 1 $?
 check "... with the way out" 1 "$(grep -c "cp .* /usr/local/bin/ && " "$work/closed.out")"
 check "... and the pairing is where it was" yes "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no)"
+# where no systemd runs (here: hidden from this one command) there is no service to install, and
+# nothing is made or handed over for one
+sudo unshare -m sh -c 'mount -t tmpfs none /run/systemd && exec env -u SUDO_USER "$0" service install' "$open/bb-worker" >"$work/nosystemd.out" 2>&1
+check "without systemd no service is installed" "1 1" "$? $(grep -c "does not run systemd" "$work/nosystemd.out")"
+check "... and the pairing is where it was" "yes no" "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no) $(sudo test -e "$theirs/worker.json" && echo yes || echo no)"
 as_root service install >"$work/takes.out" 2>&1
 check "service install takes a pairing over that was made as root" 0 $?
 check "... for the user the jobs run as" "User=$account $account" "$(runs_as) $(owner)"
@@ -349,7 +354,7 @@ check "... and starts its relay again, too" yes "$([ "$(entered)" != "$was" ] &&
 echo
 if [ "$fails" = 0 ]; then echo "all service checks passed"; else
     echo "$fails service check(s) failed"
-    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out takes.out leave2.out sjoin.out leave3.out fresh.out line.out plain.out; do
+    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out leave2.out sjoin.out leave3.out fresh.out line.out plain.out; do
         echo "--- $f"
         cat "$work/$f" 2>/dev/null
     done
