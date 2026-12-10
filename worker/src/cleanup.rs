@@ -219,15 +219,16 @@ pub fn request(dir: &str, project_id: &str, slot: &str) -> Option<String> {
     bb_core::util::put_file(&path, j::text(&j::obj([("project_id", j::s(project_id)), ("slot", j::s(slot))])).as_bytes()).then_some(path)
 }
 
-/// hand every waiting request to `f(project_id, slot)` and take it away
-pub fn take_requests(dir: &str, f: &mut dyn FnMut(&str, &str)) {
+/// hand every waiting request to `f(project_id, slot)` and take it away -- unless it says
+/// false: then it waits for the next time
+pub fn take_requests(dir: &str, f: &mut dyn FnMut(&str, &str) -> bool) {
     let folder = plat::fs::join(dir, "requests");
     for e in plat::fs::read_dir(&folder).unwrap_or_default() {
         let path = plat::fs::join(&folder, &e.name);
-        if let Some(v) = plat::read_file(&path).and_then(|b| j::parse(&b)) {
-            f(j::str_of(&v, "project_id"), j::str_of(&v, "slot"));
+        let done = plat::read_file(&path).and_then(|b| j::parse(&b)).is_none_or(|v| f(j::str_of(&v, "project_id"), j::str_of(&v, "slot")));
+        if done {
+            plat::delete(&path);
         }
-        plat::delete(&path);
     }
 }
 

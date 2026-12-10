@@ -507,6 +507,7 @@ fn conclude(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, mut 
         done.time = now();
         plat::log_info("job", &format!("{} ends: {} (exit {}){}", spec.id, done.state, done.exit, if done.error.is_empty() { String::new() } else { format!(" -- {}", done.error) }));
         bb_core::util::put_file(&plat::fs::join(jd, "done.json"), j::pretty(&done.to_json()).as_bytes());
+        r.ended.store(true, Relaxed);
         if em.send(&Event::Done(done), 300) {
             bb_core::util::put_file(&plat::fs::join(jd, "sent"), b"1");
         }

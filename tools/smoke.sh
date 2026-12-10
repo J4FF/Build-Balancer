@@ -195,6 +195,9 @@ check "... and not into the project" no "$([ -f out.txt ] && echo yes || echo no
 
 # nothing stays behind: the main machine has the project removed, then the worker's owner does
 check "the project is kept for the next job" 1 "$(kept)"
+# (right after a job's end, which is told before its worker has measured what the job left:
+# with many files that takes a moment, and the order comes in the middle of it)
+"$bb" run -q --no-sync --sh 'mkdir many && cd many && for i in 1 2 3 4 5 6 7 8 9; do for k in 1 2 3 4 5 6 7 8 9; do for n in 1 2 3 4 5 6 7 8 9; do : >$i$k$n; done; done; done' >/dev/null 2>&1
 "$bb" clean --all >/dev/null
 check "bb clean" 0 $?
 check "removed on the main machine's word" yes "$(wait_for 20 nothing_kept)"
