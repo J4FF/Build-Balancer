@@ -707,6 +707,27 @@ pub fn run(dir: &str) -> i32 {
     0
 }
 
+/// remove the projects somebody on this machine asked to have removed (bb-worker clean), and
+/// those a worker before this one had begun to
+fn remove_asked(w: &Worker) {
+    cleanup::take_requests(&w.dir, &mut |project, slot| {
+        // (nothing waits on this thread: what cannot go right now goes at the next look)
+        if !w.reserve_removal(project, slot) {
+            let soon = w.soon(project, slot);
+            if !soon {
+                plat::log_warn("worker", cleanup::BUSY);
+            }
+            return !soon;
+        }
+        let r = cleanup::remove_project(&w.dir, project, slot);
+        w.release_removal(project, slot);
+        if let Err(e) = r {
+            plat::log_warn("worker", &e);
+        }
+        true
+    });
+}
+
 /// start jobs, hold the limits, report, follow the settings, tidy up -- until the engine stops
 fn scheduler(w: &Arc<Worker>) {
     w.meter.lock().percent();
@@ -715,6 +736,8 @@ fn scheduler(w: &Arc<Worker>) {
     // an end is told again once the job's own attempt (five minutes at most) is surely over
     let mut resend_age = 0i64;
     let mut online: Option<bool> = None;
+    // (before a job starts in what was to go)
+    remove_asked(w);
     // this program's file was seen to be replaced (said and acted on once)
     let mut replaced = false;
     while !w.stopping() {
@@ -722,22 +745,7 @@ fn scheduler(w: &Arc<Worker>) {
         if t >= next_cfg {
             next_cfg = t + 3000;
             reload_config(w, &mut cfg_time);
-            cleanup::take_requests(&w.dir, &mut |project, slot| {
-                // (nothing waits on this thread: what cannot go right now goes at the next look)
-                if !w.reserve_removal(project, slot) {
-                    let soon = w.soon(project, slot);
-                    if !soon {
-                        plat::log_warn("worker", cleanup::BUSY);
-                    }
-                    return !soon;
-                }
-                let r = cleanup::remove_project(&w.dir, project, slot);
-                w.release_removal(project, slot);
-                if let Err(e) = r {
-                    plat::log_warn("worker", &e);
-                }
-                true
-            });
+            remove_asked(w);
             // a drive that was given up: what lies there goes as soon as no job runs in it
             let c = w.cfg.lock().clone();
             if c.disk == 0 || c.stores.iter().any(|s| s.disk == 0) {

@@ -480,10 +480,13 @@ if [ "$win" != 1 ]; then
             check "a file comes to a stick" yes "$(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes)"
         else
             echo "      (exFAT cannot give a free name in one step)"
-            check "a stick that takes files only with --replace says so, and nothing is left there" "1 0" "$(grep -c "put --replace" "$work/files.out") $(ls -A "$work/shared/stick" | grep -c "small" | tr -d ' ')$(ls -A "$work/shared/stick" | grep "part$")"
+            check "a stick that takes files only with --replace says so, and nothing is left there" "1 0" "$(grep -c "put FILE --replace" "$work/files.out") $(ls -A "$work/shared/stick" | grep -c "small" | tr -d ' ')$(ls -A "$work/shared/stick" | grep "part$")"
         fi
         "$bb" files smoke-worker put "$work/mine/small.txt" --to stick --replace >"$work/files.out" 2>&1
         check "... with --replace it comes" "0 yes" "$? $(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes)"
+        echo "by now another one" >"$work/shared/stick/small.txt"
+        "$bb" files smoke-worker put "$work/mine/small.txt" --to stick --replace >"$work/files.out" 2>&1
+        check "... also over one that is there, and nothing half is left" "0 yes 0" "$? $(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes) $(ls -A "$work/shared/stick" | grep -c "part$")"
         hdiutil detach -quiet -force "$work/shared/stick"
     fi
     ln -s "$work/outside" "$work/shared/link"

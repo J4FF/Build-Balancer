@@ -94,9 +94,9 @@ impl Place {
         sys::mkdir(&self.0, name)
     }
 
-    /// Let those who may read a file run it (Windows: nothing to do).  `was`: the device and
-    /// number of the one that is meant; false also where the name leads to another by now.
-    pub fn make_program(&self, name: &str, was: (u64, u64)) -> bool {
+    /// Let those who may read a file run it (Windows: nothing to do).  `was`: lstat() of the
+    /// one that is meant; false also where it changed, or the name leads to another by now.
+    pub fn make_program(&self, name: &str, was: &Meta) -> bool {
         sys::make_program(&self.0, name, was)
     }
 
@@ -179,7 +179,7 @@ impl New {
 
     /// Give it its name.  Without `replace` a name that is taken stays what it is, also when it
     /// was taken just now.
-    pub fn put(mut self, name: &str, replace: bool) -> Put {
+    pub fn put(&mut self, name: &str, replace: bool) -> Put {
         let r = self.file.put(&self.at.0, &self.name, name, replace);
         self.there = r == Put::Done;
         r
@@ -223,7 +223,7 @@ impl Content for Old {
 impl Old {
     /// `new` takes its place, if it is what it was when old() opened it.  It is put aside first
     /// and looked at there: a rename over it would also take a file that came there just now.
-    pub fn replace(self, new: New) -> Swap {
+    pub fn replace(self, mut new: New) -> Swap {
         let (d, aside) = (&self.at.0, hidden());
         match self.file.put_aside(d, &self.name, &aside) {
             Put::Done => {}
@@ -252,7 +252,7 @@ impl Old {
 mod sys {
     use super::{Disk, Held, Put};
     use alloc::vec::Vec;
-    use plat::fs::DirEntry;
+    use plat::fs::{DirEntry, Meta};
 
     const READ_DATA: u32 = 1; // of a folder: list it
     const TRAVERSE: u32 = 0x20;
@@ -530,7 +530,7 @@ mod sys {
         at.dir.read_dir()
     }
 
-    pub fn make_program(_at: &Held, _name: &str, _was: (u64, u64)) -> bool {
+    pub fn make_program(_at: &Held, _name: &str, _was: &Meta) -> bool {
         true
     }
 
@@ -679,11 +679,11 @@ mod sys {
         os::read_dir(at)
     }
 
-    pub fn make_program(at: &Held, name: &str, was: (u64, u64)) -> bool {
+    pub fn make_program(at: &Held, name: &str, was: &Meta) -> bool {
         // (the file that is opened is the one that is looked at and changed, whatever its name
-        // leads to meanwhile)
+        // leads to meanwhile; its ctime tells one that only got the number of another)
         let Some(fd) = os::open_file(at.hold.0.0, &z(name)) else { return false };
-        let done = os::stat(fd).is_some_and(|(id, mode)| id == was && os::set_mode(fd, (mode & 0o777) | ((mode & 0o444) >> 2)));
+        let done = os::stat(fd).is_some_and(|(id, mode, ctime)| id == (was.dev, was.ino) && ctime == was.ctime_ns && os::set_mode(fd, (mode & 0o777) | ((mode & 0o444) >> 2)));
         close(fd);
         done
     }
@@ -868,12 +868,12 @@ mod sys {
             stat(fd).map(|s| s.0)
         }
 
-        /// the device and the number, and the mode
-        pub fn stat(fd: i32) -> Option<((u64, u64), u32)> {
+        /// the device and the number, the mode, and when it last changed (ns)
+        pub fn stat(fd: i32) -> Option<((u64, u64), u32, i64)> {
             let mut st = core::mem::MaybeUninit::<Stat>::zeroed();
             // SAFETY: an owned descriptor and a struct stat, which may be all zero.
             let (r, st) = unsafe { (syscall3(SYS_FSTAT, fd as usize, st.as_mut_ptr() as usize, 0), st.assume_init()) };
-            (r == 0).then_some(((st.st_dev, st.st_ino), st.st_mode))
+            (r == 0).then_some(((st.st_dev, st.st_ino), st.st_mode, st.st_ctime * 1_000_000_000 + st.st_ctime_nsec))
         }
 
         /// a file in `dir`, and no link (one that is a pipe by now is not waited for)
@@ -1035,13 +1035,14 @@ mod sys {
             stat(fd).map(|s| s.0)
         }
 
-        /// the device and the number, and the mode
-        pub fn stat(fd: i32) -> Option<((u64, u64), u32)> {
+        /// the device and the number, the mode, and when it last changed (ns)
+        pub fn stat(fd: i32) -> Option<((u64, u64), u32, i64)> {
             // (struct stat is 144 bytes: the device is its first u32, the mode the u16 behind
-            // it, the file's number its second u64)
+            // it, the file's number its second u64, the ctime's seconds and nanoseconds its
+            // ninth and tenth)
             let mut st = [0u64; 18];
             // SAFETY: an owned descriptor and room for a struct stat.
-            (unsafe { fstat(fd, &mut st) } == 0).then(|| ((st[0] as u32 as u64, st[1]), (st[0] >> 32) as u32 & 0xFFFF))
+            (unsafe { fstat(fd, &mut st) } == 0).then(|| ((st[0] as u32 as u64, st[1]), (st[0] >> 32) as u32 & 0xFFFF, st[8] as i64 * 1_000_000_000 + st[9] as i64))
         }
 
         /// a file in `dir`, and no link (one that is a pipe by now is not waited for)

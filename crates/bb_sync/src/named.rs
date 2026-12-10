@@ -325,8 +325,8 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
     // what is there with other content: the chunks it has (none where that does not matter)
     let mut over: BTreeMap<&str, Vec<[u8; 32]>> = BTreeMap::new();
     let mut what: Vec<u8> = Vec::new();
-    // programs that are none here yet, with the number of the file that was read
-    let mut programs: Vec<(&str, (u64, u64))> = Vec::new();
+    // programs that are none here yet, as they were when they were read
+    let mut programs: Vec<(&str, Meta)> = Vec::new();
     let mut need: Vec<&Entry> = Vec::new();
     let mut read = 0u64;
     // (files come folder by folder: one that is not there is asked for once)
@@ -358,7 +358,7 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
                 if m.size == e.size && is.as_ref() == Some(&e.chunks) {
                     // (not the other way round: a Windows machine cannot tell whether it is one)
                     if all && e.exec && !cfg!(windows) && m.mode & 0o100 == 0 {
-                        programs.push((&e.path, (m.dev, m.ino)));
+                        programs.push((&e.path, m));
                     }
                     out.kept += 1;
                     continue;
@@ -403,8 +403,8 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
     }
     for (path, was) in programs {
         let (up, name) = split(path);
-        if !sink.way.dir(up).is_some_and(|d| d.make_program(name, was)) {
-            let why = format!("everything is there, but {} cannot be made a program (its rights? -- or it was replaced meanwhile)", below(root.path(), path));
+        if !sink.way.dir(up).is_some_and(|d| d.make_program(name, &was)) {
+            let why = format!("everything is there, but {} cannot be made a program (its rights? -- or it changed meanwhile)", below(root.path(), path));
             return Err(Broken { why, written: out.written, bytes: out.bytes, unsure: false });
         }
     }
@@ -435,7 +435,7 @@ impl Sink for Folder<'_> {
         let d = self.way.make(up)?;
         let volume = volume(d);
         // (the space was looked at where the folder was to come)
-        if !self.room.pools.contains_key(&volume) {
+        if self.room.at.get(up) != Some(&volume) {
             return Err(format!("{} is on another disk by now: begin again", d.path()));
         }
         let new = d.create().ok_or_else(|| format!("{} cannot be written", below(d.path(), name)))?;
@@ -455,7 +455,7 @@ impl Sink for Folder<'_> {
 
     /// the complete file into its place
     fn end(&mut self, e: &Entry, on: &mut dyn FnMut() -> bool) -> Result<(), String> {
-        let Some((new, _)) = self.at.take().filter(|(f, _)| f.sync(e.exec)) else {
+        let Some((mut new, _)) = self.at.take().filter(|(f, _)| f.sync(e.exec)) else {
             return Err(format!("{} cannot be written (disk full?)", below(self.way.root.path(), &e.path)));
         };
         let name = split(&e.path).1;
@@ -466,7 +466,7 @@ impl Sink for Folder<'_> {
             return Err(format!("{} came twice: two of the files have the same name on this machine", abs));
         }
         let failed = || {
-            let why = if cfg!(windows) { "is it in use?" } else { "its rights? -- or the file system cannot give a name without the risk to write over a file, as exFAT on a Mac: it takes files only with `bb files put --replace`" };
+            let why = if cfg!(windows) { "is it in use?" } else { "its rights? -- or the file system cannot give a name without the risk to write over a file, as exFAT on a Mac: it takes files only from `bb files WORKER put FILE --replace`" };
             format!("{} cannot be put in place ({})", abs, why)
         };
         let file = there.is_some_and(|m| m.is_file());
@@ -494,11 +494,19 @@ impl Sink for Folder<'_> {
                     Swap::Kept(now) => return Err(format!("another file took the name of {} in that moment: the one that was there is \"{}\" now", abs, now)),
                 }
             }
-            None => match new.put(name, file && self.all) {
-                Put::Done => {}
-                Put::Taken => return Err(format!("{} came up there meanwhile: it was left as it is", abs)),
-                Put::Failed => return Err(failed()),
-            },
+            None => {
+                let mut r = new.put(name, file && self.all);
+                // (a file system without a step that never writes over a file: whoever lets any
+                // file be written over takes that risk)
+                if r == Put::Failed && self.all && !file && d.lstat(name).is_none() {
+                    r = new.put(name, true);
+                }
+                match r {
+                    Put::Done => {}
+                    Put::Taken => return Err(format!("{} came up there meanwhile: it was left as it is", abs)),
+                    Put::Failed => return Err(failed()),
+                }
+            }
         }
         self.ours.extend(d.lstat(name).as_ref().and_then(number));
         self.out.written += 1;
@@ -588,12 +596,14 @@ struct Room {
     id: u64,
     /// the pool of each volume it writes to
     pools: BTreeMap<u64, u64>,
+    /// the volume each folder of the tree is on
+    at: BTreeMap<String, u64>,
 }
 
 impl Room {
     fn take(way: &Below, need: &[&Entry], keep: u64) -> Result<Room, String> {
         let free = |d: &Place| d.disk().ok_or_else(|| format!("how much is free for {} cannot be told", d.path()));
-        let mut room = Room { id: ROOM.fetch_add(1, Relaxed), pools: BTreeMap::new() };
+        let mut room = Room { id: ROOM.fetch_add(1, Relaxed), pools: BTreeMap::new(), at: BTreeMap::new() };
         // what each pool gets, with a folder on it
         let mut gets: BTreeMap<u64, (Place, u64)> = BTreeMap::new();
         let mut last: Option<(&str, u64)> = None;
@@ -609,6 +619,7 @@ impl Room {
                         None => free(&d)?.pool,
                     };
                     room.pools.insert(volume, pool);
+                    room.at.insert(String::from(up), volume);
                     gets.entry(pool).or_insert((d, 0));
                     pool
                 }
