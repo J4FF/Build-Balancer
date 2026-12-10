@@ -25,6 +25,7 @@ pub mod desk;
 pub mod input;
 pub mod load;
 pub mod run;
+pub mod paint;
 pub mod screen;
 pub mod svc;
 pub mod sys;

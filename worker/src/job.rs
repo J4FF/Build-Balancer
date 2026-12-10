@@ -507,6 +507,7 @@ fn conclude(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, mut 
         done.time = now();
         plat::log_info("job", &format!("{} ends: {} (exit {}){}", spec.id, done.state, done.exit, if done.error.is_empty() { String::new() } else { format!(" -- {}", done.error) }));
         bb_core::util::put_file(&plat::fs::join(jd, "done.json"), j::pretty(&done.to_json()).as_bytes());
+        r.ended.store(true, Relaxed);
         if em.send(&Event::Done(done), 300) {
             bb_core::util::put_file(&plat::fs::join(jd, "sent"), b"1");
         }
@@ -634,7 +635,7 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
                 if place.path.is_empty() { "--disk" } else { "--store" }
             ));
         }
-        let st = bb_sync::apply(&relay, &w.data, &tree_dir, &tree, &mut known, &Apply { delete: true, compare: false, budget }, &mut |_, _| {});
+        let st = bb_sync::apply(&relay, &w.data, &tree_dir, &tree, &mut known, &Apply { delete: true, compare: false, budget }, &mut |_, _| true);
         // also after a failure: what arrived is not fetched again
         known.save(&known_path);
         let st = st?;
@@ -1034,7 +1035,7 @@ fn collect(w: &Worker, relay: &Relay, tree_dir: &str, patterns: &[String]) -> Re
         return Ok(TreeRef::default());
     }
     let tree = bb_sync::scan_files(tree_dir, &files, &w.data)?;
-    Ok(bb_sync::upload(relay, &w.data, tree_dir, &tree, &mut |_, _| {})?.0)
+    Ok(bb_sync::upload(relay, &w.data, tree_dir, &tree, &mut |_, _| true)?.0)
 }
 
 /// What the job folders say when a worker starts (the disk only, nothing is sent):

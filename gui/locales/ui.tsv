@@ -250,7 +250,7 @@ Das Relay lässt dieses Gerät nicht mehr zu: Es wurde am Hauptgerät entfernt o
 Neu koppeln …	Pair again …
 Übernommen	Taken over
 „{}“ darf von dort aus einstellen, was dieses Gerät verleiht	“{}” may set from there what this machine lends
-Freigabe einstellen …	Set what it lends …
+Freigabe …	Lending …
 Wird übernommen …	Being taken over …
 Erst ab Version 0.1.7: vorher dort das Update einspielen.	From version 0.1.7 on only: install the update there first.
 Was dieses Gerät verleiht, stellt sein Besitzer dort selbst ein.	What this machine lends is set by its owner there.
@@ -365,3 +365,70 @@ Ein Gerät nimmt höchstens {} Zeichen auf einmal: bitte kürzen oder in Teilen 
 Nach dem Text die Eingabetaste drücken – so führt ein Terminal den Befehl aus.	Press Enter after the text – that is how a terminal runs the command.
 Senden	Send
 Strg+C	Ctrl+C
+# "Dateien": the folder a device shares
+{} Dateien und Ordner	{} files and folders
+Erst ab Version 0.1.14: vorher dort das Update einspielen.	From version 0.1.14 on: install the update there first.
+Wer an diesem Gerät sitzt, hat den Dateiaustausch ausgeschaltet.	Whoever sits at this device switched the exchange of files off.
+Übertragung abgebrochen	Transfer stopped
+Was schon ankam, ist nicht bekannt	How much had arrived is not known
+Eine Datei ({}) kam noch an und bleibt	One file ({}) had arrived and stays
+{} Dateien ({}) kamen noch an und bleiben	{} files ({}) had arrived and stay
+„{}“ wurde nicht übertragen	“{}” was not transferred
+{} Dateien	{} files
+{} ({}) liegen jetzt in {}	{} ({}) are in {} now
+{} ({}) liegt jetzt in {}	{} ({}) is in {} now
+{} Verknüpfungen und Namen, die nicht jedes System kann, blieben hier	{} links and names not every system can have were left out
+{} Verknüpfungen und Namen, die nicht jedes System kann, blieben dort	{} links and names not every system can have were left out
+Übertragen an „{}“	Sent to “{}”
+Geholt von „{}“	Fetched from “{}”
+Kein Gerät nimmt gerade Dateien an	No device takes files right now
+Es muss online sein, Version 0.1.14 oder neuer haben und den Dateiaustausch erlauben.	It has to be online, run version 0.1.14 or newer, and allow the exchange of files.
+{} → {}	{} → {}
+{} ← {}	{} ← {}
+wird abgebrochen …	stopping …
+wird gelesen: {}	reading: {}
+wird mit dem verglichen, was schon da ist: {}	comparing with what is there: {}
+wird vorbereitet …	getting ready …
+1 von 2 · wird gesendet: {} von {}	1 of 2 · sending: {} of {}
+2 von 2 · das Gerät holt sie: {} von {}	2 of 2 · the device fetches them: {} of {}
+1 von 2 · das Gerät sendet: {} von {}	1 of 2 · the device sends: {} of {}
+2 von 2 · wird geholt: {} von {}	2 of 2 · fetching: {} of {}
+Dateien: {}	Files: {}
+Einen Ordner nach oben	One folder up
+Der Ordner wird geöffnet …	Opening the folder …
+Neuer Ordner	New folder
+Hochladen …	Upload …
+Das ging nicht	That did not work
+Noch nichts hier	Nothing here yet
+Dateien und Ordner aus dem Dateimanager hierher ziehen – sie landen auf dem Gerät in diesem Ordner.	Drag files and folders here from your file manager – they end up in this folder on the device.
+„{}“ auswählen	Select “{}”
+Nur die ersten {} Einträge.	The first {} entries only.
+Ordner öffnen	Open folder
+Hierher ziehen schickt Dateien zum Gerät. Ein Doppelklick öffnet einen Ordner und holt eine Datei.	Drag files here to send them to the device. A double click opens a folder and fetches a file.
+{} herunterladen	Download {}
+Herunterladen	Download
+In deine Downloads, in den Ordner „Build Balancer“.	To your downloads, into the folder “Build Balancer”.
+Name	Name
+Anlegen	Create
+An welche Geräte?	To which devices?
+„{}“ landet dort in dem Ordner, den das Gerät freigibt.	“{}” ends up in the folder the device shares.
+{} Dateien und Ordner landen dort in dem Ordner, den das Gerät freigibt.	{} files and folders end up in the folder the device shares.
+Verteilen	Send
+Schon vorhanden: ersetzen?	Already there: replace?
+auf „{}“	on “{}”
+in deinen Downloads	in your downloads
+Es gibt {} schon eine andere Datei mit diesem Namen: {}	There is another file of this name {} already: {}
+Es gibt {} schon {} andere Dateien mit diesen Namen: {}	There are, {}, already {} other files of these names: {}
+Übertragen wurde noch nichts.	Nothing was transferred yet.
+Ersetzen	Replace
+Nicht übertragen	Do not transfer
+„{}“ darf Dateien in einen Ordner hier legen und von dort holen	“{}” may put files into a folder here and take them from it
+„Build Balancer“ in deinen Downloads	“Build Balancer” in your downloads
+alle Laufwerke	all drives
+Ordner: {}	Folder: {}
+Anderer Ordner …	Another folder …
+Dieser Ordner geht nicht	This folder cannot be used
+Wieder die Downloads	Back to the downloads
+Dateien unterwegs	Files on their way
+Dateien …	Files …
+Den Ordner öffnen, den das Gerät freigibt: Dateien hinschicken und holen. Auch auf diese Karte gezogene Dateien landen dort.	Open the folder the device shares: send files there and fetch them. Files dragged onto this card end up there, too.

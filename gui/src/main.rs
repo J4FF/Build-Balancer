@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod files;
 mod pages;
 mod remote;
 mod state;
@@ -50,6 +51,19 @@ pub mod id {
     pub const SETTINGS: u32 = 8000;
     /// the window of the live view of a worker's screen ("Fernsteuern")
     pub const REMOTE: u32 = 9000;
+    /// the window of a device's folder ("Dateien"), its list and its "Hochladen …"
+    pub const FILES: u32 = 9200;
+    pub const FILES_FILEDLG: u32 = 0x18000;
+    pub const FILES_LIST: u32 = 0x20000;
+    /// which devices get the files that were dropped: the list, + 1 per device
+    pub const FILES_TO: u32 = 0x24000;
+    /// the transfers on their way, + 4 each: in the window of a device, and 0x2000 on in the
+    /// card of all of them
+    pub const FILES_MOVE: u32 = 0x28000;
+    /// why they failed, + 2 each: in the window, and 0x1000 on on the page of the devices
+    pub const FILES_FAILED: u32 = 0x2C000;
+    /// another folder for the main machine's files ("Dieses Gerät")
+    pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
@@ -83,7 +97,9 @@ impl App for Gui {
         ui.box_end();
         pages::dialogs(self, ui);
         ui.toast_host();
+        files::dialogs(self, ui);
         remote::window(self, ui);
+        files::window(self, ui);
     }
 
     fn command(&mut self, ui: &mut Ui, id: u32, arg: u32) -> bool {
@@ -91,6 +107,10 @@ impl App for Gui {
             UIC_TIMER if arg == id::TIMER => {
                 self.tick(ui);
                 ui.timer(id::TIMER, 1000);
+                true
+            }
+            UIC_DROP => {
+                self.files_dropped(ui);
                 true
             }
             // a worker with running jobs is not closed by a slip of the hand

@@ -93,6 +93,11 @@ record! {
         /// its screen (the app's "Fernsteuern").  Only its owner here says so (bb-worker config
         /// --control no); pictures of the screen switched off end the live view as well.
         pub no_control: bool,
+        /// The folder the main machine may bring files to and take them from (its "Dateien",
+        /// `bb files`): "" the one made for it in the downloads (files.rs), "no" none, "all"
+        /// every drive as far as this machine's user may, or a path.  Only its owner here says
+        /// so (bb-worker config --files).
+        pub files: String,
     }
 }
 
@@ -263,6 +268,16 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
     if let Some(v) = cli.value("--control") {
         c.no_control = !yes_no(v).ok_or("--control takes yes or no")?;
     }
+    if let Some(v) = cli.value("--files") {
+        c.files = match v.trim() {
+            "yes" | "default" => String::new(),
+            "no" => String::from("no"),
+            "all" => String::from("all"),
+            // (as it was given: a space can be part of a name)
+            path if !path.is_empty() => files_folder(v)?,
+            _ => return Err(String::from("--files takes a folder, yes (the one in the downloads), all (every drive) or no")),
+        };
+    }
     if let Some(v) = cli.value("--write-anywhere") {
         c.write_anywhere = yes_no(v).ok_or("--write-anywhere takes yes or no")?;
     }
@@ -346,7 +361,7 @@ pub fn offer_text(c: &Config) -> String {
     let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
     let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  files        {}\n  set by       {}\n",
         lends,
         set(format!("{} of {}", c.cpu, plat::cpu_count())),
         set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
@@ -367,8 +382,33 @@ pub fn offer_text(c: &Config) -> String {
             (false, true) => "no: the main machine may watch this screen live, but not use its mouse and keyboard (--control yes allows it)",
             (false, false) => "the main machine may use this screen's mouse and keyboard in its live view (bb input; --control no)",
         },
+        match c.files.as_str() {
+            "" => String::from("the main machine may bring files to \"Build Balancer\" in the downloads here, and take them from there (--files no|all|FOLDER)"),
+            "no" => String::from("no: the main machine brings no files here and takes none (--files yes allows it)"),
+            "all" => String::from("the main machine may bring and take files anywhere this user may (--files yes: only in the downloads)"),
+            path => format!("the main machine may bring files to {} and take them from there (--files no|yes|all)", path),
+        },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )
+}
+
+/// a folder of the owner's choice for the main machine's files (Config::files), as it is kept
+pub fn files_folder(path: &str) -> Result<String, String> {
+    // (clean_path makes "\" a "/" everywhere; on Linux and macOS it is part of a name)
+    let path = if cfg!(windows) {
+        clean_path(path)
+    } else {
+        // (abs_path takes one that begins with it for a whole path, as Windows does)
+        let p = if path.starts_with('/') { String::from(path) } else { format!("{}/{}", plat::cwd().trim_end_matches('/'), path) };
+        String::from(if p.trim_end_matches('/').is_empty() { "/" } else { p.trim_end_matches('/') })
+    };
+    if plat::file_exists(&path) != 2 {
+        return Err(format!("{} is no folder here: --files takes a folder, yes (the one in the downloads), all (every drive) or no", path));
+    }
+    if plat::fs::lstat(&path).is_some_and(|m| m.is_symlink()) {
+        return Err(format!("{} is a link: name the folder it leads to (a link could lead elsewhere tomorrow)", path));
+    }
+    Ok(path)
 }
 
 /// A drive or a folder as it was named, in one spelling: forward slashes, no slash at the end

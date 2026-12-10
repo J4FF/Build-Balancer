@@ -13,6 +13,7 @@
 // which files it already has.  A chunk is checked against its id after decryption, so a blob
 // the relay swapped or damaged is refused.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -23,7 +24,7 @@ use bb_core::crypt::DataKey;
 use bb_core::proto::TreeRef;
 use bb_core::CHUNK;
 
-use crate::scan::read_chunk;
+use crate::scan::{read_chunk, Content};
 use crate::tree::{Entry, Known, KnownFile, Tree};
 
 #[derive(Default, Debug, Clone)]
@@ -44,8 +45,26 @@ fn flush(relay: &Relay, pack: &mut Vec<u8>, stats: &mut UploadStats) -> Result<(
     Ok(())
 }
 
-/// Upload what the relay lacks of a tree.  `progress(done, total)` in bytes of content to send.
-pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &mut dyn FnMut(u64, u64)) -> Result<(TreeRef, UploadStats), String> {
+/// what upload() and apply() end with when `progress` said false
+pub const STOPPED: &str = "stopped";
+
+pub(crate) fn told(on: bool) -> Result<(), String> {
+    if on { Ok(()) } else { Err(String::from(STOPPED)) }
+}
+
+/// the most one request carries (bytes) -- as much as the largest blob, so that on a slow line
+/// each of them is a step of the progress
+const REQUEST: usize = CHUNK;
+
+/// Upload what the relay lacks of a tree.  `progress(done, total)` in bytes of content to send;
+/// it says whether to go on.
+pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
+    let mut open = |rel: &str| plat::File::open(&bb_core::util::below(root, rel), plat::FO_READ).map(|f| Box::new(f) as Box<dyn Content>);
+    upload_with(relay, key, &mut open, tree, progress)
+}
+
+/// the same, with `open` for a file of the tree
+pub(crate) fn upload_with(relay: &Relay, key: &DataKey, open: &mut dyn FnMut(&str) -> Option<Box<dyn Content>>, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
     let mut stats = UploadStats::default();
     // the files' chunks the relay does not have yet
     let all: Vec<[u8; 32]> = tree.files.iter().flat_map(|f| f.chunks.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -56,33 +75,37 @@ pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &
     let mut pack: Vec<u8> = Vec::new();
     let mut buf = alloc::vec![0u8; CHUNK];
     if !missing.is_empty() {
-        progress(0, total);
+        told(progress(0, total))?;
+        let mut packed = 0u64;
         for f in &tree.files {
             if !f.chunks.iter().any(|id| missing.contains(id)) {
                 continue;
             }
-            let abs = bb_core::util::below(root, &f.path);
-            let file = plat::File::open(&abs, plat::FO_READ).ok_or_else(|| format!("{} cannot be read", abs))?;
+            let file = open(&f.path).ok_or_else(|| format!("{} cannot be read", f.path))?;
             for (i, id) in f.chunks.iter().enumerate() {
                 if !missing.remove(id) {
                     continue;
                 }
-                let n = read_chunk(&file, (i * CHUNK) as u64, &mut buf).ok_or_else(|| format!("{} cannot be read", abs))?;
+                let n = read_chunk(&*file, (i * CHUNK) as u64, &mut buf).ok_or_else(|| format!("{} cannot be read", f.path))?;
                 if key.id(&buf[..n]) != *id {
                     return Err(format!("{} changed while it was being sent; run it again once the folder is quiet", f.path));
                 }
                 let blob = key.seal(id, &buf[..n]);
-                if !pack.is_empty() && pack.len() + blob.len() > bb_core::PACK_MAX {
+                if !pack.is_empty() && pack.len() + blob.len() > REQUEST {
                     flush(relay, &mut pack, &mut stats)?;
+                    done += core::mem::take(&mut packed);
+                    told(progress(done, total))?;
                 }
                 pack_add(&mut pack, id, &blob);
                 stats.chunks += 1;
                 stats.bytes += n as u64;
-                done += n as u64;
-                progress(done, total);
+                packed += n as u64;
             }
         }
+        flush(relay, &mut pack, &mut stats)?;
     }
+    // (also where the relay had all of it already: stopped is stopped)
+    told(progress(total, total))?;
     // the tree's own text
     let text = tree.to_text();
     let parts: Vec<&[u8]> = text.as_bytes().chunks(CHUNK).collect();
@@ -219,8 +242,9 @@ pub fn need_bytes(root: &str, tree: &Tree, known: &Known) -> u64 {
 
 /// Make the folder `root` hold the tree's files.  `known` is what this function wrote there
 /// before (a file it wrote that still has its size and time is left alone); it is updated as
-/// files arrive, so a sync that fails half way goes on where it stopped.
-pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut Known, how: &Apply, progress: &mut dyn FnMut(u64, u64)) -> Result<ApplyStats, String> {
+/// files arrive, so a sync that fails half way goes on where it stopped.  `progress(done,
+/// total)` says whether to go on.
+pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut Known, how: &Apply, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ApplyStats, String> {
     let mut stats = ApplyStats::default();
     if !plat::mkdir(root) {
         return Err(format!("{} cannot be created", root));
@@ -276,19 +300,45 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
             }
         }
     }
-    // 3. fetch: small files in packs, large ones chunk by chunk
+    // 3. what is missing or differs
+    let mut sink = Workspace { root, known, stats, out: None };
+    bring(relay, key, &need, total, &mut sink, progress)?;
+    let stats = sink.stats;
+    for d in &tree.dirs {
+        clear_way(root, d, true);
+        plat::mkdir(&bb_core::util::below(root, d));
+    }
+    Ok(stats)
+}
+
+/// where bring() puts the files
+pub(crate) trait Sink {
+    /// a file all of whose content is here.  `on`: false when somebody wants it to end
+    fn whole(&mut self, e: &Entry, data: &[u8], on: &mut dyn FnMut() -> bool) -> Result<(), String>;
+    /// one that comes in pieces: begun, each piece at its place, and complete
+    fn begin(&mut self, e: &Entry) -> Result<(), String>;
+    fn piece(&mut self, e: &Entry, off: u64, data: &[u8]) -> Result<(), String>;
+    fn end(&mut self, e: &Entry, on: &mut dyn FnMut() -> bool) -> Result<(), String>;
+}
+
+/// Fetch the content of files (`total` bytes) and hand it on: small ones in packs, large ones
+/// chunk by chunk.
+pub(crate) fn bring(relay: &Relay, key: &DataKey, need: &[&Entry], total: u64, sink: &mut dyn Sink, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(), String> {
     let mut done = 0u64;
-    progress(0, total);
-    let (small, large): (Vec<&Entry>, Vec<&Entry>) = need.into_iter().partition(|e| e.chunks.len() <= 1);
+    told(progress(0, total))?;
+    let (small, large): (Vec<&Entry>, Vec<&Entry>) = need.iter().partition(|e| e.chunks.len() <= 1);
     let mut group: Vec<&Entry> = Vec::new();
     let mut group_bytes = 0u64;
-    let mut write_group = |group: &mut Vec<&Entry>, known: &mut Known, stats: &mut ApplyStats, done: &mut u64| -> Result<(), String> {
+    let mut bring_group = |group: &mut Vec<&Entry>, sink: &mut dyn Sink, done: &mut u64| -> Result<(), String> {
         // equal files share one chunk
         let mut by_id: BTreeMap<[u8; 32], Vec<&Entry>> = BTreeMap::new();
         for e in group.drain(..) {
             match e.chunks.first() {
                 Some(id) => by_id.entry(*id).or_default().push(e),
-                None => write_whole(root, e, &[], known, stats)?,
+                None => {
+                    sink.whole(e, &[], &mut || progress(*done, total))?;
+                    told(progress(*done, total))?;
+                }
             }
         }
         let ids: Vec<[u8; 32]> = by_id.keys().copied().collect();
@@ -297,27 +347,24 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
                 if plain.len() as u64 != e.size {
                     return Err(format!("{}: the tree names a chunk of another size", e.path));
                 }
-                write_whole(root, e, &plain, known, stats)?;
+                sink.whole(e, &plain, &mut || progress(*done, total))?;
                 *done += e.size;
+                told(progress(*done, total))?;
             }
-            progress(*done, total);
             Ok(())
         })
     };
     for e in small {
         if !group.is_empty() && (group_bytes + e.size > (bb_core::PACK_MAX as u64) || group.len() >= 2000) {
-            write_group(&mut group, known, &mut stats, &mut done)?;
+            bring_group(&mut group, sink, &mut done)?;
             group_bytes = 0;
         }
         group_bytes += e.size;
         group.push(e);
     }
-    write_group(&mut group, known, &mut stats, &mut done)?;
+    bring_group(&mut group, sink, &mut done)?;
     for e in large {
-        let abs = bb_core::util::below(root, &e.path);
-        clear_way(root, &e.path, false);
-        plat::mkdir(plat::fs::parent(&abs));
-        let out = plat::AtomicFile::create(&abs).ok_or_else(|| format!("{} cannot be written", abs))?;
+        sink.begin(e)?;
         for (n, pair) in e.chunks.chunks(3).enumerate() {
             let mut at: BTreeMap<[u8; 32], Vec<u64>> = BTreeMap::new();
             for (i, id) in pair.iter().enumerate() {
@@ -331,27 +378,56 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
                     if plain.len() as u64 != chunk_len(e.size, (*off / CHUNK as u64) as usize) {
                         return Err(format!("{}: the tree names a chunk of another size", e.path));
                     }
-                    if out.write_at(*off, &plain) != Some(plain.len()) {
-                        return Err(format!("{} cannot be written (disk full?)", abs));
-                    }
+                    sink.piece(e, *off, &plain)?;
                     done += plain.len() as u64;
                 }
-                progress(done, total);
-                Ok(())
+                told(progress(done, total))
             })?;
         }
-        if !out.commit() {
+        sink.end(e, &mut || progress(done, total))?;
+    }
+    Ok(())
+}
+
+/// the files of a tree on their way into a workspace: the program's own folder, where room is
+/// made for what is written
+struct Workspace<'a> {
+    root: &'a str,
+    known: &'a mut Known,
+    stats: ApplyStats,
+    out: Option<plat::AtomicFile>,
+}
+
+impl Sink for Workspace<'_> {
+    fn whole(&mut self, e: &Entry, data: &[u8], _: &mut dyn FnMut() -> bool) -> Result<(), String> {
+        write_whole(self.root, e, data, self.known, &mut self.stats)
+    }
+
+    fn begin(&mut self, e: &Entry) -> Result<(), String> {
+        let abs = bb_core::util::below(self.root, &e.path);
+        clear_way(self.root, &e.path, false);
+        plat::mkdir(plat::fs::parent(&abs));
+        self.out = Some(plat::AtomicFile::create(&abs).ok_or_else(|| format!("{} cannot be written", abs))?);
+        Ok(())
+    }
+
+    fn piece(&mut self, e: &Entry, off: u64, data: &[u8]) -> Result<(), String> {
+        match &self.out {
+            Some(f) if f.write_at(off, data) == Some(data.len()) => Ok(()),
+            _ => Err(format!("{} cannot be written (disk full?)", bb_core::util::below(self.root, &e.path))),
+        }
+    }
+
+    fn end(&mut self, e: &Entry, _: &mut dyn FnMut() -> bool) -> Result<(), String> {
+        let abs = bb_core::util::below(self.root, &e.path);
+        if !self.out.take().is_some_and(|f| f.commit()) {
             return Err(format!("{} cannot be put in place", abs));
         }
-        finish_file(&abs, e, known);
-        stats.written += 1;
-        stats.bytes += e.size;
+        finish_file(&abs, e, self.known);
+        self.stats.written += 1;
+        self.stats.bytes += e.size;
+        Ok(())
     }
-    for d in &tree.dirs {
-        clear_way(root, d, true);
-        plat::mkdir(&bb_core::util::below(root, d));
-    }
-    Ok(stats)
 }
 
 fn write_whole(root: &str, e: &Entry, data: &[u8], known: &mut Known, stats: &mut ApplyStats) -> Result<(), String> {

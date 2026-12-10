@@ -195,6 +195,15 @@ check "... and not into the project" no "$([ -f out.txt ] && echo yes || echo no
 
 # nothing stays behind: the main machine has the project removed, then the worker's owner does
 check "the project is kept for the next job" 1 "$(kept)"
+# (right after a job's end, which is told before its worker has measured what the job left:
+# with many files that takes a moment, and the order comes in the middle of it)
+if [ "$win" = 1 ]; then
+    many='mkdir many && (for /L %%i in (1,1,700) do @type nul >many\%%i)'
+else
+    many='mkdir many && cd many && n=0 && while [ $n -lt 700 ]; do : >$n; n=$((n + 1)); done'
+fi
+"$bb" run -q --no-sync --sh "$many && echo filled" >"$work/many.out" 2>&1
+check "a job that leaves many files" "0 1" "$? $(grep -c filled "$work/many.out")"
 "$bb" clean --all >/dev/null
 check "bb clean" 0 $?
 check "removed on the main machine's word" yes "$(wait_for 20 nothing_kept)"
@@ -239,7 +248,10 @@ if [ -n "$py" ]; then
     holds() { [ "$(held)" -ge 400000000 ] 2>/dev/null && echo yes; }
     hog=$("$bb" run -d --json --no-sync -- "$py" -c "import time; b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(60)" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
     # (on a busy machine the job may take a while to get its memory: it holds it for a minute)
-    check "the memory a job takes counts against what is lent" yes "$(wait_for 60 holds)"
+    seen=$(wait_for 60 holds)
+    check "the memory a job takes counts against what is lent" yes "$seen"
+    # (what became of the job: without that nobody can tell why)
+    [ "$seen" = yes ] || "$bb" status "${hog:-none}"
     "$bb" cancel "$hog" >/dev/null 2>&1
     "$bb" wait "$hog" --timeout 1m >/dev/null 2>&1
 fi
@@ -402,6 +414,164 @@ wait_for 30 no_control >/dev/null || die "the worker did not say that its mouse 
 check "bb input is refused where the owner said no" 1 "$(grep -c "switched its mouse and keyboard off" "$work/input.out")"
 "$bin/bb-worker$ext" config --data "$work/worker" --control yes >/dev/null
 
+# The folder the worker shares (not the one in the downloads of whoever runs this): files there
+# and back, nothing written over unasked, no way out of it.
+mkdir -p "$work/shared" "$work/outside" "$work/mine/a folder/deep"
+"$bin/bb-worker$ext" config --data "$work/worker" --files "$work/shared" >/dev/null
+shares() { "$bb" workers --json | grep '"files"' | grep -q "/shared\"" && echo yes; }
+wait_for 30 shares >/dev/null || die "the worker did not say that it shares a folder" "$work/worker.out"
+head -c 5000000 /dev/urandom >"$work/mine/large.bin"
+echo new >"$work/mine/small.txt"
+echo deep >"$work/mine/a folder/deep/it.txt"
+echo old >"$work/shared/small.txt"
+"$bb" files smoke-worker put "$work/mine/large.bin" "$work/mine/a folder" >"$work/files.out" 2>&1
+check "bb files put brings files and folders" 0 $?
+check "... to the byte" same "$(cmp "$work/mine/large.bin" "$work/shared/large.bin" >/dev/null 2>&1 && echo same)"
+check "... and the folder with what is in it" deep "$(cat "$work/shared/a folder/deep/it.txt" 2>/dev/null)"
+check "bb files lists them" 2 "$("$bb" files smoke-worker | grep -c "large.bin\|a folder/")"
+"$bb" files smoke-worker put "$work/mine/small.txt" >"$work/files.out" 2>&1
+check "nothing is written over unasked" "1 old" "$(grep -c "nothing was written over" "$work/files.out") $(cat "$work/shared/small.txt")"
+"$bb" files smoke-worker put "$work/mine/small.txt" --replace >/dev/null 2>&1
+check "... with --replace it is" new "$(cat "$work/shared/small.txt")"
+# (from two folders at once, one of them in the way: nothing of it, then all of it)
+mkdir -p "$work/mine2"
+echo second >"$work/mine2/second.txt"
+echo newer >"$work/mine/small.txt"
+"$bb" files smoke-worker put "$work/mine2/second.txt" "$work/mine/small.txt" >"$work/files.out" 2>&1
+check "files from two folders: all or none" "new no" "$(cat "$work/shared/small.txt") $([ -e "$work/shared/second.txt" ] && echo yes || echo no)"
+"$bb" files smoke-worker put "$work/mine2/second.txt" "$work/mine/small.txt" "$work/mine/small.txt" --replace >/dev/null 2>&1
+check "... also when one is named twice" "0 newer second" "$? $(cat "$work/shared/small.txt") $(cat "$work/shared/second.txt" 2>/dev/null)"
+"$bb" files smoke-worker get large.bin "a folder/deep/it.txt" -o "$work/back" >/dev/null 2>&1
+check "bb files get brings them back" "same deep" "$(cmp "$work/mine/large.bin" "$work/back/large.bin" >/dev/null 2>&1 && echo same) $(cat "$work/back/it.txt" 2>/dev/null)"
+"$bb" files smoke-worker put "$work/mine/small.txt" --to ../outside >"$work/files.out" 2>&1
+check "no way out of the shared folder" "1 no" "$(grep -c "is no folder here" "$work/files.out") $([ -f "$work/outside/small.txt" ] && echo yes || echo no)"
+if [ "$win" != 1 ]; then
+    # (a folder of which nothing goes along goes as an empty one, and what stayed is said; a
+    # program is one again where files may be replaced)
+    mkdir -p "$work/shared/links" "$work/back2"
+    ln -s "$work/outside" "$work/shared/links/out"
+    "$bb" files smoke-worker get links -o "$work/back2" >"$work/files.out" 2>&1
+    check "a folder with links only comes, without them" "yes 0 1" "$([ -d "$work/back2/links" ] && echo yes) $(ls -A "$work/back2/links" | wc -l | tr -d ' ') $(grep -c "were left out" "$work/files.out")"
+    echo "echo hi" >"$work/mine/tool.sh"
+    cp "$work/mine/tool.sh" "$work/shared/tool.sh"
+    chmod 755 "$work/mine/tool.sh"
+    chmod 644 "$work/shared/tool.sh"
+    "$bb" files smoke-worker put "$work/mine/tool.sh" --replace >/dev/null 2>&1
+    check "a program can be run there after --replace" yes "$([ -x "$work/shared/tool.sh" ] && echo yes || echo no)"
+    mkdir -p "$work/shared/lab:old"
+    echo odd >"$work/shared/lab:old/it.txt"
+    check "a folder with a name only this system can have opens" 1 "$("$bb" files smoke-worker ls lab:old | grep -c it.txt)"
+    # (names whose letters take six bytes each on their way: the list ends before it is more
+    # than the relay takes)
+    mkdir -p "$work/shared/odd"
+    long=$(printf '%0200d' 0 | tr 0 '\001')
+    n=1000
+    while [ $n -lt 2500 ]; do
+        : >"$work/shared/odd/$long$n"
+        n=$((n + 1))
+    done
+    "$bb" files smoke-worker ls odd >"$work/files.out" 2>&1
+    check "a folder with long odd names is listed as far as it goes" "0 yes" "$? $([ "$(wc -l <"$work/files.out")" -gt 300 ] && echo yes)"
+    rm -rf "$work/shared/odd"
+    # (a stick: exFAT has no links, and maybe no step that gives a free name and never takes one)
+    if [ "$(uname -s)" = Darwin ] && mkdir -p "$work/shared/stick" &&
+        hdiutil create -quiet -type SPARSE -size 2g -fs ExFAT -volname BBSMOKE "$work/stick" &&
+        hdiutil attach -quiet -nobrowse -mountpoint "$work/shared/stick" "$work/stick.sparseimage"; then
+        "$bb" files smoke-worker put "$work/mine/small.txt" --to stick >"$work/files.out" 2>&1
+        if [ $? = 0 ]; then
+            echo "      (exFAT gives a free name in one step)"
+            check "a file comes to a stick" yes "$(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes)"
+        else
+            echo "      (exFAT cannot give a free name in one step)"
+            check "a stick that takes files only with --replace says so, and nothing is left there" "1 0" "$(grep -c "put FILE --replace" "$work/files.out") $(ls -A "$work/shared/stick" | grep -c "small" | tr -d ' ')$(ls -A "$work/shared/stick" | grep "part$")"
+        fi
+        "$bb" files smoke-worker put "$work/mine/small.txt" --to stick --replace >"$work/files.out" 2>&1
+        check "... with --replace it comes" "0 yes" "$? $(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes)"
+        echo "by now another one" >"$work/shared/stick/small.txt"
+        "$bb" files smoke-worker put "$work/mine/small.txt" --to stick --replace >"$work/files.out" 2>&1
+        check "... also over one that is there, and nothing half is left" "0 yes 0" "$? $(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes) $(ls -A "$work/shared/stick" | grep -c "part$")"
+        hdiutil detach -quiet -force "$work/shared/stick"
+    fi
+    ln -s "$work/outside" "$work/shared/link"
+    "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
+    "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1
+    check "... also not through a link" 0 "$(ls -A "$work/outside" | wc -l | tr -d ' ')"
+    # (the shared folder itself: a link in its place shares nothing)
+    mv "$work/shared" "$work/shared.real"
+    ln -s "$work/outside" "$work/shared"
+    "$bb" files smoke-worker put "$work/mine/small.txt" >"$work/files.out" 2>&1
+    check "... nor through one in its own place" "1 0" "$(grep -c "is a link or no folder" "$work/files.out") $(ls -A "$work/outside" | wc -l | tr -d ' ')"
+    rm "$work/shared"
+    mv "$work/shared.real" "$work/shared"
+fi
+if [ "$win" = 1 ]; then
+    # (a junction is a link)
+    powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$work/shared/link' -Target '$work/outside' | Out-Null"
+    "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
+    "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1
+    check "... also not through a junction" "1 0" "$(ls "$work/shared" | grep -c '^link$') $(ls -A "$work/outside" | wc -l | tr -d ' ')"
+    powershell.exe -NoProfile -Command "(Get-Item '$work/shared/link').Delete()"
+    # (a folder can be told to take "A" and "a" for two names: what counts is the one they go
+    # to, not the one above it)
+    tells_case() { fsutil.exe file setCaseSensitiveInfo "$(cygpath -w "$1")" "$2" >/dev/null 2>&1; }
+    mkdir -p "$work/mine/two/sub" "$work/shared/apart"
+    if tells_case "$work/mine/two/sub" enable && tells_case "$work/shared/apart" enable; then
+        echo file >"$work/mine/two/sub/A"
+        mkdir "$work/mine/two/sub/a" && mkdir -p "$work/shared/apart/two/sub"
+        tells_case "$work/shared/apart/two/sub" disable
+        "$bb" files smoke-worker put "$work/mine/two" --to apart >"$work/files.out" 2>&1
+        check "names that are one in the folder they go to are refused" "1 0" "$(grep -c "are one name on this machine" "$work/files.out") $(ls -A "$work/shared/apart/two/sub" | wc -l | tr -d ' ')"
+        tells_case "$work/shared/apart/two/sub" enable
+        "$bb" files smoke-worker put "$work/mine/two" --to apart >/dev/null 2>&1
+        check "... and arrive where they are two" 2 "$(ls -A "$work/shared/apart/two/sub" | wc -l | tr -d ' ')"
+    fi
+fi
+# (another program puts files of the same names there at the same time, from the other end:
+# whoever comes first, not one of them is written over)
+mkdir -p "$work/mine/race" "$work/theirs"
+n=100
+while [ $n -lt 300 ]; do
+    echo mine >"$work/mine/race/f$n"
+    echo theirs >"$work/theirs/f$n"
+    n=$((n + 1))
+done
+"$bb" files smoke-worker put "$work/mine/race" >"$work/files.out" 2>&1 &
+put=$!
+until=$(($(date +%s) + 30))
+until [ -e "$work/shared/race/f100" ] || [ "$(date +%s)" -ge $until ]; do :; done
+(cd "$work/theirs" && mv -f $(ls -r) "$work/shared/race/") 2>/dev/null
+wait $put
+# (Windows moves none onto a file that is just being closed)
+[ -z "$(ls "$work/theirs")" ] || (cd "$work/theirs" && mv -f $(ls) "$work/shared/race/")
+check "what another program puts there meanwhile stays" "200 0" "$(cat "$work/shared/race/"f* | grep -c theirs) $(ls -A "$work/shared/race" | grep -c part)"
+# (a folder where a file is to go stays, with what is in it, whatever is asked for)
+mkdir -p "$work/shared/mine.txt"
+echo keep >"$work/shared/mine.txt/keep.txt"
+echo file >"$work/mine/mine.txt"
+"$bb" files smoke-worker put "$work/mine/mine.txt" --replace >"$work/files.out" 2>&1
+check "a folder is never replaced by a file" "1 keep" "$(grep -c "is there and no file" "$work/files.out") $(cat "$work/shared/mine.txt/keep.txt")"
+# (two names that differ in their case: both arrive, or -- where they are one name -- none)
+mkdir -p "$work/mine/case"
+echo upper >"$work/mine/case/A.txt"
+echo lower >"$work/mine/case/a.txt"
+if [ "$(ls "$work/mine/case" | wc -l | tr -d ' ')" = 2 ]; then
+    "$bb" files smoke-worker put "$work/mine/case" >"$work/files.out" 2>&1
+    check "names that differ in their case only arrive both" "upper lower" "$(cat "$work/shared/case/A.txt") $(cat "$work/shared/case/a.txt")"
+fi
+check "nothing half done is left" "" "$(find "$work/shared" "$work/outside" -name "*.part")"
+if [ "$win" != 1 ]; then
+    # (a backslash is a letter here, also the first one: below the folder one is in)
+    here=$(pwd)
+    mkdir "$work/"'\odd'
+    (cd "$work" && "$(cd "$here" && cd "$bin" && pwd)/bb-worker$ext" config --data "$work/worker" --files '\odd') >"$work/files.out" 2>&1
+    check "a folder whose name begins with a backslash is the one that is shared" 1 "$(grep -c "$work/.odd" "$work/files.out")"
+fi
+"$bin/bb-worker$ext" config --data "$work/worker" --files no >/dev/null
+shares_none() { "$bb" workers --json | grep -q '"files": ""' && echo yes; }
+wait_for 30 shares_none >/dev/null || die "the worker did not say that it shares no folder" "$work/worker.out"
+"$bb" files smoke-worker >"$work/files.out" 2>&1
+check "... and none where its owner said no" 1 "$(grep -c "shares no folder" "$work/files.out")"
+
 # the worker's machine as a task manager shows it: its load and the programs that take the
 # most -- a job's among them, told apart from everything else that runs there
 if [ "$win" = 1 ]; then spin='for /l %%i in (0,0,1) do @rem'; else spin='while :; do :; done'; fi
@@ -461,5 +631,11 @@ check "a paired machine that never ran gets a hint" 1 "$("$bb" workers | grep -c
 check "... and a change of what it lends waits for it" 1 "$(grep -c "is offline: it takes the change over when it is back" "$work/limits.out")"
 
 echo
-if [ "$fails" = 0 ]; then echo "all checks passed"; else echo "$fails check(s) failed"; fi
+if [ "$fails" = 0 ]; then
+    echo "all checks passed"
+else
+    echo "$fails check(s) failed"
+    echo "--- worker.log"
+    tail -n 300 "$work/worker/logs/worker.log"
+fi
 exit "$fails"

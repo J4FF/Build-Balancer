@@ -481,6 +481,9 @@ pub fn install(version: &str, dir: &str, say: &mut dyn FnMut(&str)) -> Result<Ve
     Ok(programs.into_iter().map(|(f, _)| f).collect())
 }
 
+/// as long as an update waits for the folder's lock
+const LOCK_MS: u64 = 3000;
+
 /// Write the new programs beside the old ones, then let them take their places.  The old
 /// ones stay within reach until all are in place: if one cannot be, all go back.
 fn put(dir: &str, programs: &[(String, &[u8])]) -> Result<(), String> {
@@ -492,7 +495,15 @@ fn put(dir: &str, programs: &[(String, &[u8])]) -> Result<(), String> {
             if cfg!(windows) { "in a terminal started with \"Run as administrator\"" } else { "with sudo" }
         )
     };
-    let Some(_lock) = lock(dir) else {
+    // (a program that starts clears away what the last update left, under the same lock: that
+    // is over in a moment, and no update)
+    let mut held = lock(dir);
+    let end = bb_core::util::tick_ms() + LOCK_MS;
+    while held.is_none() && bb_core::util::tick_ms() < end {
+        plat::sleep_ms(50);
+        held = lock(dir);
+    }
+    let Some(_lock) = held else {
         // No lock: another update works here right now -- or the folder, or the lock's file
         // in it, is not this user's to write to, which says nothing about another update.
         let probe = plat::fs::join(dir, ".buildbalancer-update.probe");

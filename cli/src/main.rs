@@ -9,6 +9,7 @@
 //                                 --auto yes: it lends by itself what the machine has free
 //   bb top WORKER [-f]            the worker's machine as a task manager shows it
 //   bb screenshot WORKER [-o FILE]  a picture of the worker's screen, as a PNG file here
+//   bb files WORKER [ls|put|get|mkdir]   the folder a worker shares: files there and back
 //   bb init                       make the current folder a project (writes buildbalancer.ini)
 //   bb run [options] COMMAND..    send the project to a worker, run COMMAND there, bring the outputs back
 //   bb task NAME.. | --all        run tasks of buildbalancer.ini, several at once on different workers
@@ -84,6 +85,9 @@ fn usage() -> String {
          \x20                                     bb-worker config --control); -o: a picture of the screen afterwards\n\
          \x20   click X Y [right|middle] [double]   down|up|move X Y   scroll X Y [NOTCHES, up positive; -3]\n\
          \x20   key KEY (enter, ctrl+s, alt+f4 ...)   type TEXT      X, Y: pixels of bb screenshot's picture\n\
+         bb files WORKER [ls [FOLDER]]         what is in the folder the worker shares (bb-worker config --files)\n\
+         \x20   put FILE.. [--to FOLDER]    bring files and folders there    --replace: over what is there already\n\
+         \x20   get NAME.. [-o FOLDER]      bring files and folders here     mkdir FOLDER: make one there\n\
          \n\
          bb init [--name NAME]                 make this folder a project\n\
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
@@ -148,6 +152,7 @@ fn main_cmd() -> i32 {
         "top" => top(rest, json),
         "screenshot" | "screen" => screenshot(rest),
         "input" => input(rest),
+        "files" => files(rest, json),
         "init" => init(rest),
         "relay" => relay_cmd(rest),
         "run" => run::run(rest, json),
@@ -472,6 +477,89 @@ fn screenshot(args: &[String]) -> CmdResult {
     Ok(Reply::ok(format!("\"{}\"'s screen ({} x {}): {}\n", w.name, shot.width, shot.height, file), doc))
 }
 
+/// bb files WORKER [ls | put | get | mkdir]: the folder a worker shares
+fn files(args: &[String], json: bool) -> CmdResult {
+    use bb_main::files::{self, Stage};
+    let usage = "bb files WORKER [ls [FOLDER] | put FILE.. [--to FOLDER] | get NAME.. [-o FOLDER] | mkdir FOLDER] [--replace]";
+    let cli = parse(args, &["--to", "--out"], &["--replace"], &[("-o", "--out")], false)?;
+    let ctx = ctx(&cli)?;
+    let w = ctx.worker(cli.pos.first().ok_or(usage)?)?.clone();
+    let verb = cli.pos.get(1).map_or("ls", String::as_str);
+    let names = cli.pos.get(2..).unwrap_or(&[]);
+    // (a folder there is written as it is shown: "a/b", with or without a slash around it)
+    let there = |p: &str| String::from(p.replace('\\', "/").trim_matches('/'));
+    let replace = if cli.flag("--replace") { files::Replace::All } else { files::Replace::Nothing };
+    files::ready(&ctx, &w)?;
+    let mut last = 0u64;
+    let mut on = |stage: Stage, done: u64, total: u64| -> bool {
+        let t = bb_core::util::tick_ms();
+        if !json && t.saturating_sub(last) > 2000 && done > 0 {
+            last = t;
+            let what = match stage {
+                Stage::Reading => "reading",
+                Stage::Up => "sending",
+                Stage::Comparing => "comparing with what is there:",
+                Stage::Down => "writing",
+            };
+            say(&if total > 0 { format!("{} {} of {}", what, size_text(done), size_text(total)) } else { format!("{} {}", what, size_text(done)) });
+        }
+        true
+    };
+    let moved = match (verb, names) {
+        ("ls" | "list", [] | [_]) => {
+            let r = files::list(&ctx, &w, &there(names.first().map_or("", String::as_str)))?;
+            let mut text = format!("{} on \"{}\":\n", files::shown(&r), w.name);
+            for i in &r.items {
+                text += &format!("  {:>10}  {:>12}  {}{}\n", if i.dir { String::new() } else { size_text(i.size) }, if i.time > 0 { bb_core::util::ago_text(i.time) } else { String::new() }, i.name, if i.dir { "/" } else { "" });
+            }
+            if r.items.is_empty() {
+                text += "  nothing yet: bb files NAME put FILE brings something there\n";
+            }
+            if r.more {
+                text += "  ... and more\n";
+            }
+            let items = r.items.iter().map(Json::to_json).collect();
+            return Ok(Reply::ok(text, j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("folder", j::s(&files::shown(&r))), ("items", Value::Array(items)), ("more", Value::Bool(r.more))])));
+        }
+        ("put" | "send", [_, ..]) => files::put(&ctx, &w, names, &there(cli.value("--to").unwrap_or("")), &replace, &mut on)?,
+        ("get" | "fetch", [_, ..]) => {
+            let to = bb_core::util::abs_path(cli.value("--out").unwrap_or("."));
+            // (what lies in one folder there comes as one)
+            let mut from: alloc::collections::BTreeMap<String, Vec<String>> = Default::default();
+            for n in names {
+                let n = there(n);
+                let (dir, name) = n.rsplit_once('/').unwrap_or(("", &n));
+                from.entry(String::from(dir)).or_default().push(String::from(name));
+            }
+            let mut all = files::Moved { to: to.clone(), ..Default::default() };
+            for (dir, names) in &from {
+                let m = files::get(&ctx, &w, dir, names, &to, &replace, &mut on)?;
+                (all.files, all.bytes, all.skipped, all.count) = (all.files + m.files, all.bytes + m.bytes, all.skipped + m.skipped, all.count + m.count);
+                all.there.extend(m.there);
+            }
+            all
+        }
+        ("mkdir", [one]) => {
+            let one = there(one);
+            files::mkdir(&ctx, &w, "", &one)?;
+            return Ok(Reply::ok(format!("\"{}\" has the folder {} now\n", w.name, one), j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("folder", j::s(&one))])));
+        }
+        _ => return Err(String::from(usage)),
+    };
+    if !moved.there.is_empty() {
+        let some: Vec<&str> = moved.there.iter().take(5).map(String::as_str).collect();
+        // (names from several folders there come one folder after the other)
+        let came = if moved.files > 0 { format!("; {} files from other folders are in {} now", moved.files, moved.to) } else { String::new() };
+        return Err(format!("{} there already with other content, nothing was written over: {}{} (--replace writes them anew){}", moved.count, some.join(", "), if moved.count > 5 { " ..." } else { "" }, came));
+    }
+    let on_it = if matches!(verb, "put" | "send") { format!(" on \"{}\"", w.name) } else { String::new() };
+    let mut text = format!("{} file{} ({}) in {}{}\n", moved.files, if moved.files == 1 { "" } else { "s" }, size_text(moved.bytes), moved.to, on_it);
+    if moved.skipped > 0 {
+        text += &format!("{} links and names not every system can have were left out\n", moved.skipped);
+    }
+    Ok(Reply::ok(text, j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("to", j::s(&moved.to)), ("files", j::n(moved.files)), ("bytes", j::n(moved.bytes)), ("skipped", j::n(moved.skipped))])))
+}
+
 fn input(args: &[String]) -> CmdResult {
     let usage = "bb input WORKER STEP [-o FILE.png] -- STEP: click X Y [right|middle] [double], down|up|move X Y, scroll X Y [NOTCHES], key KEY, type TEXT";
     // (by hand: a step may hold words like -3 that are no options)
@@ -492,7 +580,7 @@ fn input(args: &[String]) -> CmdResult {
     let name = pos.first().ok_or(usage)?;
     let w = ctx.worker(name)?.clone();
     let mut step = bb_main::live::parse_input(&pos[1..]).map_err(|e| format!("{}\n{}", e, usage))?;
-    let mut live = bb_main::live::Live::open(&ctx, &w, true)?;
+    let mut live = bb_main::live::Live::open(&ctx, &w, true, false)?;
     let r = input_on(&mut live, &mut step, out_file.as_deref());
     live.stop();
     let (frame, file) = r?;
@@ -512,15 +600,17 @@ fn input_on(live: &mut bb_main::live::Live, step: &mut bb_core::proto::Input, ou
     if !live.control {
         return Err(format!("the owner of \"{}\" switched its mouse and keyboard off (there: bb-worker config --control yes)", name));
     }
-    let frame = |live: &mut bb_main::live::Live, after: u64| -> Result<bb_core::proto::LiveFrame, String> {
+    // the first frame after so many steps, and its picture as a PNG file where one is wanted
+    let frame = |live: &mut bb_main::live::Live, after: u64, png: bool| -> Result<(bb_core::proto::LiveFrame, Vec<u8>), String> {
         let end = bb_core::util::tick_ms() + 60_000;
         loop {
-            if let Some(f) = live.next(5)? {
+            let look = |f: &bb_core::proto::LiveFrame, w: u32, h: u32, px: &[u8]| if png && f.error.is_empty() && f.inputs >= after { bb_exec::screen::png(w, h, px) } else { Vec::new() };
+            if let Some((f, file)) = live.next(5, look)? {
                 if !f.error.is_empty() {
                     return Err(format!("\"{}\" shows no picture of its screen: {}", name, f.error));
                 }
                 if f.inputs >= after {
-                    return Ok(f);
+                    return Ok((f, file));
                 }
             }
             if bb_core::util::tick_ms() > end {
@@ -529,17 +619,17 @@ fn input_on(live: &mut bb_main::live::Live, step: &mut bb_core::proto::Input, ou
         }
     };
     // the places are pixels of the picture the worker sends, of the screen it shows
-    let first = frame(live, 0)?;
+    let (first, _) = frame(live, 0, false)?;
     (step.w, step.h, step.screen, step.layout) = (first.width, first.height, first.screen, first.layout);
     live.orders().send(core::slice::from_ref(step))?;
-    let after = frame(live, first.inputs + 1)?;
+    let (after, picture) = frame(live, first.inputs + 1, out_file.is_some())?;
     if !after.input_error.is_empty() {
         return Err(format!("the mouse and keyboard of \"{}\" did nothing: {}", name, after.input_error));
     }
     let file = match out_file {
         Some(f) => {
             let f = bb_core::util::abs_path(f);
-            if !bb_core::util::put_file(&f, &live.png()) {
+            if !bb_core::util::put_file(&f, &picture) {
                 return Err(format!("{} cannot be written", f));
             }
             Some(f)

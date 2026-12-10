@@ -548,6 +548,72 @@ dropped fails with a message that says so, and sending the project again repairs
   beforehand (`control`); `no_screenshots` ends the view. A worker before 0.1.11 is not sent
   the order. Every view is noted in the worker's log: its start, its end with the number of
   pictures and steps, and the steps it refused.
+- **A fluid live view** (`bb_exec::paint`, `worker/src/outbox.rs`). What the app asks for
+  (`fluid` in the order; `bb input` does not, its picture is the screen to the pixel): as
+  many pictures as the line carries, each as good as that allows. The picture is compared in
+  blocks of 64 × 64 pixels with the one before. Blocks whose content only went up or down are
+  copies (the rows of each column of blocks are looked for in the picture before, four at a
+  time, and the shift most of them agree on is checked to the pixel): they take no bytes. The
+  others become rectangles of at most 8 × 4 blocks, and each goes the way that is the
+  smallest for it: lossless (text and plain surfaces, where that is smaller than a JPEG) or
+  as a JPEG, all of them in the best of seven qualities and sizes the frame's budget holds.
+  How many bytes a rectangle takes is known before it is packed, from the part of its pixels
+  that differ from the one to their left (lossless) and from how far they differ (JPEG),
+  corrected by what the last ones took. What went rough and rests for 250 ms follows sharp
+  with what the budget has left. A few threads pack; they, the view's own and the one that
+  sends go before those of the jobs (`sys::urgent`), and the frame waits for its pieces, not
+  for a thread that has not started yet on a machine that builds. The outbox sends on a
+  thread of its own while the next picture is taken, and measures the line on each message
+  (its bytes over the time beyond the relay's answer): a frame's budget is what goes in
+  80 ms, the answer included. At most eight frames are at the relay and not `seen`, and the
+  budget is halved from five on (the main machine's own line is the narrow one then). Each
+  frame builds on the one before: it says how many parts went before it (`parts`) and whether
+  it is all of the picture (`whole`). One that did not reach the relay takes the one made
+  meanwhile with it, and the next is a whole one; so it is when a frame is not answered for
+  10 s. The main machine puts a frame in place at once when all of it is there and the one
+  before it is in place, which a whole one does not need; else it shows nothing of it and asks
+  for a whole one (`again`). There, one thread
+  reads and unpacks, another answers, and the window takes the newest frame with the picture
+  of that very frame. Main machines and workers before 0.1.14 do
+  not know `fluid` and go on with the tiles above.
+- **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the app's
+  `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`, `get`,
+  `mkdir`, `stop`) and a folder below the one the worker shares. Each is served on a thread of
+  its own and answered on a channel of its own, `<main>/files/<worker>/<id>` (`FilesReply`): now
+  and then how far it is, and at the end what came of it; the main machine deletes the channel
+  then. Files travel as a project's do, as a tree of blobs sealed with the data key, so what the
+  relay has already is not sent twice and each chunk is checked against its id. `Config::files`
+  says what is shared: "" a folder "Build Balancer" in the downloads of the worker's user (in
+  the data folder for a service without one), a path, "all" or "no"; the status tells it
+  (`files`), and only the machine itself sets it. The shared folder is opened (it is no link
+  itself) and everything below is reached from that handle (`bb_sync::place`), never through a
+  link, also when one takes a folder's place while files travel (on Windows nobody can move or
+  remove a folder as long as it is open here, and one that somebody holds to do so is not
+  opened); with "all" there is no out, and links are followed on the way to a folder. A path to
+  look into is taken apart and opened name by name, so it may have names only this system can
+  have ("lab:old"); what is to be written has to have a plain relative path every system can
+  have (`util::rel_ok`). `named::lay` writes: first it compares the tree with what is there, and
+  another file of the same name stops all of it. The answer then names such files and a hash
+  that stands for them as they are (`what`: their names and content); an order with that `what`
+  writes over just those, if they still have that content, and one with `replace` over any. With
+  `what` each file is read once more when the new one is complete, put aside, and only then is
+  its name given to the new one: a file that changed while the new one was on its way stays, and
+  the transfer ends. A link, or a file where a folder belongs, always stops it, and so do two
+  names of the tree that are one in the folder they go to ("a" and "A" on Windows; asked of each
+  folder by itself). What was picked in several folders of the main machine goes as one tree, so
+  it is all or nothing also then. Nothing is ever removed -- a workspace is the program's own
+  and `transfer::apply` makes room in it, this folder is somebody's. Each file is written beside
+  its place and moved there when it is complete; to a free name in one step that fails where
+  something came up meanwhile (`renameat2`, `renameatx_np`, `NtSetInformationFile`, or a hard
+  link; where a file system has neither, such as exFAT on a Mac, nothing new can be brought
+  there without `replace`). A transfer begins only when each disk it goes to (a folder below may
+  be on another one) has room for it and 1 GiB more, with the program's other transfers on their
+  way there counted (not what other programs write meanwhile); volumes that share their space
+  (btrfs, APFS) count as one. Where one ends half way or is stopped, the files that are complete
+  stay, and the answer says how many. While an order is served, a thread with a connection of
+  its own says every 15 s that it still is: the main machine gives up after 90 s of silence. The
+  relay keeps `--store-limit` of blobs and drops the oldest, so no more than half of that goes
+  at once.
 - **The screen of a Linux desktop** (`bb_exec::desk`). No program has to be installed for
   the pictures or the mouse and keyboard: the worker speaks what the desktop offers itself,
   each protocol written out by hand (the programs link no C library, so neither libdbus nor
@@ -596,4 +662,6 @@ and for the screen and its mouse and keyboard (Windows: kernel32, ntdll, user32 
 Linux: system calls and `/proc`; macOS: libSystem, CoreGraphics, CoreFoundation and
 ApplicationServices) -- and `crates/bb_exec/src/desk/unix.rs`, the Linux system calls of the
 desktop's own ways (Unix sockets with descriptors passed along, `poll`, `mmap` of shared
-memory, eventfd).
+memory, eventfd) -- and `crates/bb_sync/src/place.rs`, which holds a folder and gives a new
+file its name in one step, over another file only where that is asked for (Windows: kernel32
+and ntdll; Linux: system calls; macOS: libSystem).

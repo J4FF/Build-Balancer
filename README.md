@@ -146,7 +146,7 @@ sudo bb-worker service install      # Linux, macOS;  Windows: in a terminal run 
 On Linux the service runs **as you**, not as root: jobs get your rights, your pairing and
 your PATH (so `~/.cargo/bin` and the like are found). How much of a PC may be used is set
 with the sliders on that PC (page **This machine**) or with `bb-worker config` -- or from the
-main machine: **Set what it lends** in that PC's card under **Machines**, or `bb limits NAME`.
+main machine: **Lending ...** in that PC's card under **Machines**, or `bb limits NAME`.
 
 ### Install what your builds need
 
@@ -258,7 +258,7 @@ if Build Balancer had never run on it.
 
 **On the main machine** the app shows the workers with what they lend and do (**Machines**,
 also with a **Remove** per project and worker, and **Load**, **Screen**, **Remote control**
-and **Set what it lends** for each), the jobs with their output (**Jobs**), and
+and **Lending ...** for each), the jobs with their output (**Jobs**), and
 runs a project's tasks or a command (**Project**). It works on the same files as `bb`, so
 jobs an agent starts through `bb` show up in the window too.
 
@@ -392,6 +392,7 @@ bb-worker config --leave-running yes             # jobs may start programs that 
 bb-worker config --auto yes                      # lend by itself what the machine has free (see below)
 bb-worker config --screenshots no                # the main machine takes no pictures of this screen
 bb-worker config --control no                    # ... and does not use its mouse and keyboard
+bb-worker config --files no                      # ... and brings no files here and takes none
 bb-worker top                                    # how busy this machine is, and with what
 bb-worker config                # show
 bb-worker tools                 # the build tools jobs can use here
@@ -404,7 +405,7 @@ is passed over until it is back.
 
 ### Set from the main machine
 
-Nobody has to walk over to change what a machine lends. In the app, **Set what it lends** in
+Nobody has to walk over to change what a machine lends. In the app, **Lending ...** in
 a machine's card under **Machines** opens its sliders: processors, memory, the room for
 projects on each of its drives, jobs at once, priority. **Apply** sends what was moved.
 
@@ -479,13 +480,14 @@ machine before 0.1.10 takes none.
 ### Remote control
 
 When a picture is not enough -- a dialog wants an answer, a window has to be scrolled --
-**Remote control** in a machine's card opens its screen live in a window of its own, about
-ten pictures a second while something moves there: a click, the wheel and the keyboard go
+**Remote control** in a machine's card opens its screen live in a window of its own, ten
+pictures a second and more while something moves there: a click, the wheel and the keyboard go
 to that machine, and the top of the window says what went last. Below it, a line for text:
 type a command there and **Enter** sends it as a whole, with Enter after it (**with Enter**)
 -- `sudo apt update` in a terminal on a server -- and buttons for Enter, Tab, Esc, the
 arrows up and down, Ctrl+C and Alt+Tab. A machine with several screens shows **All** and a
-button for each (macOS: one display at a time; GNOME: its main monitor only). Ctrl + wheel
+button for each and begins with the main one (macOS: one display at a time; GNOME: its main
+monitor only). Ctrl + wheel
 zooms here without reaching the machine, **Whole** and **100 %** switch between the whole
 screen and its own pixels. Closing the window ends the view (and a machine whose main
 machine went quiet ends it by itself after 20 seconds).
@@ -513,18 +515,61 @@ remote control either.
 | macOS | the worker needs the right "Accessibility" besides "Screen Recording" (System Settings, Privacy & Security), which the system asks for once |
 | Linux | as the pictures, with nothing to install: GNOME's remote desktop, KWin's input for programs (Plasma 5.27 and later), XTEST on X11. On GNOME and KDE text is typed with the keyboard layout in use: a character it has not is refused before anything is typed (GNOME leaves out one that only another of its layouts has; KDE also refuses a letter while KWin does not say whether Caps Lock is on); X11 types any character, in the first two layouts. Other Wayland compositors, and GNOME or KDE when they give no session: `ydotool` with its `ydotoold` running (1.0.4 or later turns the wheel, and the pointer lands where it should only with the display at 100 % and pointer acceleration off -- ydotool moves it by steps from a corner) |
 
-The screen travels in pieces of 256 × 256 pixels, and only the ones that changed: several
-pictures a second on Windows and Linux, about three on macOS (and with a Linux tool such as
-`grim`), where a system program takes each one. Pieces, clicks and keys are sealed like a job's files, so the relay sees neither
-the screen nor what is typed. It is meant for the dialog that waits, not for a day's work:
-no sound, no clipboard, no files dragged across. A machine before 0.1.11 has no remote
-control.
+Only what changed travels, as good as the machine's line carries it: the worker measures the
+line all the time, sends what moves as a rougher picture rather than a later one, and makes
+it sharp to the pixel once it rests (photos and films stay fine JPEGs). A page that is
+scrolled is moved here instead of being sent again. Over a line of 9 Mbit/s up and 28 ms that
+came to 12 to 14 pictures a second for a window dragged about, a page of text scrolled and
+a film over the whole screen, on a machine whose processors were all busy. It is slower
+where a system program takes each picture (a Linux tool such as `grim`, a Mac that gives its
+picture to `screencapture` only). Pieces, clicks and keys are sealed like a job's files, so
+the relay sees neither the screen nor what is typed. There is no sound and no clipboard;
+files dropped on the picture go to the machine (next section). A machine before 0.1.11 has no
+remote control, and one before 0.1.14 shows fewer pictures a second.
+
+### Files to a machine and back
+
+**Files ...** in a machine's card under **Machines** opens the folder it shares with the main
+machine. Drag files and folders from the file manager into that window and they are there;
+select some and **Download** puts them into your downloads, in the folder "Build Balancer".
+Files can also be dropped on a machine's card, on the picture of its screen while it is
+controlled remotely -- and anywhere else in the app: then it asks which machines get them, to
+hand something out to all of them at once.
+
+![The window "Files: laptop": the folder the machine shares with its files, their size and age, the buttons for a new folder and to upload, and below "Download"](docs/img/machine-files.png)
+
+```sh
+bb files tower                                 # what is in the folder it shares
+bb files tower put report.pdf fonts            # files and folders there
+bb files tower put report.pdf --to fonts/new   # ... into a folder of it
+bb files tower get report.pdf fonts -o here    # ... and back
+bb files tower mkdir fonts/new
+```
+
+Nothing is written over unasked: where a file of the same name but other content is there,
+nothing is transferred until you say so (the app asks, `bb` wants `--replace`). What went half
+way is not sent a second time. Files travel sealed, through the relay, which keeps 20 GiB as
+a rule (`--store-limit`): half of that is the most at once.
+
+The folder is "Build Balancer" in the downloads of whoever runs the worker, made when it is
+needed first, and nothing else of the machine can be seen or written. Who sits there decides,
+on its page **This machine** or with `bb-worker config`; the main machine cannot change it:
+
+```sh
+bb-worker config --files /srv/exchange    # another folder
+bb-worker config --files all              # every drive, as far as this machine's user may
+bb-worker config --files no               # none
+bb-worker config --files yes              # the one in the downloads again
+```
+
+The machine notes in its log what was brought and taken. There is no deleting and no renaming
+from afar. A machine before 0.1.14 shares no folder.
 
 ### Lending by itself
 
 With **Automatic** a machine lends whatever is free and gives it back before anyone misses
 it -- for a PC that somebody also works or plays on. Switch it on in the app (on the machine:
-**This machine**; from the main machine: **Set what it lends**), or:
+**This machine**; from the main machine: **Lending ...**), or:
 
 ```sh
 bb-worker config --auto yes         # on the machine
@@ -691,7 +736,9 @@ main machine and worker on the one runner:
   on Linux and macOS, and told why; its temporary folder lies in the worker's folders on
   Windows), a picture of the worker's screen and one step of its mouse and keyboard (or, where
   the runner has no screen or does not let a program use them, why not) -- both refused where
-  its owner said no --, and the hint for a machine that paired but never ran.
+  its owner said no --, files brought to the folder a worker shares and taken from it (nothing
+  written over unasked, no way out of it, none where its owner said no), and the hint for a
+  machine that paired but never ran.
 - `tools/install-test.sh`: `install.sh` (Linux, macOS) and `install.ps1` (Windows) fetch a
   release that was packed on the spot, check it and install it; a download that does not
   match its checksum is refused.
@@ -705,7 +752,8 @@ main machine and worker on the one runner:
   kept stays until it can be), a download that does not match its checksum.
 - The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing, a
   picture of another machine's screen, its remote control window with clicks, the wheel,
-  keys and zoom -- without a display.
+  keys and zoom, files dropped on a machine, beside it and into its folder -- without a
+  display.
 - Linux only, `tools/service-test.sh`, with systemd and root for real: a relay first started
   by hand keeps its data folder and its setup line when it is installed as a service; the
   worker's service runs jobs as the person who installed it, with that person's PATH, in

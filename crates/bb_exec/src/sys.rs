@@ -7,6 +7,8 @@
 //                                     over what its parent has when it is started
 //   lower_priority() / restore_priority()   below normal / nice 10 around the start of a child,
 //                                     which takes it over
+//   urgent()                          the calling thread goes before those that build: somebody
+//                                     looks at what it makes (the live view)
 //   mem_available()                   memory that programs can still get without swapping
 //   cpu_times()                       (busy, total) processor time of the whole machine so far
 //   own_pid(), processes(), rss(pid)  every process with its parent; a process's resident memory
@@ -16,9 +18,9 @@
 //   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: desk/,
 //                                     or input.rs runs ydotool)
 //
-// With desk/unix.rs the only file of Build Balancer with `unsafe`: Windows calls through
-// raw-dylib imports (no import libraries), Linux through the system calls of rt::os and the
-// files of /proc, macOS through libSystem.
+// With desk/unix.rs and bb_sync's place.rs the only file of Build Balancer with `unsafe`:
+// Windows calls through raw-dylib imports (no import libraries), Linux through the system calls
+// of rt::os and the files of /proc, macOS through libSystem.
 #![allow(unsafe_code)]
 
 use alloc::format;
@@ -154,6 +156,8 @@ mod imp {
         fn SetProcessAffinityMask(process: isize, mask: usize) -> i32;
         fn GetProcessAffinityMask(process: isize, mask: *mut usize, system: *mut usize) -> i32;
         fn SetPriorityClass(process: isize, class: u32) -> i32;
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
         fn GetPriorityClass(process: isize) -> u32;
         fn GlobalMemoryStatusEx(status: *mut MemStatus) -> i32;
         fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
@@ -185,10 +189,10 @@ mod imp {
     #[link(name = "gdi32", kind = "raw-dylib")]
     unsafe extern "system" {
         fn CreateCompatibleDC(dc: isize) -> isize;
-        fn CreateCompatibleBitmap(dc: isize, w: i32, h: i32) -> isize;
+        fn CreateDIBSection(dc: isize, info: *const u32, usage: u32, bits: *mut *mut u8, section: isize, offset: u32) -> isize;
         fn SelectObject(dc: isize, object: isize) -> isize;
         fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
-        fn GetDIBits(dc: isize, bitmap: isize, start: u32, lines: u32, bits: *mut u8, info: *mut u32, usage: u32) -> i32;
+        fn GdiFlush() -> i32;
         fn DeleteObject(object: isize) -> i32;
         fn DeleteDC(dc: isize) -> i32;
     }
@@ -201,13 +205,15 @@ mod imp {
 
     static USER32: AtomicIsize = AtomicIsize::new(0);
 
-    /// A picture of all screens together (the virtual desktop), in its own pixels whatever
-    /// the scaling -> width, height, the pixels as B, G, R, x from the top row down.
-    pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
+    /// A picture of all screens together (the virtual desktop), or of a part of it (x, y, width,
+    /// height, as screens() tells them), in its own pixels whatever the scaling -> width,
+    /// height, the pixels as B, G, R, x from the top row down.  A part is read by itself: one
+    /// of three monitors takes a third of the time.
+    pub fn screen(part: Option<[i32; 4]>) -> Result<(u32, u32, Vec<u8>), String> {
         if in_service_session() {
             return Err(String::from("it runs as a system service, which has no screen (the app, or bb-worker run in a terminal, has the one of whoever is logged in)"));
         }
-        per_monitor(grab_screen)
+        per_monitor(|| grab_screen(part))
     }
 
     /// the screen in its own pixels, not what a program unaware of the scaling is shown: `f`
@@ -239,54 +245,103 @@ mod imp {
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) != 0 && session == 0 }
     }
 
-    fn grab_screen() -> Result<(u32, u32, Vec<u8>), String> {
-        const SM_XVIRTUALSCREEN: i32 = 76;
-        const SRCCOPY_CAPTUREBLT: u32 = 0x00CC_0020 | 0x4000_0000;
-        // SAFETY: GDI handles made here are given back below, each once; the buffer is as long
-        // as the rows GetDIBits is asked for.
-        unsafe {
-            let (x, y, w, h) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_XVIRTUALSCREEN + 1), GetSystemMetrics(SM_XVIRTUALSCREEN + 2), GetSystemMetrics(SM_XVIRTUALSCREEN + 3));
-            if w <= 0 || h <= 0 {
-                Err(String::from("there is no screen"))
-            } else {
-                let screen = GetDC(0);
+    /// The bitmap pictures of the screen are copied into, in memory this program reads by
+    /// itself: kept from one picture to the next (a live view takes many of one size).
+    struct Canvas {
+        w: i32,
+        h: i32,
+        mem: isize,
+        bitmap: isize,
+        old: isize,
+        bits: *mut u8,
+    }
+
+    // SAFETY: GDI objects and memory of this process, used by one thread at a time (CANVAS).
+    unsafe impl Send for Canvas {}
+
+    static CANVAS: plat::sync::Mutex<Option<Canvas>> = plat::sync::Mutex::new(None);
+
+    impl Canvas {
+        fn new(screen: isize, w: i32, h: i32) -> Option<Canvas> {
+            // BITMAPINFOHEADER: 32 bits, top row first (negative height), no colour table
+            let mut info = [0u32; 11];
+            info[0] = 40;
+            info[1] = w as u32;
+            info[2] = (-h) as u32;
+            info[3] = 1 | (32 << 16);
+            // SAFETY: live buffers of the sizes the functions know; what was made before a
+            // failure is given back.
+            unsafe {
                 let mem = CreateCompatibleDC(screen);
-                let bitmap = CreateCompatibleBitmap(screen, w, h);
-                let r = if screen == 0 || mem == 0 || bitmap == 0 {
-                    Err(format!("the screen cannot be read (system error {})", GetLastError()))
-                } else {
-                    let old = SelectObject(mem, bitmap);
-                    let copied = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY_CAPTUREBLT) != 0;
-                    let err = GetLastError();
-                    SelectObject(mem, old);
-                    if !copied {
-                        Err(format!("the screen cannot be read -- is the machine locked? (system error {})", err))
-                    } else {
-                        // BITMAPINFOHEADER: 32 bits, top row first (negative height), no colour table
-                        let mut info = [0u32; 11];
-                        info[0] = 40;
-                        info[1] = w as u32;
-                        info[2] = (-h) as u32;
-                        info[3] = 1 | (32 << 16);
-                        let mut px = alloc::vec![0u8; w as usize * h as usize * 4];
-                        if GetDIBits(mem, bitmap, 0, h as u32, px.as_mut_ptr(), info.as_mut_ptr(), 0) == h {
-                            Ok((w as u32, h as u32, px))
-                        } else {
-                            Err(format!("the picture of the screen cannot be read (system error {})", GetLastError()))
-                        }
+                let mut bits: *mut u8 = core::ptr::null_mut();
+                let bitmap = if mem == 0 { 0 } else { CreateDIBSection(screen, info.as_ptr(), 0, &mut bits, 0, 0) };
+                if bitmap == 0 || bits.is_null() {
+                    if bitmap != 0 {
+                        DeleteObject(bitmap);
                     }
-                };
-                if bitmap != 0 {
-                    DeleteObject(bitmap);
+                    if mem != 0 {
+                        DeleteDC(mem);
+                    }
+                    return None;
                 }
-                if mem != 0 {
-                    DeleteDC(mem);
-                }
-                if screen != 0 {
-                    ReleaseDC(0, screen);
-                }
-                r
+                let old = SelectObject(mem, bitmap);
+                Some(Canvas { w, h, mem, bitmap, old, bits })
             }
+        }
+    }
+
+    impl Drop for Canvas {
+        fn drop(&mut self) {
+            // SAFETY: made by Canvas::new, given back once.
+            unsafe {
+                SelectObject(self.mem, self.old);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.mem);
+            }
+        }
+    }
+
+    /// the live view is over: the bitmap kept for its pictures goes
+    pub fn release() {
+        *CANVAS.lock() = None;
+    }
+
+    fn grab_screen(part: Option<[i32; 4]>) -> Result<(u32, u32, Vec<u8>), String> {
+        const SM_XVIRTUALSCREEN: i32 = 76;
+        // (without CAPTUREBLT: the desktop is composed, layered windows are in it anyway, and
+        // with it the pointer of whoever sits there flickers at every picture)
+        const SRCCOPY: u32 = 0x00CC_0020;
+        // SAFETY: values only.
+        let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_XVIRTUALSCREEN + 1), GetSystemMetrics(SM_XVIRTUALSCREEN + 2), GetSystemMetrics(SM_XVIRTUALSCREEN + 3)) };
+        if vw <= 0 || vh <= 0 {
+            return Err(String::from("there is no screen"));
+        }
+        let [x, y, w, h] = part.unwrap_or([0, 0, vw, vh]);
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || w > vw - x || h > vh - y {
+            return Err(String::from("the screen asked for is not there any more"));
+        }
+        let mut canvas = CANVAS.lock();
+        // SAFETY: the DC is given back below; the canvas' memory holds w * h * 4 bytes, and
+        // GdiFlush has the copy done before they are read.
+        unsafe {
+            let screen = GetDC(0);
+            if screen == 0 {
+                return Err(format!("the screen cannot be read (system error {})", GetLastError()));
+            }
+            if canvas.as_ref().is_none_or(|c| (c.w, c.h) != (w, h)) {
+                *canvas = None;
+                *canvas = Canvas::new(screen, w, h);
+            }
+            let r = match canvas.as_ref() {
+                None => Err(format!("the picture of the screen cannot be made (system error {})", GetLastError())),
+                Some(c) if BitBlt(c.mem, 0, 0, w, h, screen, vx + x, vy + y, SRCCOPY) == 0 => Err(format!("the screen cannot be read -- is the machine locked? (system error {})", GetLastError())),
+                Some(c) => {
+                    GdiFlush();
+                    Ok((w as u32, h as u32, core::slice::from_raw_parts(c.bits, w as usize * h as usize * 4).to_vec()))
+                }
+            };
+            ReleaseDC(0, screen);
+            r
         }
     }
 
@@ -1042,6 +1097,12 @@ mod imp {
         }
     }
 
+    pub fn urgent() {
+        const HIGHEST: i32 = 2;
+        // SAFETY: plain calls with values.
+        unsafe { SetThreadPriority(GetCurrentThread(), HIGHEST) };
+    }
+
     pub fn restore_priority(old: u32) {
         if old != 0 {
             // SAFETY: a plain call with values.
@@ -1220,6 +1281,15 @@ mod imp {
     }
 
     pub fn restore_priority(_old: u32) {}
+
+    pub fn urgent() {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: c_int) -> c_int;
+        }
+        const USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: a plain call with values.
+        unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+    }
 
     fn page_size() -> u64 {
         let mut v = 0u64;
@@ -1410,6 +1480,69 @@ mod imp {
     unsafe extern "C" {
         fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
         static kAXTrustedCheckOptionPrompt: *const c_void;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+        fn CGImageGetBitsPerComponent(image: *const c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+        fn CGImageGetBitmapInfo(image: *const c_void) -> u32;
+        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+    }
+
+    unsafe extern "C" {
+        fn dlsym(handle: isize, name: *const c_char) -> *mut c_void;
+    }
+
+    /// A picture of a display -> width, height, the pixels as B, G, R, x from the top row
+    /// down.  CGDisplayCreateImage is asked for by its name: newer systems' headers leave it
+    /// out, and one that has it no more gets None here (as does one without the right
+    /// "Screen Recording", where it would show the background only): screencapture then.
+    pub fn display_picture(id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        const RTLD_DEFAULT: isize = -2;
+        type Allowed = unsafe extern "C" fn() -> bool;
+        type CreateImage = unsafe extern "C" fn(u32) -> *const c_void;
+        // SAFETY: functions of these names have these signatures; what "Create" and "Copy" gave
+        // is released once, the data after its last use; each row read lies within its length.
+        unsafe {
+            let allowed = dlsym(RTLD_DEFAULT, c"CGPreflightScreenCaptureAccess".as_ptr());
+            let create = dlsym(RTLD_DEFAULT, c"CGDisplayCreateImage".as_ptr());
+            if allowed.is_null() || create.is_null() || !core::mem::transmute::<*mut c_void, Allowed>(allowed)() {
+                return None;
+            }
+            let image = core::mem::transmute::<*mut c_void, CreateImage>(create)(display_or_main(id));
+            if image.is_null() {
+                return None;
+            }
+            let (w, h, row) = (CGImageGetWidth(image), CGImageGetHeight(image), CGImageGetBytesPerRow(image));
+            // (32 bits, little end first: B, G, R, x in memory -- what displays give)
+            let plain = CGImageGetBitsPerPixel(image) == 32 && CGImageGetBitsPerComponent(image) == 8 && CGImageGetBitmapInfo(image) & 0x7000 == 0x2000;
+            let data = if plain && w > 0 && h > 0 && row >= w * 4 { CGDataProviderCopyData(CGImageGetDataProvider(image)) } else { core::ptr::null() };
+            let mut out = None;
+            if !data.is_null() {
+                let (p, len) = (CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
+                if !p.is_null() && len >= row * (h - 1) + w * 4 {
+                    let mut px = Vec::with_capacity(w * h * 4);
+                    for y in 0..h {
+                        px.extend_from_slice(core::slice::from_raw_parts(p.add(y * row), w * 4));
+                    }
+                    out = Some((w as u32, h as u32, px));
+                }
+                CFRelease(data);
+            }
+            CFRelease(image);
+            out
+        }
     }
 
     /// the mouse buttons held (bit 0 left, 1 right, 2 middle): a move with one held is a drag
@@ -1728,6 +1861,10 @@ mod imp {
         // nice 10, and it ends with its job
     }
 
+    pub fn urgent() {
+        // (more than nice 0 needs a privilege; jobs run at nice 10 -- lower_priority)
+    }
+
     fn field_kb(text: &str, name: &str) -> Option<u64> {
         let line = text.lines().find(|l| l.starts_with(name))?;
         line[name.len()..].trim().trim_end_matches("kB").trim().parse::<u64>().ok()
@@ -1979,6 +2116,12 @@ pub fn restore_priority(old: u32) {
     imp::restore_priority(old)
 }
 
+/// The calling thread goes before those of jobs and other programs from now on: somebody waits
+/// for each thing it makes.  For threads that are busy for moments only.
+pub fn urgent() {
+    imp::urgent()
+}
+
 /// memory programs can still get without swapping (0: unknown -- or none: mem_free() tells
 /// the two apart)
 pub fn mem_available() -> u64 {
@@ -2047,11 +2190,23 @@ pub fn landlock(folders: &[String]) -> Result<u32, String> {
     imp::landlock(folders)
 }
 
-/// Windows: a picture of all screens together -> width, height, pixels (B, G, R, x; top row
-/// first)
+/// Windows: a picture of all screens together, or of a part of it (x, y, width, height) ->
+/// width, height, pixels (B, G, R, x; top row first)
 #[cfg(windows)]
-pub fn screen() -> Result<(u32, u32, Vec<u8>), String> {
-    imp::screen()
+pub fn screen(part: Option<[i32; 4]>) -> Result<(u32, u32, Vec<u8>), String> {
+    imp::screen(part)
+}
+
+/// Windows: the live view is over, what was kept for its pictures goes
+#[cfg(windows)]
+pub fn release_screen() {
+    imp::release();
+}
+
+/// macOS: a picture of a display without a program run for it (screen.rs; None: not here)
+#[cfg(target_os = "macos")]
+pub fn display_picture(id: u32) -> Option<(u32, u32, Vec<u8>)> {
+    imp::display_picture(id)
 }
 
 /// Windows: where the screens lie in screen()'s picture (none where there is one)

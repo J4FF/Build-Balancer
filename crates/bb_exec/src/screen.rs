@@ -66,7 +66,7 @@ pub fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(windows)]
 fn take(path: &str) -> Result<(), String> {
-    let (w, h, px) = crate::sys::screen()?;
+    let (w, h, px) = crate::sys::screen(None)?;
     if bb_core::util::put_file(path, &png(w, h, &px)) { Ok(()) } else { Err(format!("{} cannot be written", path)) }
 }
 
@@ -123,6 +123,8 @@ fn take(path: &str) -> Result<(), String> {
 pub fn release() {
     #[cfg(target_os = "linux")]
     crate::desk::release();
+    #[cfg(windows)]
+    crate::sys::release_screen();
 }
 
 /// Whether whoever sits at the machine ended the desktop's session of the live view (GNOME's
@@ -135,12 +137,27 @@ pub fn stopped_here() -> bool {
 }
 
 /// Whether pictures of the screen come quickly here: Windows; Linux while the desktop's own
-/// session is held (no program is run for each picture, as on macOS or with the tools).
+/// session is held; macOS while the system gives them itself (elsewhere a program is run for
+/// each picture).
 pub fn quick() -> bool {
     #[cfg(target_os = "linux")]
     return crate::desk::held();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return QUICK.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     cfg!(windows)
+}
+
+/// macOS: the last picture came without screencapture
+#[cfg(target_os = "macos")]
+static QUICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// macOS: a picture of a display (0: the main one) from the system itself
+#[cfg(target_os = "macos")]
+fn quick_display(id: u32) -> Option<Grab> {
+    let g = crate::sys::display_picture(id).map(|(width, height, px)| Grab { width, height, px, screens: Vec::new() });
+    QUICK.store(g.is_some(), core::sync::atomic::Ordering::Relaxed);
+    g
 }
 
 /// a Wayland compositor without a way of its own (desk/): the system's tools
@@ -238,9 +255,26 @@ pub fn grab_screen(scratch: &str, screen: u32) -> Result<Shown, String> {
         if displays.len() > 1 {
             // (screencapture takes one display a picture: the main one stands for all of them)
             let n = if (1..=displays.len() as u32).contains(&screen) { screen } else { 1 };
-            let grab = take_display(scratch, n)?;
+            let grab = match quick_display(displays[n as usize - 1].0) {
+                Some(g) => g,
+                None => take_display(scratch, n)?,
+            };
             let place = Place { display: displays[n as usize - 1].0, ..Place::default() };
             return Ok(Shown { grab, screens: displays.into_iter().map(|d| d.1).collect(), screen: n, place });
+        }
+    }
+    // (Windows: the one screen alone is read, not all of them and then cut)
+    #[cfg(windows)]
+    {
+        let mut screens = crate::sys::screens();
+        screens.sort_by_key(|s| (s.x, s.y));
+        if screens.len() > 1
+            && let Some(s) = screen.checked_sub(1).and_then(|i| screens.get(i as usize))
+        {
+            let full = screens.iter().fold((0, 0), |(w, h), s| (w.max(s.x as u32 + s.width), h.max(s.y as u32 + s.height)));
+            let place = Place { x: s.x, y: s.y, full, display: 0 };
+            let (width, height, px) = crate::sys::screen(Some([s.x, s.y, s.width as i32, s.height as i32]))?;
+            return Ok(Shown { grab: Grab { width, height, px, screens: Vec::new() }, screens, screen, place });
         }
     }
     let mut g = grab(scratch)?;
@@ -311,12 +345,16 @@ pub fn grab(scratch: &str) -> Result<Grab, String> {
     #[cfg(windows)]
     {
         let _ = scratch;
-        let (width, height, px) = crate::sys::screen()?;
+        let (width, height, px) = crate::sys::screen(None)?;
         Ok(Grab { width, height, px, screens: crate::sys::screens() })
     }
     #[cfg(target_os = "linux")]
     if let Some(g) = crate::desk::grab() {
         return g;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(g) = quick_display(0) {
+        return Ok(g);
     }
     #[cfg(not(windows))]
     {
@@ -346,10 +384,21 @@ pub fn tile_same(a: &Grab, b: &Grab, tx: u32, ty: u32) -> bool {
     })
 }
 
-/// The tile (tx, ty) of a picture as it travels: its rows of B, G, R, each with PNG's
-/// filter "sub", deflated (zlib, the fast level: a live view waits for it).
+/// The tile (tx, ty) of a picture as it travels: deflate_rows.
 pub fn tile_encode(g: &Grab, tx: u32, ty: u32) -> Vec<u8> {
     let (x, y, w, h) = tile_rect(g.width, g.height, tx, ty);
+    deflate_rows(g, x, y, w, h)
+}
+
+/// A tile as tile_encode made it, `w` x `h` pixels -> its pixels as B, G, R, 255 (None: it
+/// is damaged).
+pub fn tile_decode(enc: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    inflate_rows(enc, w, h)
+}
+
+/// A rectangle of a picture without loss: its rows of B, G, R, each with PNG's filter "sub",
+/// deflated (zlib, the fast level: a live view waits for it).
+pub fn deflate_rows(g: &Grab, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w * h * 3) as usize);
     for r in y..y + h {
         let at = ((r * g.width + x) * 4) as usize;
@@ -363,9 +412,8 @@ pub fn tile_encode(g: &Grab, tx: u32, ty: u32) -> Vec<u8> {
     img_core::deflate::zlib_deflate(&raw, 1)
 }
 
-/// A tile as tile_encode made it, `w` x `h` pixels -> its pixels as B, G, R, 255 (None: it
-/// is damaged).
-pub fn tile_decode(enc: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+/// what deflate_rows made of `w` x `h` pixels -> them as B, G, R, 255 (None: it is damaged)
+pub fn inflate_rows(enc: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     let n = (w * h * 3) as usize;
     let mut raw = alloc::vec![0u8; n];
     if img_core::inflate::zlib_inflate(enc, &mut raw).ok()? != n {
