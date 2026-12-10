@@ -3,7 +3,7 @@
 //
 //   bb-worker join RELAY CODE [--name NAME] [--cpu N|P%] [--ram SIZE|P%] [--disk SIZE|P%] [--jobs N] [--force]
 //                                           pair with a main machine and start lending right away
-//                                           (--no-run: pair only)
+//                                           (--no-run: pair only).  As root on Linux: as a service
 //   bb-worker run                           lend, in this terminal
 //   bb-worker config [--cpu ..] [--ram ..] [--disk ..] [--jobs N] [--priority low|normal]
 //                    [--keep-days N] [--tags a,b] [--tools x,y] [--name NAME]      (no option: show)
@@ -17,7 +17,9 @@
 //                                           again by itself
 //   bb-worker service install [--user NAME | --as-root]    lend whenever the machine runs.  Linux:
 //                                           the service runs as you (the one who calls sudo), on
-//                                           your pairing and with your PATH -- as root only on request
+//                                           your pairing and with your PATH; where there is only
+//                                           root, as the user who paired the machine or one made
+//                                           for the jobs -- as root only on request (settle.rs)
 //   bb-worker service uninstall | start | stop | status
 //   bb-worker --version | --help                                (every command takes --data DIR)
 //
@@ -41,26 +43,23 @@ use alloc::vec::Vec;
 use bb_core::util::{out, size_text, tick_ms, Cli};
 use bb_exec::svc;
 use bb_worker::engine::not_paired;
+use bb_worker::settle::{self, SERVICE};
 use bb_worker::{cleanup, config, engine, host, join, load};
 
-const SERVICE: &str = if cfg!(windows) {
-    "BuildBalancerWorker"
-} else if cfg!(target_os = "macos") {
-    "org.buildbalancer.worker"
-} else {
-    "buildbalancer-worker"
-};
 const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files"];
 const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
+/// A command that did not work: said to the person who typed it, with its line breaks (the
+/// log has one line for a message).
 fn fail(s: &str) -> i32 {
-    plat::log_error("worker", s);
+    bb_core::util::err(&format!("bb-worker: {}\n", s));
     1
 }
 
 fn usage() -> i32 {
     out("bb-worker join RELAY CODE [--name NAME] [--cpu N|P%] [--ram SIZE|P%] [--disk SIZE|P%] [--jobs N] [--force]\n\
-         \x20                                  pair with a main machine and start lending (--no-run: pair only)\n\
+         \x20                                  pair with a main machine and start lending (--no-run: pair only);\n\
+         \x20                                  as root on Linux: as a service, whose jobs do not run as root\n\
          bb-worker run                      lend, in this terminal, until stopped\n\
          bb-worker config [--cpu ..] [--ram ..] [--disk ..] [--jobs N] [--priority low|normal]\n\
          \x20                [--keep-days N] [--tags a,b] [--tools x,y] [--name NAME]     show or change what is lent\n\
@@ -97,6 +96,10 @@ fn run() -> i32 {
     if rest.first().is_some_and(|a| a == "--job-host") {
         return bb_worker::host::run(rest.get(1).map_or("", String::as_str));
     }
+    // a pairing that root hands to the user the service runs as (settle.rs): by root, not by hand
+    if rest.first().is_some_and(|a| a == settle::TAKE_PAIRING) {
+        return settle::take_pairing(rest.get(1).map_or("", String::as_str));
+    }
     if rest.iter().any(|a| a == "--version" || a == "-V") {
         out(&bb_core::version_line("bb-worker"));
         return 0;
@@ -115,11 +118,24 @@ fn run() -> i32 {
     // what an update left behind: the files it replaced
     bb_update::at_start();
     let dir = config::data_dir(&cli);
-    match cli.pos.first().map(String::as_str).unwrap_or("") {
-        "join" => match join::join(&cli, &dir) {
-            Ok(c) => joined(&cli, &dir, &c),
-            Err(e) => fail(&e),
-        },
+    let command = cli.pos.first().map(String::as_str).unwrap_or("");
+    // root asks about the worker of this machine, which is another user's
+    if matches!(command, "join" | "config" | "status" | "drives" | "top" | "tools" | "clean" | "leave")
+        && let Some(code) = settle::keeper(&cli, command).and_then(|k| k.map(|(user, data)| settle::as_keeper(&cli, command, &rest, &user, &data)).transpose()).unwrap_or_else(|e| Some(fail(&e)))
+    {
+        return code;
+    }
+    match command {
+        "join" => {
+            // (started by root's command, settle::as_keeper)
+            if cli.flag("--service") {
+                settle::end_with_root();
+            }
+            match join::join(&cli, &dir) {
+                Ok(c) => joined(&cli, &dir, &c),
+                Err(e) => fail(&e),
+            }
+        }
         // A service that is to start again ends with an error: its manager starts it anew.
         // Windows does that only for a service whose program ends without having said that
         // it stopped -- so there it ends right here, with nothing said.
@@ -163,21 +179,50 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
         c.id,
         config::offer_text(c)
     ));
-    if !cfg!(windows) && plat::process::elevated() {
+    // (root paired the worker that is another user's service: settle::as_keeper goes on)
+    if cli.flag("--service") {
+        return 0;
+    }
+    let (root, unit) = (!cfg!(windows) && plat::process::elevated(), svc::unit(SERVICE));
+    // (Linux: a service may be about another data folder than the one that was paired now)
+    let other = unit.as_ref().is_some_and(|u| u.data != dir);
+    if svc::installed(SERVICE) && !other {
+        // (a folder named with --data is in its owner's hands, jobs that run there as well)
+        if !settle::root() || cli.flag("--no-run") || cli.value("--data").is_some() {
+            out(&format!("The service {} is installed: restart it so that it works with this pairing\n(`bb-worker service stop`, then `bb-worker service start`).\n", SERVICE));
+            return 0;
+        }
+        return match settle::restart() {
+            Ok(()) => {
+                out(&format!("{}\n", settle::goes_on()));
+                0
+            }
+            Err(e) => fail(&e),
+        };
+    }
+    let always = match &unit {
+        Some(u) => format!("The service {} is about another worker of this machine ({}) and goes on as before.", SERVICE, u.data),
+        None => settle::lend_always(),
+    };
+    if cli.flag("--no-run") {
+        out(&format!("Nothing runs yet.  {}\n\nOnly in this terminal:  bb-worker run\n", always));
+        return 0;
+    }
+    // Root sets up a server: the worker is to be there tomorrow, too, when this terminal is
+    // long closed -- and its jobs are not to run as root.
+    if root && svc::systemd() && !other && cli.value("--data").is_none() {
+        return match settle::install(cli, dir) {
+            Ok(m) => {
+                out(&format!("{}\n", m));
+                0
+            }
+            Err(e) => fail(&format!("the machine is paired, but does not lend yet: {}", e)),
+        };
+    }
+    if root {
         out("Note: this pairing was made as root, so jobs of the main machine run as root here.  Pair without\nsudo (`bb-worker leave`, then `bb-worker join ...`) to run them as yourself.\n\n");
     }
-    // by its full path: sudo has a PATH of its own, without ~/.local/bin
-    let exe = plat::current_exe().unwrap_or_else(|| String::from("bb-worker"));
-    let service = if cfg!(windows) { String::from("bb-worker service install   (in a terminal run as administrator)") } else { format!("sudo {} service install", exe) };
-    if svc::installed(SERVICE) {
-        out(&format!("The service {} is installed: restart it so that it works with this pairing\n(`bb-worker service stop`, then `bb-worker service start`).\n", SERVICE));
-        return 0;
-    }
-    if cli.flag("--no-run") {
-        out(&format!("Nothing runs yet.  Start lending:\n  bb-worker run                 in this terminal, or\n  {}\n", service));
-        return 0;
-    }
-    out(&format!("This machine lends its power now, for as long as this terminal stays open (Ctrl+C ends it).\nTo lend whenever the machine runs:  {}\n\n", service));
+    out(&format!("This machine lends its power now, for as long as this terminal stays open: closing it (or the ssh\nconnection) ends it, and so does Ctrl+C.  {}\n\n", always));
     // started again after an update, it is a plain `run`: the pairing is done
     let mut args = alloc::vec![String::from("run")];
     if let Some(d) = cli.value("--data") {
@@ -450,100 +495,9 @@ fn leave_cmd(cli: &Cli, dir: &str) -> i32 {
     }
 }
 
-/// Who the service runs as, on which data folder and with which PATH.  Linux: as the person
-/// who installs it -- the one behind sudo, or --user NAME -- on that person's pairing, so jobs
-/// have that person's rights and tools and not root's; as root only with --as-root.  Windows
-/// and macOS: the system's service account (LocalSystem, root), as JFLib installs it.
-fn service_place(cli: &Cli, dir: &str) -> Result<(String, Option<svc::User>, Option<String>), String> {
-    if !cfg!(target_os = "linux") || cli.flag("--as-root") {
-        config::load(dir).ok_or_else(|| not_paired(dir))?;
-        return Ok((String::from(dir), None, None));
-    }
-    let user = match cli.value("--user") {
-        Some(name) => svc::user_named(name).ok_or_else(|| format!("this machine has no user \"{}\"", name))?,
-        None => match svc::sudo_user() {
-            Some(u) => u,
-            None if plat::process::elevated() => {
-                return Err(String::from(
-                    "as root the service would run every job of the main machine as root.  Name the user the jobs should run as:\n\n    bb-worker service install --user NAME\n\n(the pairing has to be that user's: `bb-worker join` run as NAME) -- or pass --as-root if root is what you want.",
-                ));
-            }
-            None => return Err(String::from("this needs root rights: run it again with sudo (the service will run as you, not as root)")),
-        },
-    };
-    let dir = cli.value("--data").map(bb_core::util::abs_path).unwrap_or_else(|| svc::user_data_dir(&user, "worker"));
-    if config::load(&dir).is_none() {
-        return Err(if config::load(config::system_dir()).is_some() {
-            format!(
-                "this machine was paired as root (the pairing lies in {}), so its jobs would run as root.\nPair it as {} instead -- `bb-worker join RELAY CODE` without sudo -- or pass --as-root.",
-                config::system_dir(),
-                user.name
-            )
-        } else {
-            format!("{} has no pairing in {}: run `bb-worker join RELAY CODE` as {} first (without sudo)", user.name, dir, user.name)
-        });
-    }
-    let path = svc::login_path(&user);
-    Ok((dir, Some(user), Some(path)))
-}
-
-fn install_service(cli: &Cli, dir: &str) -> Result<String, String> {
-    let exe = plat::current_exe().ok_or("the program's own path is unknown")?;
-    if svc::installed(SERVICE) {
-        return service_again(&exe);
-    }
-    let (dir, user, path) = service_place(cli, dir)?;
-    let args = alloc::vec![String::from("run"), String::from("--service"), String::from("--data"), dir.clone()];
-    let service = svc::Service {
-        name: SERVICE,
-        display: "Build Balancer Worker",
-        description: "Build Balancer: runs build jobs of the paired main machine within the limits set with bb-worker config",
-        exe: &exe,
-        args: &args,
-        user: user.as_ref(),
-        path: path.as_deref(),
-    };
-    svc::install(&service).and_then(|_| svc::start(SERVICE))?;
-    let who = match &user {
-        Some(u) => format!(
-            "Jobs run as {}, with the PATH of {}'s login shell (so rustup, pipx and the like are found):\n  {}\nTools installed later into ~/.cargo/bin or ~/.local/bin are found as well; for anything else,\ninstall the service again.",
-            u.name,
-            u.name,
-            path.as_deref().unwrap_or("")
-        ),
-        None => format!(
-            "Jobs run as the service's account ({}): tools that live only in your own user profile\n(rustup, nvm ...) are not on its PATH.",
-            if cfg!(windows) { "LocalSystem" } else { "root" }
-        ),
-    };
-    Ok(format!("service {} installed and started: this machine lends its power whenever it runs (data: {})\n{}\n`bb workers` on the main machine shows the machine and the tools it found.", SERVICE, dir, who))
-}
-
-/// `service install` where the service is installed already (the line that set the machine up
-/// run again, or the command a second time): nothing is installed twice, and nothing is
-/// stopped -- a job may be running.  The worker that runs sees the new programs by itself and
-/// starts again with them; all there is to do is to put the program where the service starts
-/// it from (Windows), to let jobs outlive the program in a unit from before 0.1.9 (Linux), and
-/// to start a service that does not run.
-fn service_again(exe: &str) -> Result<String, String> {
-    svc::refresh_program(SERVICE, exe)?;
-    let kept = svc::keep_jobs(SERVICE)?;
-    // (only one that stands still is started: one on its way up or down is left to get there)
-    let stopped = plat::service::state(SERVICE) == plat::service::ServiceState::Stopped;
-    if stopped {
-        svc::start(SERVICE)?;
-    }
-    Ok(format!(
-        "The service {} is installed already{}.{}\nA worker that runs sees new programs by itself and starts again with them; the jobs that run then run on\n(a worker before 0.1.9 waits until no job runs, and one from before 0.1.2 does not start again by itself:\n`bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs).\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
-        SERVICE,
-        if stopped { ": it was started" } else { " and running" },
-        if kept { "\nIts unit now lets the jobs run on when the program starts again (KillMode=process)." } else { "" }
-    ))
-}
-
 fn service_cmd(cli: &Cli, dir: &str) -> i32 {
     let r = match cli.pos.get(1).map(String::as_str).unwrap_or("status") {
-        "install" => install_service(cli, dir),
+        "install" => settle::install(cli, dir),
         "uninstall" => svc::uninstall(SERVICE).map(|_| format!("service {} removed (pairing and workspaces stay)", SERVICE)),
         "start" => svc::start(SERVICE).map(|_| format!("service {} started", SERVICE)),
         "stop" => svc::stop(SERVICE).map(|_| format!("service {} stopped", SERVICE)),

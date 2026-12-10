@@ -271,7 +271,11 @@ fn pair(args: &[String], json: bool) -> CmdResult {
 
 /// where the programs come from for a machine that has none yet
 fn install_hint(p: &ops::Pairing) -> String {
-    format!("This line fetches it first, then pairs:\n\n    Linux, macOS:  {}\n    Windows:       {}", p.install_line_sh(), p.install_line_powershell())
+    format!(
+        "This line fetches it first, then pairs:\n\n    Linux, macOS:  {}\n    Windows:       {}\n\nOn a Linux server run it as root: the machine then lends as a service, also after the terminal is\nclosed, and its jobs do not run as root.",
+        p.install_line_sh(),
+        p.install_line_powershell()
+    )
 }
 
 /// bb update: the newest release for this machine, and the word to the workers to fetch it too

@@ -86,7 +86,7 @@ who set the machine up:
 | | Runs as | Data folder |
 | --- | --- | --- |
 | Relay, Linux | the owner of its data folder: a relay first started by hand keeps running as that user; a new one runs as root | the folder that holds a relay already (the caller's, found through `SUDO_USER`, or the system's), else `/var/lib/buildbalancer/relay` |
-| Worker, Linux | the person who installs it (the one behind `sudo`, or `--user NAME`); as root only with `--as-root` | that user's `~/.local/share/buildbalancer/worker`, where `bb-worker join` put the pairing |
+| Worker, Linux | the person who installs it (the one behind `sudo`, or `--user NAME`); root alone: the user `buildbalancer`, made for the jobs, or the one user who paired the machine where root did not; as root only with `--as-root` | that user's `~/.local/share/buildbalancer/worker`, where `bb-worker join` puts the pairing |
 | Windows | LocalSystem | the folder of the user who installs |
 | macOS | root | `/Library/Application Support/BuildBalancer` |
 
@@ -101,6 +101,34 @@ under a unit from before 0.1.9 it updates only while no job runs, and `service i
 more adds the line (`svc::keep_jobs`, without stopping the service). A relay or a pairing
 that exists under the other identity (made with sudo and asked for without, or the other way
 round) is named in the error instead of being treated as missing.
+
+On a server there is often nobody but root. `worker/src/settle.rs` makes one command enough
+there, without running the jobs as root:
+
+- `bb-worker join` as root pairs and installs the service (where systemd runs).
+- The user `buildbalancer` (`svc::account`) is a system account with a home and a shell, and
+  without a password.
+- A pairing that was made as root (by `join --no-run`, or by 0.1.14 and older) goes to the
+  service's user. Root does not write into another user's home: it starts `bb-worker
+  --take-pairing FOLDER` as that user (`runuser`) and hands the pairing and the position in
+  the inbox over its standard input. Only then is root's folder removed, with the projects'
+  copies in it; the next job brings them again.
+- Root's `status`, `config`, `clean`, `leave` and the like are about the worker that is the
+  service, and run as its user (`settle::as_keeper`), so the worker can read what they write.
+  A command started this way ends with root's: its standard input is a pipe from there, and
+  `join` stops pairing when that closes (Ctrl+C, a lost connection).
+- What lies in another user's home is that user's word. Root alone never pairs, changes or
+  ends such a worker unless it is the service here, or named with `--user`.
+- On a drive where only root may write, root makes the worker's folder and gives it to that
+  user -- for the drives root named, and for those of a pairing it hands over, and only where
+  every folder on the way is root's alone: nobody can lead it to another place meanwhile.
+- `state.json` names the pairing it is about (`State::worker`): what an engine that still runs
+  writes after the machine was paired anew does not count for the new inbox.
+
+A program in a folder that is closed to the service's user is refused with the command that
+puts it elsewhere; systemd would only say so in its log. `join` on a machine that is paired
+asks the relay whether that pairing still holds: one the main machine removed (401) is made
+anew, with what the machine was set to lend, and a good one is left alone without `--force`.
 
 `service install` on a machine that has the service installs nothing twice: it is what the
 install line ends in when it is run again to bring a machine up to date. The relay's

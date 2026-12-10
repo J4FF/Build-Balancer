@@ -719,6 +719,7 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
             }
         }
         ui.box_end();
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Auf einem Linux-Server die Zeile als root ausführen: Das Gerät verleiht dann als Dienst, auch wenn das Terminal geschlossen wird, und die Aufträge laufen nicht als root."));
         ui.box_end();
         ui.spacer(12);
     }

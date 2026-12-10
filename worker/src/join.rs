@@ -120,17 +120,47 @@ pub fn pair(dir: &str, addr: &str, code: &str, mut cfg: Config, say: &mut dyn Fn
     Ok(cfg)
 }
 
+/// Whether the relay says that this pairing is over (401: the main machine removed this one).
+/// A relay that does not answer says nothing about it.
+fn removed(c: &Config) -> bool {
+    let Ok(relay) = Relay::open(&c.relay, &c.relay_fp, &c.id, &c.token) else { return false };
+    relay.blobs_has(&[[0; 32]]).is_err_and(|e| e.status == 401)
+}
+
 /// `bb-worker join RELAY CODE [options]`
 pub fn join(cli: &Cli, dir: &str) -> Result<Config, String> {
     let (Some(addr), Some(code)) = (cli.pos.get(1), cli.pos.get(2)) else {
         return Err(String::from("bb-worker join RELAY CODE -- both come from `bb pair` on the main machine"));
     };
-    if let Some(old) = config::load(dir)
-        && !cli.flag("--force")
-    {
-        return Err(format!("this machine is already paired with {} (as \"{}\"); --force pairs it anew", old.main_name, old.name));
-    }
-    let mut cfg = fresh_config(dir);
+    let old = config::load(dir);
+    let before = old.as_ref().map(|c| c.id.clone()).unwrap_or_default();
+    let mut cfg = match old {
+        // The main machine removed this one: the pairing is good for nothing any more, and who
+        // comes with a new code wants a new one.  What the machine lends stays as it was set.
+        Some(old) if removed(&old) => {
+            bb_core::util::out(&format!("\"{}\" removed this machine (\"{}\"): pairing it anew ...\n", old.main_name, old.name));
+            old
+        }
+        Some(old) if !cli.flag("--force") => {
+            return Err(format!(
+                "this machine is paired already, with \"{}\" as \"{}\": nothing was changed, and the code was not used.\n{}\nTo pair it anew, run the same line with --force at its end (and remove \"{}\" on the main machine).",
+                old.main_name,
+                old.name,
+                if crate::engine::lends(dir) { String::from("It lends right now: there is nothing to do.") } else { crate::settle::lend_always() },
+                old.name
+            ));
+        }
+        _ => fresh_config(dir),
+    };
     config::apply_options(&mut cfg, cli, dir)?;
-    pair(dir, addr, code, cfg, &mut |m| bb_core::util::out(&format!("{}\n", m)))
+    let cfg = pair(dir, addr, code, cfg, &mut |m| bb_core::util::out(&format!("{}\n", m)))?;
+    // What it keeps on other drives lies under its name of before: it goes along, like what is
+    // in the data folder -- nobody would find it there again, or remove it.
+    for s in cfg.stores.iter().filter(|s| config::store_there(s)) {
+        let (from, to) = (config::store_root(&s.path, &before), config::store_root(&s.path, &cfg.id));
+        if !before.is_empty() && before != cfg.id && plat::file_exists(&from) == 2 && !plat::rename(&from, &to) {
+            bb_core::util::out(&format!("Note: {} is of the pairing before and is used no more: remove it by hand\n", from));
+        }
+    }
+    Ok(cfg)
 }

@@ -315,6 +315,13 @@ pub fn not_paired(dir: &str) -> String {
     if let Some(why) = bb_core::util::unreadable(&plat::fs::join(dir, "worker.json")) {
         return why;
     }
+    // the worker is a service of another user's (one made for its jobs, say)
+    if !plat::process::elevated()
+        && let Some(u) = bb_exec::svc::unit(bb_exec::svc::WORKER_SERVICE)
+        && u.data != dir
+    {
+        return format!("the worker of this machine is the service {}, and it runs as {}: ask about it with sudo, or as root (sudo bb-worker status)", bb_exec::svc::WORKER_SERVICE, if u.user.is_empty() { "root" } else { &u.user });
+    }
     // a pairing made as root and looked for as the person behind sudo, or the other way round,
     // must not look like no pairing at all
     if let Some(other) = config::other_place(dir) {
@@ -348,12 +355,15 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(dir: &str) -> Result<Engine, String> {
+        config::load(dir).ok_or_else(|| not_paired(dir))?;
+        let lock = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).ok_or(BUSY)?;
+        // (read under the lock: who held it until now may have given the pairing away)
         let cfg = config::load(dir).ok_or_else(|| not_paired(dir))?;
         let p = config::paired(&cfg)?;
-        let lock = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).ok_or(BUSY)?;
         let relay = Relay::open(&cfg.relay, &cfg.relay_fp, &cfg.id, &cfg.token)?;
         let cores = Cores::new(cfg.cpu);
-        let state = j::load::<State>(&plat::fs::join(dir, "state.json")).unwrap_or_default();
+        let mut state = j::load::<State>(&plat::fs::join(dir, "state.json")).filter(|s| s.worker.is_empty() || s.worker == cfg.id).unwrap_or_default();
+        state.worker = cfg.id.clone();
         // jobs that waited when the worker last stopped wait again
         let (queue, adopt) = job::recover(dir, &cfg.main_id);
         let queue: VecDeque<JobSpec> = queue.into();
@@ -1063,7 +1073,7 @@ fn send_status(w: &Worker) -> bool {
             *w.relay_error.lock() = format!("{}", e);
             // said once, not every ten seconds
             if e.status == 401 && !w.unpaired.swap(true, Relaxed) {
-                plat::log_error("worker", "the relay no longer admits this worker: it was removed on the main machine, or this machine was paired anew elsewhere.  Pair it again (bb-worker join RELAY CODE --force, or the app)");
+                plat::log_error("worker", "the relay no longer admits this worker: it was removed on the main machine, or this machine was paired anew elsewhere.  Pair it again (bb-worker join RELAY CODE, or the app)");
             }
             false
         }
