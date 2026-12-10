@@ -315,6 +315,13 @@ pub fn not_paired(dir: &str) -> String {
     if let Some(why) = bb_core::util::unreadable(&plat::fs::join(dir, "worker.json")) {
         return why;
     }
+    // the worker is a service of another user's (one made for its jobs, say)
+    if !plat::process::elevated()
+        && let Some(u) = bb_exec::svc::unit(bb_exec::svc::WORKER_SERVICE)
+        && u.data != dir
+    {
+        return format!("the worker of this machine is the service {}, and it runs as {}: run this command with sudo, or as root", bb_exec::svc::WORKER_SERVICE, if u.user.is_empty() { "root" } else { &u.user });
+    }
     // a pairing made as root and looked for as the person behind sudo, or the other way round,
     // must not look like no pairing at all
     if let Some(other) = config::other_place(dir) {
@@ -1063,7 +1070,7 @@ fn send_status(w: &Worker) -> bool {
             *w.relay_error.lock() = format!("{}", e);
             // said once, not every ten seconds
             if e.status == 401 && !w.unpaired.swap(true, Relaxed) {
-                plat::log_error("worker", "the relay no longer admits this worker: it was removed on the main machine, or this machine was paired anew elsewhere.  Pair it again (bb-worker join RELAY CODE --force, or the app)");
+                plat::log_error("worker", "the relay no longer admits this worker: it was removed on the main machine, or this machine was paired anew elsewhere.  Pair it again (bb-worker join RELAY CODE, or the app)");
             }
             false
         }

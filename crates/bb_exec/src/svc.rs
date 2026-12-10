@@ -4,19 +4,33 @@
 //   sudo_user() / user_named(name) / user_of(uid)    who a service should run as
 //   login_path(&User)                               the PATH that user's login shell has
 //   user_data_dir(&User, "worker")                  that user's data folder of a program
+//   account()                                       the user root's worker gets for its jobs
+//   unit(name)                                      who an installed service runs as, and where
+//   run_as(&User, program, args, input)             a command of root's, done as that user
 //
 // Windows and macOS: JFLib's plat::service as it is (the service runs as LocalSystem / root).
 // Linux: JFLib's systemd unit plus what it has no field for -- the user the service runs as,
 // that user's PATH and home.  A worker runs the main machine's commands: as root they would
 // have every right on the machine and none of the tools of the person who installed rustup or
 // nvm for themselves.  So a service runs as the user who installs it (the one who called sudo)
-// on that user's data folder, and as root only when root itself asks for it.
+// on that user's data folder, and as root only when root itself asks for it.  Where nobody
+// but root is there (a server, root's own ssh), the worker's service gets a user made for it:
+// an account without a password and without rights.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use plat::service::ServiceState;
+
+/// the worker's service, as the system calls it
+pub const WORKER_SERVICE: &str = if cfg!(windows) {
+    "BuildBalancerWorker"
+} else if cfg!(target_os = "macos") {
+    "org.buildbalancer.worker"
+} else {
+    "buildbalancer-worker"
+};
 
 /// a user of this machine
 #[derive(Clone, Debug, PartialEq)]
@@ -51,11 +65,16 @@ fn passwd_user(line: &str) -> Option<User> {
 }
 
 fn passwd_find(pick: &dyn Fn(&User) -> bool) -> Option<User> {
+    users().into_iter().find(|u| pick(u))
+}
+
+/// the users of this machine's own list
+pub fn users() -> Vec<User> {
     if !cfg!(unix) {
-        return None;
+        return Vec::new();
     }
     let text = plat::read_file("/etc/passwd").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    text.lines().filter_map(passwd_user).find(|u| pick(u))
+    text.lines().filter_map(passwd_user).collect()
 }
 
 /// a user by name (the machine's own list; a directory service's users through getent)
@@ -78,6 +97,117 @@ pub fn sudo_user() -> Option<User> {
     }
     let name = plat::env("SUDO_USER").filter(|n| !n.is_empty() && n != "root")?;
     user_named(&name).filter(|u| u.uid != 0)
+}
+
+/// The user this program runs as (None: not told by the environment, or not on this machine's
+/// list).  For texts: the name in a line to copy.
+pub fn me() -> Option<User> {
+    if !cfg!(unix) {
+        return None;
+    }
+    plat::env("USER").or_else(|| plat::env("LOGNAME")).and_then(|n| user_named(&n))
+}
+
+/// The account a worker's jobs run as where root sets the machine up and names nobody.
+pub const ACCOUNT: &str = "buildbalancer";
+
+/// The first of these programs that is there.  (By their full paths: root that came with a
+/// plain `su` has a PATH without the sbin folders.)
+fn first_of(paths: &[&'static str]) -> Option<&'static str> {
+    paths.iter().copied().find(|p| plat::file_exists(p) == 1)
+}
+
+/// The user ACCOUNT, made when it is not there yet: a system account with a home of its own
+/// (the pairing, the projects, the tools jobs install) and a shell for the jobs, without a
+/// password -- nobody logs in to it, and it may nothing but what every user may.
+/// -> the user, and whether it was made now
+pub fn account() -> Result<(User, bool), String> {
+    if let Some(u) = user_named(ACCOUNT) {
+        return if u.uid == 0 { Err(format!("the user {} of this machine is root by another name: name another one with --user NAME", ACCOUNT)) } else { Ok((u, false)) };
+    }
+    need_admin()?;
+    let by_hand = format!("make a user for the jobs yourself and name it with --user NAME (for example  useradd --create-home {})", ACCOUNT);
+    let Some(useradd) = first_of(&["/usr/sbin/useradd", "/usr/bin/useradd", "/sbin/useradd"]) else {
+        return Err(format!("this system has no useradd: {}", by_hand));
+    };
+    let shell = first_of(&["/bin/bash", "/usr/bin/bash"]).unwrap_or("/bin/sh");
+    match crate::tools::run_brief(useradd, &["--system", "--user-group", "--create-home", "--shell", shell, "--comment", "Build Balancer jobs", ACCOUNT], 30_000) {
+        Some((0, _)) => user_named(ACCOUNT).map(|u| (u, true)).ok_or_else(|| format!("useradd made no user {}: {}", ACCOUNT, by_hand)),
+        Some((_, out)) => Err(format!("the user {} could not be made ({}): {}", ACCOUNT, out.trim(), by_hand)),
+        None => Err(format!("useradd gave no answer: {}", by_hand)),
+    }
+}
+
+fn runuser() -> Result<&'static str, String> {
+    first_of(&["/usr/sbin/runuser", "/usr/bin/runuser", "/sbin/runuser"]).ok_or_else(|| String::from("this system has no runuser (util-linux), which root needs to do something as another user"))
+}
+
+/// Whether a user can start a program: one that lies in root's home is closed to everybody
+/// else, and a service that cannot start its program only fails in the system's log.
+pub fn can_run(u: &User, exe: &str) -> bool {
+    let Ok(tool) = runuser() else { return true };
+    !matches!(crate::tools::run_brief(tool, &["-u", &u.name, "--", exe, "--version"], 10_000), Some((code, _)) if code != 0)
+}
+
+/// Root does something as another user: what is written then belongs to that user, and a link
+/// that user put in the way leads to nothing the user could not write to anyway.  What the
+/// program prints is printed here.  -> its exit code
+pub fn run_as(u: &User, exe: &str, args: &[&str], input: &[u8]) -> Result<i32, String> {
+    let tool = runuser()?;
+    let mut all: Vec<&str> = alloc::vec!["-u", &u.name, "--", exe];
+    all.extend_from_slice(args);
+    // (runuser leaves the environment as it is: root's folders are none of that user's)
+    let env = [
+        ("HOME", Some(u.home.as_str())),
+        ("USER", Some(u.name.as_str())),
+        ("LOGNAME", Some(u.name.as_str())),
+        ("SUDO_USER", None),
+        ("XDG_DATA_HOME", None),
+        ("XDG_CONFIG_HOME", None),
+        ("XDG_RUNTIME_DIR", None),
+    ];
+    let mut child = plat::process::Command { program: tool, args: &all, cwd: None, env: &env }.spawn().map_err(|e| format!("{} could not be started (system error {})", tool, e))?;
+    let (mut left, mut buf, mut ended) = (input, [0u8; 16 * 1024], None);
+    loop {
+        let mut any = false;
+        while !left.is_empty() {
+            match child.write_stdin(left) {
+                Ok(Some(n)) if n > 0 => {
+                    left = &left[n..];
+                    any = true;
+                }
+                Ok(_) => break,
+                // it reads no more: its exit code says why
+                Err(_) => left = &[],
+            }
+        }
+        if left.is_empty() {
+            child.close_stdin();
+        }
+        while let Ok(Some(n)) = child.read_stdout(&mut buf)
+            && n > 0
+        {
+            plat::write_stdout(&buf[..n]);
+            any = true;
+        }
+        while let Ok(Some(n)) = child.read_stderr(&mut buf)
+            && n > 0
+        {
+            plat::write_stderr(&buf[..n]);
+            any = true;
+        }
+        if any {
+            continue;
+        }
+        // (looked at once more after it ended: what it wrote last)
+        if let Some(code) = ended {
+            return Ok(code);
+        }
+        ended = child.try_wait().map_err(|e| format!("{}: system error {}", tool, e))?;
+        if ended.is_none() {
+            plat::sleep_ms(15);
+        }
+    }
 }
 
 /// a user's data folder of one of the programs ("relay", "worker"), as that user gets it
@@ -197,6 +327,55 @@ pub fn unit_text(s: &Service) -> String {
     plat::service::unit_text(&spec).replacen("Type=simple\n", &format!("Type=simple\n{}", extra), 1)
 }
 
+/// what an installed service's unit says (Linux)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Unit {
+    /// the user it runs as ("": root)
+    pub user: String,
+    /// the data folder it was given
+    pub data: String,
+}
+
+fn unit_path(name: &str) -> String {
+    format!("/etc/systemd/system/{}.service", name)
+}
+
+/// the unit `install` wrote for a service (None: none is installed, or not on Linux)
+pub fn unit(name: &str) -> Option<Unit> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    plat::read_file(&unit_path(name)).map(|b| unit_read(&String::from_utf8_lossy(&b)))
+}
+
+fn unit_read(text: &str) -> Unit {
+    let value = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)).unwrap_or("");
+    let exec = value("ExecStart=");
+    // the argument after --data, as JFLib writes one: in quotes where it holds a space
+    let after = exec.split_once(" --data ").map_or("", |(_, a)| a.trim_start());
+    let (mut data, mut escaped) = (String::new(), false);
+    let quoted = after.starts_with('"');
+    for c in after.chars().skip(quoted as usize) {
+        match c {
+            _ if escaped => {
+                data.push(c);
+                escaped = false;
+            }
+            '\\' if quoted => escaped = true,
+            '"' if quoted => break,
+            ' ' if !quoted => break,
+            _ => data.push(c),
+        }
+    }
+    let user = value("User=").trim();
+    Unit { user: String::from(if user == "root" { "" } else { user }), data: data.replace("%%", "%").replace("$$", "$") }
+}
+
+/// whether this is a Linux that systemd runs: where a service can be installed
+pub fn systemd() -> bool {
+    cfg!(target_os = "linux") && plat::fs::stat("/run/systemd/system").is_some()
+}
+
 #[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> Result<(), String> {
     match crate::tools::run_brief("systemctl", args, 30_000) {
@@ -210,10 +389,10 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 pub fn install(s: &Service) -> Result<(), String> {
     need_admin()?;
-    if plat::fs::stat("/run/systemd/system").is_none() {
+    if !systemd() {
         return Err(String::from("this machine does not run systemd, so there is no service to install: start the program from the system's own start-up scripts instead"));
     }
-    let path = format!("/etc/systemd/system/{}.service", s.name);
+    let path = unit_path(s.name);
     if plat::fs::stat(&path).is_some() {
         return Err(format!("the service {} is installed already (`service uninstall` removes it, `service start` starts it)", s.name));
     }
@@ -229,7 +408,7 @@ pub fn install(s: &Service) -> Result<(), String> {
 /// stopped -- a job may be running.  -> whether the unit was changed.
 #[cfg(target_os = "linux")]
 pub fn keep_jobs(name: &str) -> Result<bool, String> {
-    let path = format!("/etc/systemd/system/{}.service", name);
+    let path = unit_path(name);
     let Some(text) = plat::read_file(&path) else { return Ok(false) };
     let text = String::from_utf8_lossy(&text).into_owned();
     if text.lines().any(|l| l.trim().starts_with("KillMode=")) || !text.contains("[Service]\n") {

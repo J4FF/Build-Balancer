@@ -120,17 +120,37 @@ pub fn pair(dir: &str, addr: &str, code: &str, mut cfg: Config, say: &mut dyn Fn
     Ok(cfg)
 }
 
+/// Whether the relay says that this pairing is over (401: the main machine removed this one).
+/// A relay that does not answer says nothing about it.
+fn removed(c: &Config) -> bool {
+    let Ok(relay) = Relay::open(&c.relay, &c.relay_fp, &c.id, &c.token) else { return false };
+    relay.blobs_has(&[[0; 32]]).is_err_and(|e| e.status == 401)
+}
+
 /// `bb-worker join RELAY CODE [options]`
 pub fn join(cli: &Cli, dir: &str) -> Result<Config, String> {
     let (Some(addr), Some(code)) = (cli.pos.get(1), cli.pos.get(2)) else {
         return Err(String::from("bb-worker join RELAY CODE -- both come from `bb pair` on the main machine"));
     };
-    if let Some(old) = config::load(dir)
-        && !cli.flag("--force")
-    {
-        return Err(format!("this machine is already paired with {} (as \"{}\"); --force pairs it anew", old.main_name, old.name));
-    }
-    let mut cfg = fresh_config(dir);
+    let old = config::load(dir);
+    let mut cfg = match old {
+        // The main machine removed this one: the pairing is good for nothing any more, and who
+        // comes with a new code wants a new one.  What the machine lends stays as it was set.
+        Some(old) if removed(&old) => {
+            bb_core::util::out(&format!("\"{}\" removed this machine (\"{}\"): pairing it anew ...\n", old.main_name, old.name));
+            old
+        }
+        Some(old) if !cli.flag("--force") => {
+            return Err(format!(
+                "this machine is paired already, with \"{}\" as \"{}\": nothing was changed, and the code was not used.\nTo go on with that pairing:  {}\nTo pair it anew, run the same line with --force at its end (and remove \"{}\" on the main machine).",
+                old.main_name,
+                old.name,
+                if crate::engine::lends(dir) { String::from("there is nothing to do, it lends right now") } else { crate::settle::install_command() },
+                old.name
+            ));
+        }
+        _ => fresh_config(dir),
+    };
     config::apply_options(&mut cfg, cli, dir)?;
     pair(dir, addr, code, cfg, &mut |m| bb_core::util::out(&format!("{}\n", m)))
 }

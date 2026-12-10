@@ -123,6 +123,7 @@ Zeile kopieren	Copy the line
 Noch kein Build Balancer auf dem Gerät? Eine Zeile lädt es herunter und koppelt gleich:	No Build Balancer on that machine yet? One line downloads it and pairs right away:
 Für Linux und macOS kopieren	Copy for Linux and macOS
 Für Windows kopieren	Copy for Windows
+Auf einem Linux-Server die Zeile als root ausführen: Das Gerät verleiht dann als Dienst, auch wenn das Terminal geschlossen wird, und die Aufträge laufen nicht als root.	On a Linux server, run the line as root: the machine then lends as a service, also after the terminal is closed, and its jobs do not run as root.
 Kopiert	Copied
 Abbrechen	Cancel
 Wartet auf das Gerät … der Code gilt noch {} Minuten, einmal.	Waiting for the machine … the code works for {} more minutes, once.

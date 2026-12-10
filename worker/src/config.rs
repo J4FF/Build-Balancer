@@ -197,11 +197,28 @@ pub fn paired(c: &Config) -> Result<Paired, String> {
     Ok(Paired { pair, data })
 }
 
+/// The free space where a folder lies or will lie.  A data folder is made by the first pairing
+/// -- for a new user with all of ~/.local on the way to it --, so it is the nearest folder
+/// above that is there which tells the disk.
+fn free_at(dir: &str) -> Option<u64> {
+    let mut p = dir;
+    loop {
+        if let Some((free, ..)) = plat::fs::free_space(p) {
+            return Some(free);
+        }
+        let up = plat::fs::parent(p);
+        if up.is_empty() || up == p {
+            return None;
+        }
+        p = up;
+    }
+}
+
 /// what a machine lends when its owner says nothing: three quarters of its processors, half
 /// of its memory, half of the free disk space but 50 GiB at most
 pub fn default_offer(dir: &str) -> (u32, u64, u64) {
     let cpus = plat::cpu_count();
-    let free = plat::fs::free_space(dir).or_else(|| plat::fs::free_space(plat::fs::parent(dir))).map_or(20 << 30, |f| f.0);
+    let free = free_at(dir).unwrap_or(20 << 30);
     ((cpus * 3 / 4).max(1), plat::mem_total() / 2, (free / 2).min(50 << 30))
 }
 
@@ -221,8 +238,7 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
         c.ram = n.clamp(256 << 20, total.max(256 << 20));
     }
     if let Some(v) = cli.value("--disk") {
-        // the data folder may not exist yet: its parent lies on the same volume
-        let free = plat::fs::free_space(dir).or_else(|| plat::fs::free_space(plat::fs::parent(dir))).map_or(0, |f| f.0);
+        let free = free_at(dir).unwrap_or(0);
         let n = bb_core::util::share_parse(v, free, bb_core::util::size_parse).ok_or("--disk takes a size like 40G or a share of the free space like 50%")?;
         // (0: nothing in the data folder -- for a machine that keeps projects on other drives only)
         c.disk = if n == 0 { 0 } else { n.max(256 << 20) };

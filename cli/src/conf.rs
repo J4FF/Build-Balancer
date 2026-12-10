@@ -119,6 +119,34 @@ pub fn read_problem(dir: &str) -> Option<String> {
     ["main.json", "workers.json"].iter().find_map(|f| bb_core::util::unreadable(&plat::fs::join(dir, f)))
 }
 
+/// What to say where `bb` finds no settings of a main machine.  Typed on a machine that lends
+/// its power, the command belongs on the other one: "set it up with bb setup" would send its
+/// owner the wrong way.
+fn no_main() -> String {
+    match lends_to() {
+        Some(main) => format!(
+            "this machine lends its power, it is not the main machine.  Run this command on the main machine{}; here the program is bb-worker (bb-worker status, bb-worker --help)",
+            if main.is_empty() { String::new() } else { format!(", \"{}\"", main) }
+        ),
+        None => String::from(
+            "this machine is not set up as the main machine yet.  Start bb-relay on a machine every device can reach; it prints the line to run here:  bb setup RELAY KEY\n(A machine that is to lend its power needs none of this: run `bb pair` on the main machine, it prints the line for the other one.)",
+        ),
+    }
+}
+
+/// whether a worker is paired here -> the main machine's name ("": its settings are another
+/// user's, only its service is seen)
+fn lends_to() -> Option<String> {
+    let unit = bb_exec::svc::unit(bb_exec::svc::WORKER_SERVICE);
+    let mut dirs: Vec<String> = plat::data_dir().map(|d| bb_core::util::below(&d, "buildbalancer/worker")).into_iter().collect();
+    dirs.extend(unit.as_ref().map(|u| u.data.clone()));
+    if cfg!(target_os = "linux") {
+        dirs.push(String::from("/var/lib/buildbalancer/worker"));
+    }
+    let name = |d: &String| plat::read_file(&plat::fs::join(d, "worker.json")).and_then(|b| bb_core::j::parse(&b)).and_then(|v| v.get("main_name").and_then(|n| n.as_str()).map(String::from));
+    dirs.iter().find_map(name).or(unit.map(|_| String::new()))
+}
+
 /// everything a command needs to talk to the fleet
 pub struct Ctx {
     pub dir: String,
@@ -134,9 +162,7 @@ impl Ctx {
         if let Some(why) = read_problem(dir) {
             return Err(why);
         }
-        let main = bb_core::j::load::<MainConfig>(&plat::fs::join(dir, "main.json")).filter(|m| !m.id.is_empty()).ok_or_else(|| {
-            String::from("this machine is not set up yet.  Start bb-relay on a machine every device can reach; it prints the line to run here:  bb setup RELAY KEY")
-        })?;
+        let main = bb_core::j::load::<MainConfig>(&plat::fs::join(dir, "main.json")).filter(|m| !m.id.is_empty()).ok_or_else(no_main)?;
         let keys = Keys::from_hex(&main.secret).ok_or("main.json: the secret key is damaged")?;
         let data = DataKey::new(&bb_core::crypt::key32(&main.data_key).ok_or("main.json: the data key is damaged")?);
         let relay = Relay::open(&main.relay, &main.relay_fp, &main.id, &main.token)?;

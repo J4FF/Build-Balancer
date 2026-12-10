@@ -3,13 +3,15 @@
 # because it needs root: a relay that was first started by hand and then installed as a service
 # keeps its data folder and its setup line, the worker's service runs jobs as the person who
 # installed it (not as root) with that person's PATH, a server is set up by one command -- and
-# brought up to date by the same one: the install line run again starts the relay again.
+# brought up to date by the same one: the install line run again starts the relay again.  And
+# the same where there is nobody but root: the worker's jobs get a user made for them.
 #
 #   BB_SERVICE_TEST=1 tools/service-test.sh FOLDER_WITH_THE_PROGRAMS
 #
 # For a CI runner or a throwaway VM only: it needs systemd and sudo without a password, it
-# installs and removes the two services, and it removes Build Balancer's data folders of this
-# user and of the system.  It refuses to run where such folders exist already.
+# installs and removes the two services and the user `buildbalancer`, and it removes Build
+# Balancer's data folders of this user and of the system.  It refuses to run where such
+# folders, or that user, exist already.
 set -u
 [ "${BB_SERVICE_TEST:-}" = 1 ] || {
     echo "this test installs services and removes Build Balancer's data folders: set BB_SERVICE_TEST=1 on a machine made for it"
@@ -24,7 +26,9 @@ bin=$(cd "${1:?the folder with the programs}" && pwd)
 me=$(id -un)
 own="$HOME/.local/share/buildbalancer"
 system=/var/lib/buildbalancer
-if [ -e "$own" ] || sudo test -e "$system" || [ -e /etc/systemd/system/buildbalancer-relay.service ] || [ -e /etc/systemd/system/buildbalancer-worker.service ]; then
+account=buildbalancer
+open=/opt/bb-service-test # programs in a place that every user can reach
+if id "$account" >/dev/null 2>&1 || [ -e "$open" ] || [ -e "$own" ] || sudo test -e "$system" || [ -e /etc/systemd/system/buildbalancer-relay.service ] || [ -e /etc/systemd/system/buildbalancer-worker.service ]; then
     echo "this machine has Build Balancer data or services already: not a place for this test"
     exit 2
 fi
@@ -46,7 +50,8 @@ cleanup() {
     [ -n "$web_pid" ] && kill -9 "$web_pid" 2>/dev/null
     sudo "$bin/bb-worker" service uninstall >/dev/null 2>&1
     sudo "$bin/bb-relay" service uninstall >/dev/null 2>&1
-    sudo rm -rf "$system"
+    sudo userdel -r "$account" >/dev/null 2>&1
+    sudo rm -rf "$system" "$open" /root/bb-service-test
     rm -rf "$own" "$work"
 }
 trap cleanup EXIT
@@ -120,12 +125,13 @@ code_in() { grep "bb-worker join" "$work/pair.out" 2>/dev/null | awk '{print $4}
 "$bb" pair >"$work/pair.out" 2>&1 &
 pair_pid=$!
 code=$(wait_for 20 code_in) || die "bb pair printed no code" "$work/pair.out"
-"$bin/bb-worker" join "127.0.0.1:$port" "$code" --name service-worker --cpu 2 --priority normal --no-run >/dev/null
+"$bin/bb-worker" join "127.0.0.1:$port" "$code" --name service-worker --cpu 2 --priority normal --no-run >"$work/join.out" 2>&1
 check "pairing as this user" 0 $?
 wait "$pair_pid" 2>/dev/null
-sudo env -u SUDO_USER "$bin/bb-worker" service install >"$work/root.out" 2>&1
-check "root itself has to say whom jobs run as" 1 $?
-check "... and is told how" 1 "$(grep -c -- "--as-root" "$work/root.out")"
+check "... says how to lend always, also where this user may not use sudo" 1 "$(grep -c "as root: .* service install --user $me" "$work/join.out")"
+"$bin/bb-worker" service install >"$work/noroot.out" 2>&1
+check "without root's rights the service is not installed" 1 $?
+check "... and the line that does it is there" 1 "$(grep -c "^    sudo .*/bb-worker service install$" "$work/noroot.out")"
 sudo "$bin/bb-worker" service install >"$work/worker.out" 2>&1
 check "bb-worker service install" 0 $?
 check "the worker's service runs as the one who installed it" "User=$me" "$(grep '^User=' /etc/systemd/system/buildbalancer-worker.service)"
@@ -155,6 +161,96 @@ check "... and runs jobs again" "$me" "$(cd "$work/proj" && says 'id -un')"
 
 sudo "$bin/bb-worker" service uninstall >/dev/null
 check "bb-worker service uninstall" 0 $?
+
+# --- a server where there is nobody but root (ssh root@...): root is not asked whom jobs run
+# as.  (The programs lie where every user can reach them, as install.sh puts root's.)
+sudo mkdir -p "$open" && sudo cp "$bin/bb-worker" "$open/" && sudo chmod 755 "$open" "$open/bb-worker"
+as_root() { sudo env -u SUDO_USER "$open/bb-worker" "$@"; }
+runs_as() { grep '^User=' /etc/systemd/system/buildbalancer-worker.service 2>/dev/null; }
+new_code() { # a code of `bb pair`, which waits behind it
+    rm -f "$work/pair.out"
+    "$bb" pair >"$work/pair.out" 2>&1 &
+    pair_pid=$!
+    code=$(wait_for 20 code_in) || die "bb pair printed no code" "$work/pair.out"
+}
+theirs="/home/$account/.local/share/buildbalancer/worker"
+owner() { sudo stat -c %U "$theirs/worker.json" 2>/dev/null; }
+
+# the user who paired this machine is the one, whoever types the command
+as_root service install >"$work/root.out" 2>&1
+check "root installs the service for the user who paired the machine" 0 $?
+check "... to run as that user" "User=$me" "$(runs_as)"
+as_root leave --purge >"$work/leave0.out" 2>&1
+check "root's leave ends that worker, service and all" 0 $?
+check "... and nothing of it is left" "no no" "$([ -n "$(runs_as)" ] && echo yes || echo no) $([ -e "$own/worker/worker.json" ] && echo yes || echo no)"
+"$bb" unpair service-worker >/dev/null
+
+# one command as root: paired, a service, and the jobs run as a user of their own
+new_code
+as_root join "127.0.0.1:$port" "$code" --name root-worker --cpu 2 --priority normal >"$work/rjoin.out" 2>&1
+check "bb-worker join as root" 0 $?
+wait "$pair_pid" 2>/dev/null
+check "... installs the service for a user made for the jobs" "User=$account" "$(runs_as)"
+check "... says so" 1 "$(grep -c "Jobs run as $account, a user made for them" "$work/rjoin.out")"
+check "... and that the terminal can be closed" 1 "$(grep -c "it can be closed" "$work/rjoin.out")"
+check "the pairing is that user's" "$account" "$(owner)"
+check "... and root has none" no "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no)"
+check "nobody can log in to that account" L "$(sudo passwd -S "$account" | awk '{ print substr($2, 1, 1) }')"
+wait_for 40 online >/dev/null || die "root's worker did not come online" "$work/rjoin.out"
+check "jobs run as that user" "$account" "$(cd "$work/proj" && says 'id -un')"
+
+# root's commands are about that worker, and what they write stays that user's
+check "bb-worker status as root shows that worker" 1 "$(as_root status 2>&1 | grep -c '^worker "root-worker"')"
+as_root config --cpu 1 >"$work/rconfig.out" 2>&1
+check "bb-worker config as root" 0 $?
+check "... changes what that worker lends" 1 "$(as_root config | grep -c "processors *1 of ")"
+check "... and leaves the file that user's" "$account" "$(owner)"
+check "any other user is told whose the worker is" 1 "$("$bin/bb-worker" status 2>&1 | grep -c "runs as $account: run this command with sudo")"
+check "bb on a machine that lends says where it belongs" 1 "$(BB_CONFIG="$work/none" "$bb" workers 2>&1 | grep -c "it is not the main machine")"
+
+# the line once more with a new code: a good pairing stays, one that was removed on the main
+# machine is made anew, with what the machine was set to lend
+new_code
+as_root join "127.0.0.1:$port" "$code" >"$work/rtwice.out" 2>&1
+check "join on a machine that is paired changes nothing" 1 $?
+check "... and says with whom, on lines of their own" 1 "$(grep -c '^bb-worker: this machine is paired already, with "service-main" as "root-worker"' "$work/rtwice.out")"
+"$bb" unpair root-worker >/dev/null
+as_root join "127.0.0.1:$port" "$code" >"$work/ragain.out" 2>&1
+check "join on a machine the main machine removed pairs it anew" 0 $?
+wait "$pair_pid" 2>/dev/null
+check "... under its name" 1 "$("$bb" workers --json | grep -c '"name": "root-worker"')"
+check "... with what it was set to lend" 1 "$(as_root config | grep -c "processors *1 of ")"
+wait_for 40 online >/dev/null
+check "... and its service works with the new pairing" "$account" "$(cd "$work/proj" && says 'id -un')"
+as_root leave --purge >"$work/leave.out" 2>&1
+check "bb-worker leave --purge as root" 0 $?
+check "... removes the service" "" "$(runs_as)"
+check "... and the pairing" no "$(sudo test -e "$theirs/worker.json" && echo yes || echo no)"
+check "... and says how the user goes" 1 "$(grep -c "userdel -r $account" "$work/leave.out")"
+"$bb" unpair root-worker >/dev/null
+
+# a machine that was paired as root before (0.1.14 and older left it at that): the pairing
+# goes to the user the jobs run as.  And what it lends of a disk is a share of that disk,
+# also where its folder is yet to be made.
+sudo rm -rf "$system/worker"
+new_code
+as_root join "127.0.0.1:$port" "$code" --name old-worker --disk 10% --no-run >"$work/old.out" 2>&1
+check "join --no-run as root only pairs" "0 yes" "$? $(sudo test -e "$system/worker/worker.json" && echo yes)"
+wait "$pair_pid" 2>/dev/null
+check "a share of the disk is one of the disk the folder will be on" 0 "$(grep -c "disk  *256 MiB" "$work/old.out")"
+sudo mkdir -p /root/bb-service-test && sudo cp "$bin/bb-worker" /root/bb-service-test/ && sudo chmod 700 /root/bb-service-test
+sudo env -u SUDO_USER /root/bb-service-test/bb-worker service install >"$work/closed.out" 2>&1
+check "a program that user cannot start is no service" 1 $?
+check "... with the way out" 1 "$(grep -c "cp .* /usr/local/bin/ && " "$work/closed.out")"
+check "... and the pairing is where it was" yes "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no)"
+as_root service install >"$work/takes.out" 2>&1
+check "service install takes a pairing over that was made as root" 0 $?
+check "... for the user the jobs run as" "User=$account $account" "$(runs_as) $(owner)"
+check "... and leaves none with root" no "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no)"
+wait_for 40 online >/dev/null || die "the worker that was taken over did not come online" "$work/takes.out"
+check "... whose jobs run" "$account" "$(cd "$work/proj" && says 'id -un')"
+as_root leave --purge >/dev/null 2>&1
+check "... until it leaves" "" "$(runs_as)"
 sudo "$bin/bb-relay" service uninstall >/dev/null
 check "bb-relay service uninstall" 0 $?
 rm -rf "$own"
@@ -207,7 +303,7 @@ check "... and starts its relay again, too" yes "$([ "$(entered)" != "$was" ] &&
 echo
 if [ "$fails" = 0 ]; then echo "all service checks passed"; else
     echo "$fails service check(s) failed"
-    for f in install.out again.out root.out worker.out wagain.out fresh.out line.out plain.out; do
+    for f in install.out again.out join.out noroot.out worker.out wagain.out root.out leave0.out rjoin.out rconfig.out rtwice.out ragain.out leave.out old.out closed.out takes.out fresh.out line.out plain.out; do
         echo "--- $f"
         cat "$work/$f" 2>/dev/null
     done

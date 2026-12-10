@@ -8,7 +8,9 @@
 #       a server: install the relay as a service, start it, print the line for the main machine
 #       (run again on that server, it brings the relay up to date and starts it again)
 #   ... | sh -s -- worker RELAY CODE
-#       a machine that lends its power: pair with the code of the main machine, start lending
+#       a machine that lends its power: pair with the code of the main machine, start lending.
+#       On a server run it as root (| sudo sh, or in root's own shell): the worker is a service
+#       then, which goes on when the terminal is closed, and its jobs do not run as root
 #   ... | sh -s -- main RELAY KEY
 #       the main machine, without a window: the line the relay printed
 #
@@ -123,7 +125,8 @@ case "$action" in
     say "Next:"
     say "  a server (the relay):          sudo $dir/bb-relay service install"
     say "  the main machine:              $dir/BuildBalancer   (or: $dir/bb setup RELAY KEY)"
-    say "  a machine that lends power:    $dir/BuildBalancer   (or: $dir/bb-worker join RELAY CODE)"
+    say "  a machine that lends power:    $dir/BuildBalancer   (or: $dir/bb-worker join RELAY CODE;"
+    say "                                 on a server as root: it becomes a service)"
     ;;
 relay)
     [ "$(id -u)" = 0 ] || die "the relay becomes a system service, which needs root: run the line with 'sudo sh' instead of 'sh'"
@@ -132,8 +135,9 @@ relay)
 worker)
     [ $# -ge 2 ] || die "worker needs the relay's address and the code: both are shown by 'bb pair' (or \"Add a machine\") on the main machine"
     # On a desktop (and on a Mac): pair, then lend in the background -- the app without a
-    # window, which also starts at every login from now on (it sets that up itself).  Without
-    # a desktop (a server, ssh), and as root: lend in this terminal, the service lends always.
+    # window, which also starts at every login from now on (it sets that up itself).  As root
+    # on Linux `join` installs the service and starts it (worker/src/settle.rs).  Without a
+    # desktop and without root: it lends in this terminal, and says what lends always.
     if [ "$(id -u)" != 0 ] && { [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ "$(uname -s)" = Darwin ]; }; then
         "$dir/bb-worker" join "$@" --no-run || exit $?
         nohup "$dir/BuildBalancer" --background >/dev/null 2>&1 &

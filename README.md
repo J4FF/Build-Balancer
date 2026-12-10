@@ -119,6 +119,10 @@ and a code that works once, for 30 minutes:
   and again after every login; the app's page **This machine** shows it and sets how much
   the PC lends. Use a normal terminal, not one started "as administrator": what Build
   Balancer writes there belongs to the administrators.
+- **The other machine is a Linux server:** run the same line as root (`ssh root@SERVER`, or
+  put `sudo` before `sh`). That one line is all: the worker becomes a system service, so you
+  can close the terminal, and it is there again after a restart. Its jobs do not run as root,
+  see below.
 - **Build Balancer is there already:** open **BuildBalancer** on it, choose **This machine
   lends power**, enter the address and the code, and click **Pair** -- or run the line
   `bb-worker join ...` in a terminal.
@@ -144,7 +148,12 @@ sudo bb-worker service install      # Linux, macOS;  Windows: in a terminal run 
 ```
 
 On Linux the service runs **as you**, not as root: jobs get your rights, your pairing and
-your PATH (so `~/.cargo/bin` and the like are found). How much of a PC may be used is set
+your PATH (so `~/.cargo/bin` and the like are found). Where there is nobody but root, the
+jobs get a user made for them, `buildbalancer`: it has a home, no password and no rights of
+root's. Install what your builds need for that user (`su - buildbalancer`, then rustup, for
+example) or for the whole machine. `--user NAME` takes another user. Commands typed as root
+(`bb-worker status`, `config`, `clean`) are about that worker; `bb-worker leave --purge` as
+root ends it, with its service, its pairing and its files. How much of a PC may be used is set
 with the sliders on that PC (page **This machine**) or with `bb-worker config` -- or from the
 main machine: **Lending ...** in that PC's card under **Machines**, or `bb limits NAME`.
 
@@ -181,6 +190,7 @@ bb setup relay.example.org:7700 KEY                   # 2  on the main machine: 
 bb pair                                               # 3  on the main machine: prints the next line, with a code
 bb-worker join relay.example.org:7700 K7QF-2M9X-PD4T  #    on the other machine: pairs and starts lending
 sudo bb-worker service install                        #    ... to lend whenever that machine runs
+                                                      #    (as root, `join` has done that already)
 bb workers                                            # on the main machine: who is there, what they lend
 ```
 
