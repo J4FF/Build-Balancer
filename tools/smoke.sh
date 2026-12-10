@@ -248,7 +248,10 @@ if [ -n "$py" ]; then
     holds() { [ "$(held)" -ge 400000000 ] 2>/dev/null && echo yes; }
     hog=$("$bb" run -d --json --no-sync -- "$py" -c "import time; b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(60)" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
     # (on a busy machine the job may take a while to get its memory: it holds it for a minute)
-    check "the memory a job takes counts against what is lent" yes "$(wait_for 60 holds)"
+    seen=$(wait_for 60 holds)
+    check "the memory a job takes counts against what is lent" yes "$seen"
+    # (what became of the job: without that nobody can tell why)
+    [ "$seen" = yes ] || "$bb" status "${hog:-none}"
     "$bb" cancel "$hog" >/dev/null 2>&1
     "$bb" wait "$hog" --timeout 1m >/dev/null 2>&1
 fi
@@ -628,5 +631,11 @@ check "a paired machine that never ran gets a hint" 1 "$("$bb" workers | grep -c
 check "... and a change of what it lends waits for it" 1 "$(grep -c "is offline: it takes the change over when it is back" "$work/limits.out")"
 
 echo
-if [ "$fails" = 0 ]; then echo "all checks passed"; else echo "$fails check(s) failed"; fi
+if [ "$fails" = 0 ]; then
+    echo "all checks passed"
+else
+    echo "$fails check(s) failed"
+    echo "--- worker.log"
+    tail -n 300 "$work/worker/logs/worker.log"
+fi
 exit "$fails"
