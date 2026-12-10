@@ -320,7 +320,7 @@ pub fn not_paired(dir: &str) -> String {
         && let Some(u) = bb_exec::svc::unit(bb_exec::svc::WORKER_SERVICE)
         && u.data != dir
     {
-        return format!("the worker of this machine is the service {}, and it runs as {}: run this command with sudo, or as root", bb_exec::svc::WORKER_SERVICE, if u.user.is_empty() { "root" } else { &u.user });
+        return format!("the worker of this machine is the service {}, and it runs as {}: ask about it with sudo, or as root (sudo bb-worker status)", bb_exec::svc::WORKER_SERVICE, if u.user.is_empty() { "root" } else { &u.user });
     }
     // a pairing made as root and looked for as the person behind sudo, or the other way round,
     // must not look like no pairing at all

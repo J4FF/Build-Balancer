@@ -173,23 +173,32 @@ new_code() { # a code of `bb pair`, which waits behind it
     pair_pid=$!
     code=$(wait_for 20 code_in) || die "bb pair printed no code" "$work/pair.out"
 }
+paired() { # `bb pair` is through: a moment after the other side, or never when that failed
+    wait_for 15 pair_ended >/dev/null || kill "$pair_pid" 2>/dev/null
+    wait "$pair_pid" 2>/dev/null
+}
+pair_ended() { grep -E '^(Paired|bb): ' "$work/pair.out"; }
 theirs="/home/$account/.local/share/buildbalancer/worker"
 owner() { sudo stat -c %U "$theirs/worker.json" 2>/dev/null; }
 
-# the user who paired this machine is the one, whoever types the command
+# the user who paired this machine is the one, whoever types the command -- but root has to say
+# so before it asks about another user's worker that is no service of this machine
+as_root status >"$work/alone.out" 2>&1
+check "root alone takes no other user's worker for its own" "1 1" "$? $(grep -c "add  --user $me " "$work/alone.out")"
+check "... and means it when it says so" 1 "$(as_root status --user "$me" 2>&1 | grep -c '^worker "service-worker"')"
 as_root service install >"$work/root.out" 2>&1
 check "root installs the service for the user who paired the machine" 0 $?
 check "... to run as that user" "User=$me" "$(runs_as)"
 as_root leave --purge >"$work/leave0.out" 2>&1
 check "root's leave ends that worker, service and all" 0 $?
-check "... and nothing of it is left" "no no" "$([ -n "$(runs_as)" ] && echo yes || echo no) $([ -e "$own/worker/worker.json" ] && echo yes || echo no)"
+check "... and nothing of it is left" "no no" "$([ -n "$(runs_as)" ] && echo yes || echo no) $([ -e "$own/worker/worker.json" ] || [ -e "$own/worker/ws" ] && echo yes || echo no)"
 "$bb" unpair service-worker >/dev/null
 
 # one command as root: paired, a service, and the jobs run as a user of their own
 new_code
 as_root join "127.0.0.1:$port" "$code" --name root-worker --cpu 2 --priority normal >"$work/rjoin.out" 2>&1
 check "bb-worker join as root" 0 $?
-wait "$pair_pid" 2>/dev/null
+paired
 check "... installs the service for a user made for the jobs" "User=$account" "$(runs_as)"
 check "... says so" 1 "$(grep -c "Jobs run as $account, a user made for them" "$work/rjoin.out")"
 check "... and that the terminal can be closed" 1 "$(grep -c "it can be closed" "$work/rjoin.out")"
@@ -205,8 +214,13 @@ as_root config --cpu 1 >"$work/rconfig.out" 2>&1
 check "bb-worker config as root" 0 $?
 check "... changes what that worker lends" 1 "$(as_root config | grep -c "processors *1 of ")"
 check "... and leaves the file that user's" "$account" "$(owner)"
-check "any other user is told whose the worker is" 1 "$("$bin/bb-worker" status 2>&1 | grep -c "runs as $account: run this command with sudo")"
+check "any other user is told whose the worker is" 1 "$("$bin/bb-worker" status 2>&1 | grep -c "runs as $account: ask about it with sudo")"
 check "bb on a machine that lends says where it belongs" 1 "$(BB_CONFIG="$work/none" "$bb" workers 2>&1 | grep -c "it is not the main machine")"
+
+as_root leave --purge --user "$me" >"$work/whose.out" 2>&1
+check "leave for another user than the service's ends nothing" "1 User=$account $account" "$? $(runs_as) $(owner)"
+as_root leave --user no-such-user >>"$work/whose.out" 2>&1
+check "... nor for one who is not there" "1 User=$account $account" "$? $(runs_as) $(owner)"
 
 # the line once more with a new code: a good pairing stays, one that was removed on the main
 # machine is made anew, with what the machine was set to lend
@@ -215,9 +229,21 @@ as_root join "127.0.0.1:$port" "$code" >"$work/rtwice.out" 2>&1
 check "join on a machine that is paired changes nothing" 1 $?
 check "... and says with whom, on lines of their own" 1 "$(grep -c '^bb-worker: this machine is paired already, with "service-main" as "root-worker"' "$work/rtwice.out")"
 "$bb" unpair root-worker >/dev/null
+# (Ctrl+C or a lost connection while it waits for the main machine, which is not there: what
+# root started as that user must not go on and pair with nobody there to start the service)
+kill -9 "$pair_pid" 2>/dev/null
+wait "$pair_pid" 2>/dev/null
+as_root join "127.0.0.1:$port" "$code" >"$work/rcut.out" 2>&1 &
+joining() { pgrep -u "$account" -f 'bb-worker joi[n]'; }
+ended() { joining >/dev/null || echo yes; }
+waits() { joining >/dev/null && grep "waiting for the main machine" "$work/rcut.out"; }
+check "join as root waits for the main machine" 1 "$(wait_for 30 waits | grep -c .)"
+sudo pkill -9 -u root -x bb-worker
+check "... and ends with root's command" yes "$(wait_for 10 ended)"
+new_code
 as_root join "127.0.0.1:$port" "$code" >"$work/ragain.out" 2>&1
 check "join on a machine the main machine removed pairs it anew" 0 $?
-wait "$pair_pid" 2>/dev/null
+paired
 check "... under its name" 1 "$("$bb" workers --json | grep -c '"name": "root-worker"')"
 check "... with what it was set to lend" 1 "$(as_root config | grep -c "processors *1 of ")"
 wait_for 40 online >/dev/null
@@ -226,17 +252,23 @@ as_root leave --purge >"$work/leave.out" 2>&1
 check "bb-worker leave --purge as root" 0 $?
 check "... removes the service" "" "$(runs_as)"
 check "... and the pairing" no "$(sudo test -e "$theirs/worker.json" && echo yes || echo no)"
+check "... and the projects' files" no "$(sudo test -e "$theirs/ws" && echo yes || echo no)"
 check "... and says how the user goes" 1 "$(grep -c "userdel -r $account" "$work/leave.out")"
 "$bb" unpair root-worker >/dev/null
 
 # a machine that was paired as root before (0.1.14 and older left it at that): the pairing
 # goes to the user the jobs run as.  And what it lends of a disk is a share of that disk,
-# also where its folder is yet to be made.
+# also where its folder is yet to be made.  It keeps projects in a second place, too, where
+# only root may write.
 sudo rm -rf "$system/worker"
+drive="$open/drive"
+sudo mkdir -p "$drive"
+on_drive() { sudo find "$drive" -mindepth 2 -maxdepth 2 -printf '%u
+'; }
 new_code
-as_root join "127.0.0.1:$port" "$code" --name old-worker --disk 10% --no-run >"$work/old.out" 2>&1
+as_root join "127.0.0.1:$port" "$code" --name old-worker --disk 10% --store "$drive=1G" --no-run >"$work/old.out" 2>&1
 check "join --no-run as root only pairs" "0 yes" "$? $(sudo test -e "$system/worker/worker.json" && echo yes)"
-wait "$pair_pid" 2>/dev/null
+paired
 check "a share of the disk is one of the disk the folder will be on" 0 "$(grep -c "disk  *256 MiB" "$work/old.out")"
 sudo mkdir -p /root/bb-service-test && sudo cp "$bin/bb-worker" /root/bb-service-test/ && sudo chmod 700 /root/bb-service-test
 sudo env -u SUDO_USER /root/bb-service-test/bb-worker service install >"$work/closed.out" 2>&1
@@ -246,11 +278,25 @@ check "... and the pairing is where it was" yes "$(sudo test -e "$system/worker/
 as_root service install >"$work/takes.out" 2>&1
 check "service install takes a pairing over that was made as root" 0 $?
 check "... for the user the jobs run as" "User=$account $account" "$(runs_as) $(owner)"
+check "... with a folder of its own in the other place" "$account" "$(on_drive)"
 check "... and leaves none with root" no "$(sudo test -e "$system/worker/worker.json" && echo yes || echo no)"
 wait_for 40 online >/dev/null || die "the worker that was taken over did not come online" "$work/takes.out"
 check "... whose jobs run" "$account" "$(cd "$work/proj" && says 'id -un')"
-as_root leave --purge >/dev/null 2>&1
-check "... until it leaves" "" "$(runs_as)"
+as_root leave --purge >"$work/leave2.out" 2>&1
+check "... until it leaves" "0 " "$? $(runs_as)"
+check "... with nothing left in either place" "no " "$(sudo test -e "$theirs/worker.json" && echo yes || echo no) $(on_drive)"
+"$bb" unpair old-worker >/dev/null
+
+# the same line typed with sudo: the jobs run as who typed it
+new_code
+sudo "$open/bb-worker" join "127.0.0.1:$port" "$code" --name sudo-worker >"$work/sjoin.out" 2>&1
+check "bb-worker join with sudo" 0 $?
+paired
+check "... installs the service for the one who called sudo" "User=$me $me" "$(runs_as) $(stat -c %U "$own/worker/worker.json" 2>/dev/null)"
+wait_for 40 online >/dev/null || die "the worker paired with sudo did not come online" "$work/sjoin.out"
+check "... whose jobs run as that user" "$me" "$(cd "$work/proj" && says 'id -un')"
+sudo "$open/bb-worker" leave --purge >"$work/leave3.out" 2>&1
+check "... and it leaves the same way" "0 " "$? $(runs_as)"
 sudo "$bin/bb-relay" service uninstall >/dev/null
 check "bb-relay service uninstall" 0 $?
 rm -rf "$own"
@@ -303,7 +349,7 @@ check "... and starts its relay again, too" yes "$([ "$(entered)" != "$was" ] &&
 echo
 if [ "$fails" = 0 ]; then echo "all service checks passed"; else
     echo "$fails service check(s) failed"
-    for f in install.out again.out join.out noroot.out worker.out wagain.out root.out leave0.out rjoin.out rconfig.out rtwice.out ragain.out leave.out old.out closed.out takes.out fresh.out line.out plain.out; do
+    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out takes.out leave2.out sjoin.out leave3.out fresh.out line.out plain.out; do
         echo "--- $f"
         cat "$work/$f" 2>/dev/null
     done

@@ -86,7 +86,7 @@ who set the machine up:
 | | Runs as | Data folder |
 | --- | --- | --- |
 | Relay, Linux | the owner of its data folder: a relay first started by hand keeps running as that user; a new one runs as root | the folder that holds a relay already (the caller's, found through `SUDO_USER`, or the system's), else `/var/lib/buildbalancer/relay` |
-| Worker, Linux | the person who installs it (the one behind `sudo`, or `--user NAME`); root alone: the user who paired the machine, else the user `buildbalancer`, made for the jobs; as root only with `--as-root` | that user's `~/.local/share/buildbalancer/worker`, where `bb-worker join` puts the pairing |
+| Worker, Linux | the person who installs it (the one behind `sudo`, or `--user NAME`); root alone: the user `buildbalancer`, made for the jobs, or the one user who paired the machine where root did not; as root only with `--as-root` | that user's `~/.local/share/buildbalancer/worker`, where `bb-worker join` puts the pairing |
 | Windows | LocalSystem | the folder of the user who installs |
 | macOS | root | `/Library/Application Support/BuildBalancer` |
 
@@ -115,6 +115,12 @@ there, without running the jobs as root:
   copies in it; the next job brings them again.
 - Root's `status`, `config`, `clean`, `leave` and the like are about the worker that is the
   service, and run as its user (`settle::as_keeper`), so the worker can read what they write.
+  A command started this way ends with root's: its standard input is a pipe from there, and
+  `join` stops pairing when that closes (Ctrl+C, a lost connection).
+- What lies in another user's home is that user's word. Root alone never pairs, changes or
+  ends such a worker unless it is the service here, or named with `--user`.
+- On a drive where only root may write, root makes the worker's folder and gives it to that
+  user -- for the drives root named, and for those of a pairing it hands over.
 
 A program in a folder that is closed to the service's user is refused with the command that
 puts it elsewhere; systemd would only say so in its log. `join` on a machine that is paired

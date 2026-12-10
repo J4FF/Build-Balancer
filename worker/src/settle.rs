@@ -7,14 +7,18 @@
 // one command is enough, and it says what it did instead of asking root to know all this:
 //
 //   bb-worker join RELAY CODE     as root: pairs, and installs the service right away
-//   bb-worker service install     as root: for the user who paired this machine; a pairing
-//                                 that was made as root goes to the user the jobs run as
+//   bb-worker service install     as root: a pairing that root made goes to the user the jobs
+//                                 run as; one that another user made stays that user's
 //   bb-worker status, config ...  as root: about the worker that is the service here, done as
 //                                 its user (keeper, as_keeper)
+//
+// What another user keeps in their home is that user's word, not root's: root alone (nobody
+// behind sudo, no --user) never pairs or ends another user's worker because a file says so.
 //
 // Windows and macOS: the service runs as the system's account (LocalSystem, root), on the
 // data folder of who installs it, as before.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -45,14 +49,14 @@ fn own_exe() -> String {
 }
 
 /// whether root works on this Linux machine
-fn root() -> bool {
+pub fn root() -> bool {
     cfg!(target_os = "linux") && plat::process::elevated()
 }
 
 /// The command that installs the service, as whoever reads it can run it -- by its full path:
 /// sudo has a PATH of its own, without ~/.local/bin.  A user made for the jobs may not use
 /// sudo, and has no password to give it.
-pub fn install_command() -> String {
+fn install_command() -> String {
     if cfg!(windows) {
         return String::from("bb-worker service install   (in a terminal run as administrator)");
     }
@@ -66,36 +70,71 @@ pub fn install_command() -> String {
     }
 }
 
-// ---------------------------------------------------------------- root's commands
-
-/// The worker root's command is about, where that is another user's: the service here, or the
-/// pairing of the user a service would run as (who called sudo, the one user who paired this
-/// machine) -- that user and the data folder.  None: the command is about the folder it names,
-/// or about root's own.
-pub fn keeper(cli: &Cli, command: &str) -> Option<(User, String)> {
-    if !root() || cli.value("--data").is_some() || cli.flag("--as-root") {
-        return None;
+/// how this machine comes to lend whenever it runs, for the end of a command's text
+pub fn lend_always() -> String {
+    if cfg!(target_os = "linux") && !svc::systemd() {
+        return String::from("This system does not run systemd, so there is no service to install.  To lend whenever the\nmachine runs, let its own start-up scripts start  bb-worker run");
     }
-    if let Some(unit) = svc::unit(SERVICE) {
-        return svc::user_named(&unit.user).filter(|u| u.uid != 0 && !unit.data.is_empty()).map(|u| (u, unit.data));
-    }
-    // `join` goes on to install the service, so it pairs whom that will run as -- also where
-    // root has a pairing, too.  (Without systemd it lends in the terminal, as who typed it.)
-    if if command == "join" { !svc::systemd() } else { config::load(config::system_dir()).is_some() } {
-        return None;
-    }
-    let named = cli.value("--user").map_or_else(svc::sudo_user, svc::user_named);
-    let user = match named {
-        Some(u) => u,
-        None => <[User; 1]>::try_from(paired_users()).ok()?.into_iter().next()?,
-    };
-    let data = svc::user_data_dir(&user, "worker");
-    (user.uid != 0 && config::load(&data).is_some()).then_some((user, data))
+    format!("To lend whenever the machine runs:\n\n    {}", install_command())
 }
 
-/// the users who paired this machine (root reads their folders)
+// ---------------------------------------------------------------- root's commands
+
+fn known_user(name: &str) -> Result<User, String> {
+    svc::user_named(name).ok_or_else(|| format!("this machine has no user \"{}\"", name))
+}
+
+/// the users who say they paired this machine (root reads their folders)
 fn paired_users() -> Vec<User> {
     svc::users().into_iter().filter(|u| u.uid != 0 && config::load(&svc::user_data_dir(u, "worker")).is_some()).collect()
+}
+
+/// The worker root's command is about, where that is another user's: the service here; else
+/// the worker of the user named with --user, who called sudo, or of the account made for
+/// jobs -> that user and the data folder.  None: the command is about the folder it names, or
+/// about root's own.  Err: it would be about another worker than its words say.
+pub fn keeper(cli: &Cli, command: &str) -> Result<Option<(User, String)>, String> {
+    if !root() || cli.value("--data").is_some() || cli.flag("--as-root") {
+        return Ok(None);
+    }
+    let named = cli.value("--user").map(known_user).transpose()?;
+    if let Some(unit) = svc::unit(SERVICE) {
+        let Some(user) = svc::user_named(&unit.user).filter(|u| u.uid != 0 && !unit.data.is_empty()) else { return Ok(None) };
+        return match named {
+            Some(n) if n.uid != user.uid => Err(format!("the worker that is the service of this machine is {}'s, not {}'s: nothing was done.  Leave --user away to mean that one; `bb-worker leave` ends it", user.name, n.name)),
+            _ => Ok(Some((user, unit.data))),
+        };
+    }
+    // (without systemd `join` lends in the terminal, as who typed it)
+    if command == "join" && !svc::systemd() {
+        return Ok(None);
+    }
+    let roots = config::load(config::system_dir()).is_some();
+    // `join` goes on to install the service, so it pairs whom that will run as, also where
+    // root has a pairing as well; the other commands are about root's own then
+    if command != "join" && roots && named.is_none() {
+        return Ok(None);
+    }
+    let alone = named.is_none() && svc::sudo_user().is_none();
+    let user = named.clone().or_else(svc::sudo_user).or_else(|| svc::user_named(svc::ACCOUNT)).filter(|u| u.uid != 0);
+    if let Some(u) = user {
+        let data = svc::user_data_dir(&u, "worker");
+        if config::load(&data).is_some() {
+            return Ok(Some((u, data)));
+        }
+    }
+    if matches!(command, "status" | "config" | "clean" | "leave") {
+        if let Some(n) = named.filter(|n| n.uid != 0) {
+            return Err(format!("{} has not paired this machine (there is no pairing in {})", n.name, svc::user_data_dir(&n, "worker")));
+        }
+        if alone
+            && !roots
+            && let Some(u) = paired_users().first()
+        {
+            return Err(format!("root has not paired this machine, but {} has: add  --user {}  to mean that worker", u.name, u.name));
+        }
+    }
+    Ok(None)
 }
 
 /// Do root's command as the user whose worker it is about: what is written there stays that
@@ -110,9 +149,10 @@ pub fn as_keeper(cli: &Cli, command: &str, args: &[String], user: &User, data: &
         // see it by itself), or there is one from now on.
         "join" if !cli.flag("--no-run") => {
             all.push("--service");
-            let code = svc::run_as(user, &exe, &all, &[])?;
+            let code = svc::run_as(user, &exe, &all, None)?;
             if code == 0 {
-                out(&format!("{}\n", if svc::installed(SERVICE) { restart().map(|_| service_goes_on())? } else { install(cli, data)? }));
+                give_named_drives(cli, user, data);
+                out(&format!("{}\n", if svc::installed(SERVICE) { restart().map(|_| goes_on())? } else { install(cli, data)? }));
             }
             Ok(code)
         }
@@ -122,18 +162,38 @@ pub fn as_keeper(cli: &Cli, command: &str, args: &[String], user: &User, data: &
                 svc::uninstall(SERVICE)?;
                 out(&format!("The service {} is removed.\n", SERVICE));
             }
-            let code = svc::run_as(user, &exe, &all, &[])?;
+            let code = svc::run_as(user, &exe, &all, None)?;
             if code == 0 && user.name == svc::ACCOUNT {
                 out(&format!("The user {} the jobs ran as is still there, with what they left in {}:  userdel -r {}  removes both.\n", user.name, user.home, user.name));
             }
             Ok(code)
         }
-        _ => svc::run_as(user, &exe, &all, &[]),
+        _ => {
+            let code = svc::run_as(user, &exe, &all, None)?;
+            if code == 0 {
+                give_named_drives(cli, user, data);
+            }
+            Ok(code)
+        }
     }
 }
 
+/// `join --service`, as as_keeper starts it: root's own command watches over it, and pairs
+/// nothing any more when that one is gone (Ctrl+C, the ssh connection lost) -- nobody would
+/// start the service with the new pairing.  It holds the other end of this program's input.
+pub fn end_with_root() {
+    let _ = plat::thread_spawn(
+        0,
+        Box::new(|| {
+            let mut buf = [0u8; 64];
+            while plat::read_stdin(&mut buf).is_ok_and(|n| n > 0) {}
+            plat::exit(130);
+        }),
+    );
+}
+
 /// after restart(), with a new pairing
-pub fn service_goes_on() -> String {
+pub fn goes_on() -> String {
     format!("The service {} works with this pairing now: this machine lends its power, also without this terminal.", SERVICE)
 }
 
@@ -143,6 +203,34 @@ pub fn restart() -> Result<(), String> {
         svc::stop(SERVICE)?;
     }
     svc::start(SERVICE)
+}
+
+/// The drives root named on this command line (--store DRIVE=SIZE): the worker's user may not
+/// be allowed to make a folder there.  Only those -- what else that user's settings name is
+/// not root's word.
+fn give_named_drives(cli: &Cli, user: &User, data: &str) {
+    let named = cli.opts.iter().filter(|(n, _)| n == "--store").filter_map(|(_, v)| v.rsplit_once('=')).map(|(path, _)| config::clean_path(path));
+    let Some(c) = config::load(data) else { return };
+    for path in named {
+        if c.stores.iter().any(|s| s.disk > 0 && config::same_path(&s.path, &path)) {
+            give_drive(user, &path, &c.id);
+        }
+    }
+}
+
+/// Make a worker's folder on a drive and give it to the user it works as.  The folder above
+/// it, which all workers share on a drive, goes with it when it is made here: the last worker
+/// to leave removes it.
+fn give_drive(user: &User, path: &str, worker_id: &str) {
+    let (shared, own) = (plat::fs::join(path, "BuildBalancer"), config::store_root(path, worker_id));
+    let made = plat::fs::lstat(&shared).is_none();
+    let owner = format!("{}:", user.name);
+    let give = |p: &str| matches!(bb_exec::tools::run_brief("chown", &["-h", &owner, p], 10_000), Some((0, _)));
+    // (a link in that place would have root make and give away a folder somewhere else)
+    let ok = !plat::fs::lstat(&shared).is_some_and(|m| m.is_symlink()) && plat::mkdir(&own) && give(&own) && (!made || give(&shared));
+    if !ok {
+        out(&format!("Note: {} could not be made for {}: no project is kept there until that user can write to it\n", own, user.name));
+    }
 }
 
 // ---------------------------------------------------------------- installing
@@ -159,9 +247,9 @@ struct Place {
 }
 
 /// Who the service runs as.  Linux: the one named with --user, or who called sudo.  Root
-/// itself names nobody: then the user who paired this machine, or -- when root paired it --
-/// the account made for jobs.  As root only with --as-root.  Windows and macOS: the system's
-/// service account (LocalSystem, root), as JFLib installs it.
+/// itself names nobody: then the account made for jobs, with the pairing root made -- or,
+/// when root made none, the user who did.  As root only with --as-root.  Windows and macOS:
+/// the system's service account (LocalSystem, root), as JFLib installs it.
 fn place(cli: &Cli, dir: &str) -> Result<Place, String> {
     if !cfg!(target_os = "linux") || cli.flag("--as-root") {
         config::load(dir).ok_or_else(|| engine::not_paired(dir))?;
@@ -173,7 +261,7 @@ fn place(cli: &Cli, dir: &str) -> Result<Place, String> {
     let system = config::system_dir();
     let roots = config::load(system).is_some();
     let named = match cli.value("--user") {
-        Some(name) => Some(svc::user_named(name).ok_or_else(|| format!("this machine has no user \"{}\" (without --user the jobs get one made for them)", name))?),
+        Some(name) => Some(known_user(name)?),
         None => svc::sudo_user(),
     };
     if let Some(u) = named.as_ref().filter(|u| u.uid == 0) {
@@ -190,13 +278,19 @@ fn place(cli: &Cli, dir: &str) -> Result<Place, String> {
         Some(u) => (u, false),
         None => {
             let mut paired = paired_users();
-            match paired.len() {
-                1 => (paired.remove(0), false),
-                0 if roots => svc::account()?,
-                0 => return Err(engine::not_paired(dir)),
-                _ => {
-                    let names: Vec<&str> = paired.iter().map(|u| u.name.as_str()).collect();
-                    return Err(format!("more than one user paired this machine ({}): say whose worker it is with --user NAME", names.join(", ")));
+            if roots || paired.iter().any(|u| u.name == svc::ACCOUNT) {
+                if svc::user_named(svc::ACCOUNT).is_none() {
+                    out(&format!("Making the user {} for the jobs ...\n", svc::ACCOUNT));
+                }
+                svc::account()?
+            } else {
+                match paired.len() {
+                    0 => return Err(engine::not_paired(dir)),
+                    1 => (paired.remove(0), false),
+                    _ => {
+                        let names: Vec<&str> = paired.iter().map(|u| u.name.as_str()).collect();
+                        return Err(format!("more than one user paired this machine ({}): say whose worker it is with --user NAME", names.join(", ")));
+                    }
                 }
             }
         }
@@ -207,7 +301,7 @@ fn place(cli: &Cli, dir: &str) -> Result<Place, String> {
         return Ok(Place { dir: own, user: Some(user), made, taken: false });
     }
     if !roots {
-        return Err(format!("{} has no pairing (in {}).  Run `bb pair` on the main machine, then here, as root:\n\n    {} join RELAY CODE --user {}", user.name, own, own_exe(), user.name));
+        return Err(format!("{} has not paired this machine (there is no pairing in {}).  Run `bb pair` on the main machine, then here, as root:\n\n    {} join RELAY CODE --user {}", user.name, own, own_exe(), user.name));
     }
     hand_over(system, &user, &own)?;
     Ok(Place { dir: own, user: Some(user), made, taken: true })
@@ -232,24 +326,32 @@ fn hand_over(from: &str, user: &User, to: &str) -> Result<(), String> {
         return Err(String::from("a worker lends here as root right now, in another terminal (`bb-worker run` or `join`): end it there with Ctrl+C, then run this again"));
     };
     let config = config::load(from).ok_or_else(|| engine::not_paired(from))?;
-    let drives: Vec<String> = config.stores.iter().filter(|s| s.disk > 0 && config::store_there(s)).map(|s| config::store_root(&s.path, &config.id)).collect();
+    // (what lies on a drive that is not there would stay root's, and nobody's)
+    if let Some(s) = config.stores.iter().find(|s| s.disk > 0 && !config::store_there(s)) {
+        return Err(format!("{} is not there, and this worker keeps projects on it: plug it in, or give it up with  {} config --store \"{}=off\" --data {}", s.path, own_exe(), s.path, from));
+    }
+    let (id, drives): (String, Vec<String>) = (config.id.clone(), config.stores.iter().filter(|s| s.disk > 0).map(|s| s.path.clone()).collect());
     let state = bb_core::j::load::<config::State>(&plat::fs::join(from, "state.json")).unwrap_or_default();
     let doc = bb_core::j::text(&bb_core::j::Json::to_json(&Pairing { config, state }));
     // (written by that user, not by root into a home that is not root's)
-    if svc::run_as(user, &own_exe(), &[TAKE_PAIRING, to], doc.as_bytes())? != 0 {
+    if svc::run_as(user, &own_exe(), &[TAKE_PAIRING, to], Some(doc.as_bytes()))? != 0 {
         return Err(format!("the pairing could not be given to {}: nothing was changed", user.name));
     }
     drop(lock);
-    if let Err(e) = cleanup::purge(from) {
-        out(&format!("Note: what the worker left as root is still in {}: {}\n", from, e));
-    }
-    // the folders on other drives: root's are gone with the rest, and the user may not be
-    // allowed to make new ones there
-    for d in &drives {
-        let given = plat::mkdir(d) && matches!(bb_exec::tools::run_brief("chown", &["-h", &format!("{}:", user.name), d], 10_000), Some((0, _)));
-        if !given {
-            out(&format!("Note: {} could not be given to {}: no project is kept there until it is (chown {} {})\n", d, user.name, user.name, d));
+    let purged = cleanup::purge(from);
+    // From here on the pairing is that user's alone, whatever else could not be removed: two
+    // workers with one pairing would both run its orders.
+    for f in ["worker.json", "state.json"] {
+        let p = plat::fs::join(from, f);
+        if plat::file_exists(&p) != 0 && !plat::delete(&p) {
+            return Err(format!("{} has the pairing now, but {} could not be removed: remove it by hand, then run this again", user.name, p));
         }
+    }
+    if let Err(e) = purged {
+        out(&format!("Note: some of what the worker left as root is still in {}: {}\n", from, e));
+    }
+    for d in &drives {
+        give_drive(user, d, &id);
     }
     Ok(())
 }
@@ -269,7 +371,8 @@ pub fn take_pairing(dir: &str) -> i32 {
         return 1;
     };
     // the state first: a pairing without it would start from the oldest order
-    let saved = (plat::fs::mkdir_private(dir) && bb_core::j::save(&plat::fs::join(dir, "state.json"), &p.state)).then_some(()).ok_or_else(|| format!("{} cannot be written", dir)).and_then(|_| config::save(dir, &p.config));
+    let state = plat::fs::mkdir_private(dir) && bb_core::j::save(&plat::fs::join(dir, "state.json"), &p.state);
+    let saved = if state { config::save(dir, &p.config) } else { Err(format!("{} cannot be written", dir)) };
     match saved {
         Ok(()) => 0,
         Err(e) => {
@@ -284,6 +387,10 @@ pub fn install(cli: &Cli, dir: &str) -> Result<String, String> {
     let exe = plat::current_exe().ok_or("the program's own path is unknown")?;
     if svc::installed(SERVICE) {
         return again(&exe);
+    }
+    // (before anything is made or handed over for a service that cannot be)
+    if cfg!(target_os = "linux") && !svc::systemd() {
+        return Err(lend_always());
     }
     let Place { dir, user, made, taken } = place(cli, dir)?;
     let path = user.as_ref().map(svc::login_path);

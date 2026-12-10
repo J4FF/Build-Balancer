@@ -120,6 +120,8 @@ fn first_of(paths: &[&'static str]) -> Option<&'static str> {
 /// The user ACCOUNT, made when it is not there yet: a system account with a home of its own
 /// (the pairing, the projects, the tools jobs install) and a shell for the jobs, without a
 /// password -- nobody logs in to it, and it may nothing but what every user may.
+/// (useradd gets ten minutes: it copies /etc/skel, and where an image keeps whole toolchains
+/// there, that takes a while.  Cut off, it would leave half a home behind.)
 /// -> the user, and whether it was made now
 pub fn account() -> Result<(User, bool), String> {
     if let Some(u) = user_named(ACCOUNT) {
@@ -131,7 +133,7 @@ pub fn account() -> Result<(User, bool), String> {
         return Err(format!("this system has no useradd: {}", by_hand));
     };
     let shell = first_of(&["/bin/bash", "/usr/bin/bash"]).unwrap_or("/bin/sh");
-    match crate::tools::run_brief(useradd, &["--system", "--user-group", "--create-home", "--shell", shell, "--comment", "Build Balancer jobs", ACCOUNT], 30_000) {
+    match crate::tools::run_brief(useradd, &["--system", "--user-group", "--create-home", "--shell", shell, "--comment", "Build Balancer jobs", ACCOUNT], 600_000) {
         Some((0, _)) => user_named(ACCOUNT).map(|u| (u, true)).ok_or_else(|| format!("useradd made no user {}: {}", ACCOUNT, by_hand)),
         Some((_, out)) => Err(format!("the user {} could not be made ({}): {}", ACCOUNT, out.trim(), by_hand)),
         None => Err(format!("useradd gave no answer: {}", by_hand)),
@@ -151,8 +153,11 @@ pub fn can_run(u: &User, exe: &str) -> bool {
 
 /// Root does something as another user: what is written then belongs to that user, and a link
 /// that user put in the way leads to nothing the user could not write to anyway.  What the
-/// program prints is printed here.  -> its exit code
-pub fn run_as(u: &User, exe: &str, args: &[&str], input: &[u8]) -> Result<i32, String> {
+/// program prints is printed here.  `input` is what it reads, up to its end; without one, its
+/// standard input stays open and empty for as long as this program lives -- it ends when root
+/// is gone (Ctrl+C reaches only this program), which the other one can wait for.
+/// -> its exit code
+pub fn run_as(u: &User, exe: &str, args: &[&str], input: Option<&[u8]>) -> Result<i32, String> {
     let tool = runuser()?;
     let mut all: Vec<&str> = alloc::vec!["-u", &u.name, "--", exe];
     all.extend_from_slice(args);
@@ -167,7 +172,7 @@ pub fn run_as(u: &User, exe: &str, args: &[&str], input: &[u8]) -> Result<i32, S
         ("XDG_RUNTIME_DIR", None),
     ];
     let mut child = plat::process::Command { program: tool, args: &all, cwd: None, env: &env }.spawn().map_err(|e| format!("{} could not be started (system error {})", tool, e))?;
-    let (mut left, mut buf, mut ended) = (input, [0u8; 16 * 1024], None);
+    let (mut left, mut buf, mut ended) = (input.unwrap_or(&[]), [0u8; 16 * 1024], None);
     loop {
         let mut any = false;
         while !left.is_empty() {
@@ -181,7 +186,7 @@ pub fn run_as(u: &User, exe: &str, args: &[&str], input: &[u8]) -> Result<i32, S
                 Err(_) => left = &[],
             }
         }
-        if left.is_empty() {
+        if input.is_some() && left.is_empty() {
             child.close_stdin();
         }
         while let Ok(Some(n)) = child.read_stdout(&mut buf)

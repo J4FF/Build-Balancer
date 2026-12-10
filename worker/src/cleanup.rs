@@ -195,7 +195,7 @@ pub fn give_up(dir: &str, c: &config::Config, remove: RemoveIn) -> bool {
             // (a job that runs in it keeps it until it ends; the next call goes on)
             let _ = remove(&root, &w.project_id, &w.slot);
         }
-        if config::workspaces_in(&root).is_empty() && remove_tree(&root) {
+        if config::workspaces_in(&root).is_empty() && remove_root(&root) {
             plat::log_info("cleanup", &format!("{} is used no more: this worker's folder on it is removed", s.path));
             // (the folder all workers share on a drive goes with the last of them: only when empty)
             plat::delete(&plat::fs::join(&s.path, "BuildBalancer"));
@@ -206,11 +206,22 @@ pub fn give_up(dir: &str, c: &config::Config, remove: RemoveIn) -> bool {
     clear
 }
 
+/// Remove a worker's folder on a drive -> whether nothing of it is left there.  Where the
+/// folder around it is another user's (root made it), the emptied folder itself stays: that is
+/// no reason to keep a pairing or a drive that was given up.
+fn remove_root(root: &str) -> bool {
+    remove_tree(root) || holds_nothing(root)
+}
+
+fn holds_nothing(root: &str) -> bool {
+    plat::file_exists(root) == 0 || plat::fs::read_dir(root).is_some_and(|e| e.is_empty())
+}
+
 /// Forget the drives that were given up and hold nothing of this worker any more.  One that
 /// is not there keeps its entry: what lies on it goes when it is plugged in again.
 pub fn forget_given_up(c: &mut config::Config) {
     let id = c.id.clone();
-    c.stores.retain(|s| s.disk > 0 || !config::store_there(s) || plat::file_exists(&config::store_root(&s.path, &id)) != 0);
+    c.stores.retain(|s| s.disk > 0 || !config::store_there(s) || !holds_nothing(&config::store_root(&s.path, &id)));
 }
 
 /// leave a request for the worker that runs on this data folder -> the request's file
@@ -251,7 +262,7 @@ pub fn purge(dir: &str) -> Result<(), String> {
     if let Some(c) = &c {
         for s in c.stores.iter().filter(|s| config::store_there(s)) {
             let root = config::store_root(&s.path, &c.id);
-            if remove_tree(&root) {
+            if remove_root(&root) {
                 plat::delete(&plat::fs::join(&s.path, "BuildBalancer"));
             } else {
                 left.push(root);

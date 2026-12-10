@@ -133,6 +133,7 @@ pub fn join(cli: &Cli, dir: &str) -> Result<Config, String> {
         return Err(String::from("bb-worker join RELAY CODE -- both come from `bb pair` on the main machine"));
     };
     let old = config::load(dir);
+    let before = old.as_ref().map(|c| c.id.clone()).unwrap_or_default();
     let mut cfg = match old {
         // The main machine removed this one: the pairing is good for nothing any more, and who
         // comes with a new code wants a new one.  What the machine lends stays as it was set.
@@ -142,15 +143,24 @@ pub fn join(cli: &Cli, dir: &str) -> Result<Config, String> {
         }
         Some(old) if !cli.flag("--force") => {
             return Err(format!(
-                "this machine is paired already, with \"{}\" as \"{}\": nothing was changed, and the code was not used.\nTo go on with that pairing:  {}\nTo pair it anew, run the same line with --force at its end (and remove \"{}\" on the main machine).",
+                "this machine is paired already, with \"{}\" as \"{}\": nothing was changed, and the code was not used.\n{}\nTo pair it anew, run the same line with --force at its end (and remove \"{}\" on the main machine).",
                 old.main_name,
                 old.name,
-                if crate::engine::lends(dir) { String::from("there is nothing to do, it lends right now") } else { crate::settle::install_command() },
+                if crate::engine::lends(dir) { String::from("It lends right now: there is nothing to do.") } else { crate::settle::lend_always() },
                 old.name
             ));
         }
         _ => fresh_config(dir),
     };
     config::apply_options(&mut cfg, cli, dir)?;
-    pair(dir, addr, code, cfg, &mut |m| bb_core::util::out(&format!("{}\n", m)))
+    let cfg = pair(dir, addr, code, cfg, &mut |m| bb_core::util::out(&format!("{}\n", m)))?;
+    // What it keeps on other drives lies under its name of before: it goes along, like what is
+    // in the data folder -- nobody would find it there again, or remove it.
+    for s in cfg.stores.iter().filter(|s| config::store_there(s)) {
+        let (from, to) = (config::store_root(&s.path, &before), config::store_root(&s.path, &cfg.id));
+        if !before.is_empty() && before != cfg.id && plat::file_exists(&from) == 2 && !plat::rename(&from, &to) {
+            bb_core::util::out(&format!("Note: {} is of the pairing before and is used no more: remove it by hand\n", from));
+        }
+    }
+    Ok(cfg)
 }

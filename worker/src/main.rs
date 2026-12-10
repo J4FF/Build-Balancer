@@ -121,15 +121,21 @@ fn run() -> i32 {
     let command = cli.pos.first().map(String::as_str).unwrap_or("");
     // root asks about the worker of this machine, which is another user's
     if matches!(command, "join" | "config" | "status" | "drives" | "top" | "tools" | "clean" | "leave")
-        && let Some((user, data)) = settle::keeper(&cli, command)
+        && let Some(code) = settle::keeper(&cli, command).and_then(|k| k.map(|(user, data)| settle::as_keeper(&cli, command, &rest, &user, &data)).transpose()).unwrap_or_else(|e| Some(fail(&e)))
     {
-        return settle::as_keeper(&cli, command, &rest, &user, &data).unwrap_or_else(|e| fail(&e));
+        return code;
     }
     match command {
-        "join" => match join::join(&cli, &dir) {
-            Ok(c) => joined(&cli, &dir, &c),
-            Err(e) => fail(&e),
-        },
+        "join" => {
+            // (started by root's command, settle::as_keeper)
+            if cli.flag("--service") {
+                settle::end_with_root();
+            }
+            match join::join(&cli, &dir) {
+                Ok(c) => joined(&cli, &dir, &c),
+                Err(e) => fail(&e),
+            }
+        }
         // A service that is to start again ends with an error: its manager starts it anew.
         // Windows does that only for a service whose program ends without having said that
         // it stopped -- so there it ends right here, with nothing said.
@@ -177,27 +183,33 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
     if cli.flag("--service") {
         return 0;
     }
-    let root = !cfg!(windows) && plat::process::elevated();
-    if svc::installed(SERVICE) {
-        if !root {
+    let (root, unit) = (!cfg!(windows) && plat::process::elevated(), svc::unit(SERVICE));
+    // (Linux: a service may be about another data folder than the one that was paired now)
+    let other = unit.as_ref().is_some_and(|u| u.data != dir);
+    if svc::installed(SERVICE) && !other {
+        if !settle::root() || cli.flag("--no-run") {
             out(&format!("The service {} is installed: restart it so that it works with this pairing\n(`bb-worker service stop`, then `bb-worker service start`).\n", SERVICE));
             return 0;
         }
         return match settle::restart() {
             Ok(()) => {
-                out(&format!("{}\n", settle::service_goes_on()));
+                out(&format!("{}\n", settle::goes_on()));
                 0
             }
             Err(e) => fail(&e),
         };
     }
+    let always = match &unit {
+        Some(u) => format!("The service {} is about another worker of this machine ({}) and goes on as before.", SERVICE, u.data),
+        None => settle::lend_always(),
+    };
     if cli.flag("--no-run") {
-        out(&format!("Nothing runs yet.  Start lending whenever this machine runs:\n\n    {}\n\nor only in this terminal:  bb-worker run\n", settle::install_command()));
+        out(&format!("Nothing runs yet.  {}\n\nOnly in this terminal:  bb-worker run\n", always));
         return 0;
     }
     // Root sets up a server: the worker is to be there tomorrow, too, when this terminal is
     // long closed -- and its jobs are not to run as root.
-    if root && svc::systemd() && cli.value("--data").is_none() {
+    if root && svc::systemd() && !other && cli.value("--data").is_none() {
         return match settle::install(cli, dir) {
             Ok(m) => {
                 out(&format!("{}\n", m));
@@ -209,7 +221,7 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
     if root {
         out("Note: this pairing was made as root, so jobs of the main machine run as root here.  Pair without\nsudo (`bb-worker leave`, then `bb-worker join ...`) to run them as yourself.\n\n");
     }
-    out(&format!("This machine lends its power now, for as long as this terminal stays open: closing it (or the ssh\nconnection) ends it, and so does Ctrl+C.  To lend whenever the machine runs, end it and run\n\n    {}\n\n", settle::install_command()));
+    out(&format!("This machine lends its power now, for as long as this terminal stays open: closing it (or the ssh\nconnection) ends it, and so does Ctrl+C.  {}\n\n", always));
     // started again after an update, it is a plain `run`: the pairing is done
     let mut args = alloc::vec![String::from("run")];
     if let Some(d) = cli.value("--data") {
