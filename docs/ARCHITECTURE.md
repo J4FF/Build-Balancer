@@ -576,36 +576,39 @@ dropped fails with a message that says so, and sending the project again repairs
   reads and unpacks, another answers, and the window takes the newest frame with the picture
   of that very frame. Main machines and workers before 0.1.14 do
   not know `fluid` and go on with the tiles above.
-- **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the
-  app's `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`,
-  `get`, `mkdir`, `stop`) and a folder below the one the worker shares. Each is served on a
-  thread of its own and answered on a channel of its own,
-  `<main>/files/<worker>/<id>` (`FilesReply`): now and then how far it is, and at the end what
-  came of it; the main machine deletes the channel then. Files travel as a project's do, as a
-  tree of blobs sealed with the data key, so what the relay has already is not sent twice and
-  each chunk is checked against its id. `Config::files` says what is shared: "" a folder
-  "Build Balancer" in the downloads of the worker's user (in the data folder for a service
-  without one), a path, "all" or "no"; the status tells it (`files`), and only the machine
-  itself sets it. The shared folder is opened (it is no link itself) and everything below is
-  reached from that handle (`plat::fs::Dir`), never through a link, also when one takes a
-  folder's place while files travel; with "all" there is no out, and links are followed on the
-  way to a folder. A path from the main machine has to be a plain relative one
-  (`util::rel_ok`). `named::lay` writes: first it compares the tree with what is there, and
-  another file of the same name stops all of it. The answer then names such files and a hash
-  that stands for them as they are (`what`: their names, sizes and times); an order with that
-  `what` writes over just those, if they are still so, and one with `replace` over any. A link,
-  or a file where a folder belongs, always stops it, and so do two names of the tree that are
-  one on this machine ("a" and "A" on Windows). What was picked in several folders of the main
-  machine goes as one tree, so it is all or nothing also then. Nothing is ever removed -- a workspace is the
-  program's own and `transfer::apply` makes room in it, this folder is somebody's. Each file is
-  written beside its place and moved there when it is complete; a free name is taken by making
-  the file, which fails where something came up meanwhile. A
-  transfer begins only when the disk has room for it and 1 GiB more, with the program's other
-  transfers on their way counted (not what other programs write meanwhile). Where one ends
+- **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the app's
+  `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`, `get`,
+  `mkdir`, `stop`) and a folder below the one the worker shares. Each is served on a thread of
+  its own and answered on a channel of its own, `<main>/files/<worker>/<id>` (`FilesReply`): now
+  and then how far it is, and at the end what came of it; the main machine deletes the channel
+  then. Files travel as a project's do, as a tree of blobs sealed with the data key, so what the
+  relay has already is not sent twice and each chunk is checked against its id. `Config::files`
+  says what is shared: "" a folder "Build Balancer" in the downloads of the worker's user (in
+  the data folder for a service without one), a path, "all" or "no"; the status tells it
+  (`files`), and only the machine itself sets it. The shared folder is opened (it is no link
+  itself) and everything below is reached from that handle (`bb_sync::place`), never through a
+  link, also when one takes a folder's place while files travel (on Windows nobody can move or
+  remove a folder as long as it is open here, and one that somebody holds to do so is not
+  opened); with "all" there is no out, and links are followed on the way to a folder. A path
+  from the main machine has to be a plain relative one (`util::rel_ok`). `named::lay` writes:
+  first it compares the tree with what is there, and another file of the same name stops all of
+  it. The answer then names such files and a hash that stands for them as they are (`what`:
+  their names, sizes and times); an order with that `what` writes over just those, if they are
+  still so, and one with `replace` over any. A link, or a file where a folder belongs, always
+  stops it, and so do two names of the tree that are one in the folder they go to ("a" and "A"
+  on Windows; asked of each folder by itself). What was picked in several folders of the main
+  machine goes as one tree, so it is all or nothing also then. Nothing is ever removed -- a
+  workspace is the program's own and `transfer::apply` makes room in it, this folder is
+  somebody's. Each file is written beside its place and moved there when it is complete; to a
+  free name in one step that fails where something came up meanwhile (`renameat2`,
+  `renameatx_np`, `NtSetInformationFile`, or a hard link; only a file system that has neither
+  takes the name with an empty file first). A transfer begins only when each disk it goes to (a
+  folder below may be on another one) has room for it and 1 GiB more, with the program's other
+  transfers on their way there counted (not what other programs write meanwhile). Where one ends
   half way, the files that are complete stay, and the answer says how many. While an order is
   served, a thread with a connection of its own says every 15 s that it still is: the main
-  machine gives up after 90 s of silence. The relay keeps
-  `--store-limit` of blobs and drops the oldest, so no more than half of that goes at once.
+  machine gives up after 90 s of silence. The relay keeps `--store-limit` of blobs and drops the
+  oldest, so no more than half of that goes at once.
 - **The screen of a Linux desktop** (`bb_exec::desk`). No program has to be installed for
   the pictures or the mouse and keyboard: the worker speaks what the desktop offers itself,
   each protocol written out by hand (the programs link no C library, so neither libdbus nor
@@ -654,4 +657,6 @@ and for the screen and its mouse and keyboard (Windows: kernel32, ntdll, user32 
 Linux: system calls and `/proc`; macOS: libSystem, CoreGraphics, CoreFoundation and
 ApplicationServices) -- and `crates/bb_exec/src/desk/unix.rs`, the Linux system calls of the
 desktop's own ways (Unix sockets with descriptors passed along, `poll`, `mmap` of shared
-memory, eventfd).
+memory, eventfd) -- and `crates/bb_sync/src/place.rs`, which holds a folder and gives a new
+file its name without ever writing over one (Windows: kernel32 and ntdll; Linux: system
+calls; macOS: libSystem).

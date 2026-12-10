@@ -461,6 +461,46 @@ if [ "$win" != 1 ]; then
     rm "$work/shared"
     mv "$work/shared.real" "$work/shared"
 fi
+if [ "$win" = 1 ]; then
+    # (a junction is a link)
+    powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path '$work/shared/link' -Target '$work/outside' | Out-Null"
+    "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
+    "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1
+    check "... also not through a junction" "1 0" "$(ls "$work/shared" | grep -c '^link$') $(ls -A "$work/outside" | wc -l | tr -d ' ')"
+    powershell.exe -NoProfile -Command "(Get-Item '$work/shared/link').Delete()"
+    # (a folder can be told to take "A" and "a" for two names: what counts is the one they go
+    # to, not the one above it)
+    tells_case() { fsutil.exe file setCaseSensitiveInfo "$(cygpath -w "$1")" "$2" >/dev/null 2>&1; }
+    mkdir -p "$work/mine/two/sub" "$work/shared/apart"
+    if tells_case "$work/mine/two/sub" enable && tells_case "$work/shared/apart" enable; then
+        echo file >"$work/mine/two/sub/A"
+        mkdir "$work/mine/two/sub/a" && mkdir -p "$work/shared/apart/two/sub"
+        tells_case "$work/shared/apart/two/sub" disable
+        "$bb" files smoke-worker put "$work/mine/two" --to apart >"$work/files.out" 2>&1
+        check "names that are one in the folder they go to are refused" "1 0" "$(grep -c "are one name on this machine" "$work/files.out") $(ls -A "$work/shared/apart/two/sub" | wc -l | tr -d ' ')"
+        tells_case "$work/shared/apart/two/sub" enable
+        "$bb" files smoke-worker put "$work/mine/two" --to apart >/dev/null 2>&1
+        check "... and arrive where they are two" 2 "$(ls -A "$work/shared/apart/two/sub" | wc -l | tr -d ' ')"
+    fi
+fi
+# (another program puts files of the same names there at the same time, from the other end:
+# whoever comes first, not one of them is written over)
+mkdir -p "$work/mine/race" "$work/theirs"
+n=100
+while [ $n -lt 300 ]; do
+    echo mine >"$work/mine/race/f$n"
+    echo theirs >"$work/theirs/f$n"
+    n=$((n + 1))
+done
+"$bb" files smoke-worker put "$work/mine/race" >"$work/files.out" 2>&1 &
+put=$!
+until=$(($(date +%s) + 30))
+until [ -e "$work/shared/race/f100" ] || [ "$(date +%s)" -ge $until ]; do :; done
+(cd "$work/theirs" && mv -f $(ls -r) "$work/shared/race/") 2>/dev/null
+wait $put
+# (Windows moves none onto a file that is just being closed)
+[ -z "$(ls "$work/theirs")" ] || (cd "$work/theirs" && mv -f $(ls) "$work/shared/race/")
+check "what another program puts there meanwhile stays" "200 0" "$(cat "$work/shared/race/"f* | grep -c theirs) $(ls -A "$work/shared/race" | grep -c part)"
 # (a folder where a file is to go stays, with what is in it, whatever is asked for)
 mkdir -p "$work/shared/mine.txt"
 echo keep >"$work/shared/mine.txt/keep.txt"

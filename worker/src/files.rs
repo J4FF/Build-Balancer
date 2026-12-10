@@ -9,7 +9,7 @@
 // --files`, the switch in the app); the main machine cannot change it.  As a rule it is one
 // made for it, "Build Balancer" in the downloads: nothing else of the machine can be seen or
 // written then.  The folder is opened and everything below is reached from there
-// (plat::fs::Dir), never through a link -- also not through one that takes a folder's place
+// (bb_sync::Place), never through a link -- also not through one that takes a folder's place
 // while files travel (except where every drive is shared: a link leads nowhere there that is
 // not shared as well).  What is there already stays, unless the main machine says that it is
 // to be replaced (bb_sync::lay).  Whatever is brought or taken is noted in the worker's log.
@@ -26,8 +26,7 @@ use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, FileItem, FilesReply, TreeRef};
 use bb_core::util::{rel_ok, size_text, tick_ms};
-use bb_sync::{Lay, Pick, Replace};
-use plat::fs::Dir;
+use bb_sync::{Lay, Pick, Place, Replace};
 use plat::sync::{Condvar, Mutex};
 
 use crate::config::Config;
@@ -257,7 +256,7 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
             let items = bb_exec::sys::volumes().into_iter().map(|v| FileItem { name: String::from(v.path.trim_end_matches(['/', '\\'])), dir: true, ..FileItem::default() }).collect();
             return Ok(FilesReply { items, ..told });
         }
-        _ => anywhere(rel).and_then(|p| Dir::open(&p)).ok_or_else(gone)?,
+        _ => anywhere(rel).and_then(|p| Place::open(&p)).ok_or_else(gone)?,
     };
     match op {
         "list" => list(&dir, shared == Shared::All).map(|(items, more)| FilesReply { items, more, ..told }),
@@ -308,7 +307,7 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
 
 /// The shared folder, opened (made when it is needed first).  It is no link: one that took its
 /// place would lead to what nobody shared.  What was opened has to be what lies there.
-fn shared_folder(p: &str) -> Result<Dir, String> {
+fn shared_folder(p: &str) -> Result<Place, String> {
     if plat::fs::lstat(p).is_none() && !plat::mkdir(p) {
         return Err(format!("the shared folder {} is not there and cannot be made", p));
     }
@@ -316,7 +315,7 @@ fn shared_folder(p: &str) -> Result<Dir, String> {
     if !there.is_dir() {
         return Err(format!("the shared folder {} is a link or no folder: nothing is shared there (bb-worker config --files FOLDER names another)", p));
     }
-    Dir::open(p).filter(|d| d.lstat("").is_some_and(|m| (m.dev, m.ino) == (there.dev, there.ino))).ok_or_else(|| format!("the shared folder {} cannot be opened", p))
+    Place::open(p).filter(|d| d.lstat("").is_some_and(|m| (m.dev, m.ino) == (there.dev, there.ino))).ok_or_else(|| format!("the shared folder {} cannot be opened", p))
 }
 
 /// a path where every drive is shared: "D:/Games" on Windows, below "/" elsewhere
@@ -335,8 +334,8 @@ fn anywhere(rel: &str) -> Option<String> {
 /// Make a folder below `dir`, with those on the way to it -> its path.  Each part of the way
 /// by itself: one that is there has to be a folder, not a link out of what is shared (`links`:
 /// nothing is out of it) -- nor a file.
-fn mkdir(dir: &Dir, name: &str, links: bool) -> Result<String, String> {
-    let mut at: Option<Dir> = None;
+fn mkdir(dir: &Place, name: &str, links: bool) -> Result<String, String> {
+    let mut at: Option<Place> = None;
     for part in name.split('/') {
         let d = at.as_ref().unwrap_or(dir);
         let abs = plat::fs::join(d.path(), part);
@@ -344,7 +343,7 @@ fn mkdir(dir: &Dir, name: &str, links: bool) -> Result<String, String> {
         if there.is_none() {
             d.mkdir(part);
         }
-        let next = if links && there.is_some_and(|m| m.is_symlink()) { Dir::open(&abs) } else { d.open_dir(part) };
+        let next = if links && there.is_some_and(|m| m.is_symlink()) { Place::open(&abs) } else { d.open_dir(part) };
         at = Some(next.ok_or_else(|| if there.is_some() { format!("{} is no folder: nothing was made there", abs) } else { format!("{} cannot be made", abs) })?);
     }
     Ok(at.map_or_else(String::new, |d| String::from(d.path())))
@@ -352,7 +351,7 @@ fn mkdir(dir: &Dir, name: &str, links: bool) -> Result<String, String> {
 
 /// What is in a folder, folders first.  A link to a folder is one where `links` are followed;
 /// other links are not shown, as they are not brought either.
-fn list(dir: &Dir, links: bool) -> Result<(Vec<FileItem>, bool), String> {
+fn list(dir: &Place, links: bool) -> Result<(Vec<FileItem>, bool), String> {
     let all = dir.read_dir().ok_or_else(|| format!("{} cannot be listed (its rights?)", dir.path()))?;
     let mut items: Vec<FileItem> = Vec::new();
     let (mut bytes, mut more) = (0, false);

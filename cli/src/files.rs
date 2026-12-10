@@ -23,8 +23,7 @@ use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, FilesReply};
 use bb_core::util::{size_text, tick_ms};
-use bb_sync::{Lay, Pick};
-use plat::fs::Dir;
+use bb_sync::{Lay, Pick, Place};
 
 /// what put() and get() end with when `on` said to stop
 pub use bb_sync::STOPPED;
@@ -190,7 +189,7 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
     }
     let mut picks = Vec::new();
     for (dir, names) in from {
-        picks.push(Pick { dir: Dir::open(&dir).ok_or_else(|| format!("{} cannot be opened", dir))?, names });
+        picks.push(Pick { dir: Place::open(&dir).ok_or_else(|| format!("{} cannot be opened", dir))?, names });
     }
     let (tree, skipped) = bb_sync::gather(&picks, &ctx.data, &mut |read| on(Stage::Reading, read, 0))?;
     let most = most(ctx);
@@ -219,7 +218,7 @@ pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to:
     if !plat::mkdir(to) && plat::file_exists(to) != 2 {
         return Err(format!("{} cannot be made", to));
     }
-    let dir = Dir::open(to).ok_or_else(|| format!("{} cannot be opened", to))?;
+    let dir = Place::open(to).ok_or_else(|| format!("{} cannot be opened", to))?;
     let replace = match replace {
         Replace::Nothing => bb_sync::Replace::Nothing,
         Replace::All => bb_sync::Replace::All,

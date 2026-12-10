@@ -50,13 +50,25 @@ pub struct ScanStats {
     pub ignored: u64,
 }
 
+/// an open file, to read
+pub trait Content {
+    /// the bytes read at a place (fewer at the end of the file); None on an error
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize>;
+}
+
+impl Content for plat::File {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+        plat::File::read_at(self, off, buf)
+    }
+}
+
 /// the chunk ids of a file, read piece by piece; None: it cannot be read
 pub fn hash_file(path: &str, key: &DataKey) -> Option<(u64, Vec<[u8; 32]>)> {
     hash_open(&plat::File::open(path, plat::FO_READ)?, key, &mut |_| true)
 }
 
 /// the same of an open file, telling after each piece how far it is; false: given up (None)
-pub fn hash_open(f: &plat::File, key: &DataKey, on: &mut dyn FnMut(u64) -> bool) -> Option<(u64, Vec<[u8; 32]>)> {
+pub fn hash_open(f: &dyn Content, key: &DataKey, on: &mut dyn FnMut(u64) -> bool) -> Option<(u64, Vec<[u8; 32]>)> {
     let mut ids = Vec::new();
     let mut buf = alloc::vec![0u8; bb_core::CHUNK];
     let mut off = 0u64;
@@ -78,7 +90,7 @@ pub fn hash_open(f: &plat::File, key: &DataKey, on: &mut dyn FnMut(u64) -> bool)
 }
 
 /// fill buf from the file at off as far as the file goes -> the bytes read; None on an error
-pub fn read_chunk(f: &plat::File, off: u64, buf: &mut [u8]) -> Option<usize> {
+pub fn read_chunk(f: &dyn Content, off: u64, buf: &mut [u8]) -> Option<usize> {
     let mut got = 0;
     while got < buf.len() {
         match f.read_at(off + got as u64, &mut buf[got..])? {

@@ -13,6 +13,7 @@
 // which files it already has.  A chunk is checked against its id after decryption, so a blob
 // the relay swapped or damaged is refused.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -23,7 +24,7 @@ use bb_core::crypt::DataKey;
 use bb_core::proto::TreeRef;
 use bb_core::CHUNK;
 
-use crate::scan::read_chunk;
+use crate::scan::{read_chunk, Content};
 use crate::tree::{Entry, Known, KnownFile, Tree};
 
 #[derive(Default, Debug, Clone)]
@@ -58,11 +59,12 @@ const REQUEST: usize = CHUNK;
 /// Upload what the relay lacks of a tree.  `progress(done, total)` in bytes of content to send;
 /// it says whether to go on.
 pub fn upload(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
-    upload_with(relay, key, &mut |rel| plat::File::open(&bb_core::util::below(root, rel), plat::FO_READ), tree, progress)
+    let mut open = |rel: &str| plat::File::open(&bb_core::util::below(root, rel), plat::FO_READ).map(|f| Box::new(f) as Box<dyn Content>);
+    upload_with(relay, key, &mut open, tree, progress)
 }
 
 /// the same, with `open` for a file of the tree
-pub(crate) fn upload_with(relay: &Relay, key: &DataKey, open: &mut dyn FnMut(&str) -> Option<plat::File>, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
+pub(crate) fn upload_with(relay: &Relay, key: &DataKey, open: &mut dyn FnMut(&str) -> Option<Box<dyn Content>>, tree: &Tree, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<(TreeRef, UploadStats), String> {
     let mut stats = UploadStats::default();
     // the files' chunks the relay does not have yet
     let all: Vec<[u8; 32]> = tree.files.iter().flat_map(|f| f.chunks.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -84,7 +86,7 @@ pub(crate) fn upload_with(relay: &Relay, key: &DataKey, open: &mut dyn FnMut(&st
                 if !missing.remove(id) {
                     continue;
                 }
-                let n = read_chunk(&file, (i * CHUNK) as u64, &mut buf).ok_or_else(|| format!("{} cannot be read", f.path))?;
+                let n = read_chunk(&*file, (i * CHUNK) as u64, &mut buf).ok_or_else(|| format!("{} cannot be read", f.path))?;
                 if key.id(&buf[..n]) != *id {
                     return Err(format!("{} changed while it was being sent; run it again once the folder is quiet", f.path));
                 }
