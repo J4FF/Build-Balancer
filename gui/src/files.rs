@@ -247,6 +247,7 @@ impl Gui {
                 Some(Err(e)) => {
                     // (what is there by then stays, and is said)
                     let came = match e.written {
+                        0 if e.unsure => String::from(t("Was schon ankam, ist nicht bekannt")),
                         0 => String::new(),
                         1 => tf("Eine Datei ({}) kam noch an und bleibt", &[&size_text(e.bytes)]),
                         n => tf("{} Dateien ({}) kamen noch an und bleiben", &[&format!("{}", n), &size_text(e.bytes)]),
@@ -261,7 +262,7 @@ impl Gui {
                         self.files.failed.retain(|f| f.worker != job.worker.id);
                         self.files.failed.push(Failed { worker: job.worker.id.clone(), title: tf("„{}“ wurde nicht übertragen", &[&what]), text });
                     }
-                    let path = self.files.win.as_ref().filter(|w| e.written > 0 && job.up && w.worker.id == job.worker.id).map(|w| w.path.clone());
+                    let path = self.files.win.as_ref().filter(|w| (e.written > 0 || e.unsure) && job.up && w.worker.id == job.worker.id).map(|w| w.path.clone());
                     if let Some(p) = path {
                         self.list_files(ui, &p);
                     }

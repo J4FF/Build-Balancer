@@ -184,11 +184,12 @@ impl Worker {
         self.sched.lock().jobs_in(project_id, slot).next().is_some()
     }
 
-    /// whether only jobs hold it that have ended and tidy up there
-    pub fn ending(&self, project_id: &str, slot: &str) -> bool {
+    /// whether it can be removed in a moment: it is going already, or only jobs hold it that
+    /// have ended and tidy up there
+    fn soon(&self, project_id: &str, slot: &str) -> bool {
         let s = self.sched.lock();
         let mut jobs = s.jobs_in(project_id, slot).peekable();
-        jobs.peek().is_some() && jobs.all(|r| r.ended.load(Relaxed))
+        s.going(project_id, slot) || jobs.peek().is_none() || jobs.all(|r| r.ended.load(Relaxed))
     }
 
     /// tell the main machine soon that something changed
@@ -226,7 +227,7 @@ impl Worker {
 
     /// Remove a project's files here (`slot` "": every slot) -> the bytes freed.  Err while a
     /// job runs in it; jobs that arrive meanwhile wait until it is gone.  One that has ended
-    /// is waited for: not for the scheduler's own thread (see `ending`).
+    /// is waited for: not for the scheduler's own thread.
     pub fn remove_project(&self, project_id: &str, slot: &str) -> Result<u64, String> {
         if !self.reserve(project_id, slot, true) {
             return Err(String::from(cleanup::BUSY));
@@ -722,11 +723,17 @@ fn scheduler(w: &Arc<Worker>) {
             next_cfg = t + 3000;
             reload_config(w, &mut cfg_time);
             cleanup::take_requests(&w.dir, &mut |project, slot| {
-                // (nothing waits on this thread: the next look does it)
-                if w.ending(project, slot) {
-                    return false;
+                // (nothing waits on this thread: what cannot go right now goes at the next look)
+                if !w.reserve_removal(project, slot) {
+                    let soon = w.soon(project, slot);
+                    if !soon {
+                        plat::log_warn("worker", cleanup::BUSY);
+                    }
+                    return !soon;
                 }
-                if let Err(e) = w.remove_project(project, slot) {
+                let r = cleanup::remove_project(&w.dir, project, slot);
+                w.release_removal(project, slot);
+                if let Err(e) = r {
                     plat::log_warn("worker", &e);
                 }
                 true
@@ -1247,14 +1254,24 @@ fn order(w: &Arc<Worker>, v: &Value) {
                 plat::log_warn("worker", cleanup::BUSY);
                 return;
             }
-            let remove = move || match w2.remove_reserved(&project, &slot) {
-                Ok(bytes) => plat::log_info("worker", &format!("project {} removed on the main machine's request ({} freed)", project, size_text(bytes))),
-                Err(e) => plat::log_warn("worker", &e),
+            // (written down until it is done: a worker that starts again in the middle of it
+            // goes on there -- see take_requests, which leaves it alone as long as this one is
+            // at it)
+            let asked = cleanup::request(&w.dir, &project, &slot);
+            let remove = move || {
+                let r = w2.remove_reserved(&project, &slot);
+                if let Some(f) = asked.filter(|_| r.is_ok() || !w2.stopping()) {
+                    plat::delete(&f);
+                }
+                match r {
+                    Ok(bytes) => plat::log_info("worker", &format!("project {} removed on the main machine's request ({} freed)", project, size_text(bytes))),
+                    Err(e) => plat::log_warn("worker", &e),
+                }
             };
             let (project, slot) = (j::str_of(v, "project_id"), j::str_of(v, "slot"));
             if plat::thread_spawn(0, Box::new(remove)).is_none() {
+                // (it is written down: the scheduler does it)
                 w.release_removal(project, slot);
-                plat::log_warn("worker", &format!("project {} was not removed: no thread for it", project));
             }
         }
         proto::ORDER_UPDATE => {

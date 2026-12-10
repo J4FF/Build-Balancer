@@ -273,9 +273,8 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
             "yes" | "default" => String::new(),
             "no" => String::from("no"),
             "all" => String::from("all"),
-            path if !path.is_empty() => {
-                files_folder(path)?
-            }
+            // (as it was given: a space can be part of a name)
+            path if !path.is_empty() => files_folder(v)?,
             _ => return Err(String::from("--files takes a folder, yes (the one in the downloads), all (every drive) or no")),
         };
     }
@@ -400,8 +399,7 @@ pub fn files_folder(path: &str) -> Result<String, String> {
         clean_path(path)
     } else {
         // (abs_path takes one that begins with it for a whole path, as Windows does)
-        let p = path.trim();
-        let p = if p.starts_with('/') { String::from(p) } else { format!("{}/{}", plat::cwd().trim_end_matches('/'), p) };
+        let p = if path.starts_with('/') { String::from(path) } else { format!("{}/{}", plat::cwd().trim_end_matches('/'), path) };
         String::from(if p.trim_end_matches('/').is_empty() { "/" } else { p.trim_end_matches('/') })
     };
     if plat::file_exists(&path) != 2 {

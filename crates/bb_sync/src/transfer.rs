@@ -313,12 +313,12 @@ pub fn apply(relay: &Relay, key: &DataKey, root: &str, tree: &Tree, known: &mut 
 
 /// where bring() puts the files
 pub(crate) trait Sink {
-    /// a file all of whose content is here
-    fn whole(&mut self, e: &Entry, data: &[u8]) -> Result<(), String>;
+    /// a file all of whose content is here.  `on`: false when somebody wants it to end
+    fn whole(&mut self, e: &Entry, data: &[u8], on: &mut dyn FnMut() -> bool) -> Result<(), String>;
     /// one that comes in pieces: begun, each piece at its place, and complete
     fn begin(&mut self, e: &Entry) -> Result<(), String>;
     fn piece(&mut self, e: &Entry, off: u64, data: &[u8]) -> Result<(), String>;
-    fn end(&mut self, e: &Entry) -> Result<(), String>;
+    fn end(&mut self, e: &Entry, on: &mut dyn FnMut() -> bool) -> Result<(), String>;
 }
 
 /// Fetch the content of files (`total` bytes) and hand it on: small ones in packs, large ones
@@ -336,7 +336,7 @@ pub(crate) fn bring(relay: &Relay, key: &DataKey, need: &[&Entry], total: u64, s
             match e.chunks.first() {
                 Some(id) => by_id.entry(*id).or_default().push(e),
                 None => {
-                    sink.whole(e, &[])?;
+                    sink.whole(e, &[], &mut || progress(*done, total))?;
                     told(progress(*done, total))?;
                 }
             }
@@ -347,7 +347,7 @@ pub(crate) fn bring(relay: &Relay, key: &DataKey, need: &[&Entry], total: u64, s
                 if plain.len() as u64 != e.size {
                     return Err(format!("{}: the tree names a chunk of another size", e.path));
                 }
-                sink.whole(e, &plain)?;
+                sink.whole(e, &plain, &mut || progress(*done, total))?;
                 *done += e.size;
                 told(progress(*done, total))?;
             }
@@ -384,7 +384,7 @@ pub(crate) fn bring(relay: &Relay, key: &DataKey, need: &[&Entry], total: u64, s
                 told(progress(done, total))
             })?;
         }
-        sink.end(e)?;
+        sink.end(e, &mut || progress(done, total))?;
     }
     Ok(())
 }
@@ -399,7 +399,7 @@ struct Workspace<'a> {
 }
 
 impl Sink for Workspace<'_> {
-    fn whole(&mut self, e: &Entry, data: &[u8]) -> Result<(), String> {
+    fn whole(&mut self, e: &Entry, data: &[u8], _: &mut dyn FnMut() -> bool) -> Result<(), String> {
         write_whole(self.root, e, data, self.known, &mut self.stats)
     }
 
@@ -418,7 +418,7 @@ impl Sink for Workspace<'_> {
         }
     }
 
-    fn end(&mut self, e: &Entry) -> Result<(), String> {
+    fn end(&mut self, e: &Entry, _: &mut dyn FnMut() -> bool) -> Result<(), String> {
         let abs = bb_core::util::below(self.root, &e.path);
         if !self.out.take().is_some_and(|f| f.commit()) {
             return Err(format!("{} cannot be put in place", abs));

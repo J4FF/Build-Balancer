@@ -197,7 +197,13 @@ check "... and not into the project" no "$([ -f out.txt ] && echo yes || echo no
 check "the project is kept for the next job" 1 "$(kept)"
 # (right after a job's end, which is told before its worker has measured what the job left:
 # with many files that takes a moment, and the order comes in the middle of it)
-"$bb" run -q --no-sync --sh 'mkdir many && cd many && for i in 1 2 3 4 5 6 7 8 9; do for k in 1 2 3 4 5 6 7 8 9; do for n in 1 2 3 4 5 6 7 8 9; do : >$i$k$n; done; done; done' >/dev/null 2>&1
+if [ "$win" = 1 ]; then
+    many='mkdir many && (for /L %%i in (1,1,700) do @type nul >many\%%i)'
+else
+    many='mkdir many && cd many && n=0 && while [ $n -lt 700 ]; do : >$n; n=$((n + 1)); done'
+fi
+"$bb" run -q --no-sync --sh "$many && echo filled" >"$work/many.out" 2>&1
+check "a job that leaves many files" "0 1" "$? $(grep -c filled "$work/many.out")"
 "$bb" clean --all >/dev/null
 check "bb clean" 0 $?
 check "removed on the main machine's word" yes "$(wait_for 20 nothing_kept)"
@@ -455,7 +461,7 @@ if [ "$win" != 1 ]; then
     # (names whose letters take six bytes each on their way: the list ends before it is more
     # than the relay takes)
     mkdir -p "$work/shared/odd"
-    long=$(printf '%0200d' 0 | tr 0 '')
+    long=$(printf '%0200d' 0 | tr 0 '\001')
     n=1000
     while [ $n -lt 2500 ]; do
         : >"$work/shared/odd/$long$n"
@@ -464,6 +470,22 @@ if [ "$win" != 1 ]; then
     "$bb" files smoke-worker ls odd >"$work/files.out" 2>&1
     check "a folder with long odd names is listed as far as it goes" "0 yes" "$? $([ "$(wc -l <"$work/files.out")" -gt 300 ] && echo yes)"
     rm -rf "$work/shared/odd"
+    # (a stick: exFAT has no links, and maybe no step that gives a free name and never takes one)
+    if [ "$(uname -s)" = Darwin ] && mkdir -p "$work/shared/stick" &&
+        hdiutil create -quiet -type SPARSE -size 2g -fs ExFAT -volname BBSMOKE "$work/stick" &&
+        hdiutil attach -quiet -nobrowse -mountpoint "$work/shared/stick" "$work/stick.sparseimage"; then
+        "$bb" files smoke-worker put "$work/mine/small.txt" --to stick >"$work/files.out" 2>&1
+        if [ $? = 0 ]; then
+            echo "      (exFAT gives a free name in one step)"
+            check "a file comes to a stick" yes "$(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes)"
+        else
+            echo "      (exFAT cannot give a free name in one step)"
+            check "a stick that takes files only with --replace says so, and nothing is left there" "1 0" "$(grep -c "put --replace" "$work/files.out") $(ls -A "$work/shared/stick" | grep -c "small" | tr -d ' ')$(ls -A "$work/shared/stick" | grep "part$")"
+        fi
+        "$bb" files smoke-worker put "$work/mine/small.txt" --to stick --replace >"$work/files.out" 2>&1
+        check "... with --replace it comes" "0 yes" "$? $(cmp -s "$work/mine/small.txt" "$work/shared/stick/small.txt" && echo yes)"
+        hdiutil detach -quiet -force "$work/shared/stick"
+    fi
     ln -s "$work/outside" "$work/shared/link"
     "$bb" files smoke-worker put "$work/mine/small.txt" --to link >/dev/null 2>&1
     "$bb" files smoke-worker mkdir link/folder >/dev/null 2>&1

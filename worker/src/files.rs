@@ -367,6 +367,9 @@ fn list(dir: &Place, links: bool) -> Result<(Vec<FileItem>, bool), String> {
     let mut items: Vec<FileItem> = Vec::new();
     // (the folder's own path goes along, in the same message)
     let (mut bytes, mut more) = (j::text(&j::s(dir.path())).len(), false);
+    if bytes > ITEMS_BYTES {
+        return Err(String::from("the path of this folder is too long to be listed from afar"));
+    }
     for e in all {
         let meta = match e.kind {
             plat::fs::FileKind::Symlink if links => plat::fs::stat(&plat::fs::join(dir.path(), &e.name)).filter(|m| m.is_dir()),

@@ -94,8 +94,10 @@ impl Place {
         sys::mkdir(&self.0, name)
     }
 
-    pub fn set_mode(&self, name: &str, mode: u32) -> bool {
-        self.0.dir.set_mode(name, mode)
+    /// Let those who may read a file run it (Windows: nothing to do).  `was`: the device and
+    /// number of the one that is meant; false also where the name leads to another by now.
+    pub fn make_program(&self, name: &str, was: (u64, u64)) -> bool {
+        sys::make_program(&self.0, name, was)
     }
 
     /// how much is free on the disk the folder is on, asked of the folder itself
@@ -208,6 +210,8 @@ pub enum Swap {
     Failed,
     /// ... and it has this name now, as its own was taken in that moment
     Kept(String),
+    /// done, but the old one could not be removed: it has this name now
+    Left(String),
 }
 
 impl Content for Old {
@@ -228,8 +232,7 @@ impl Old {
         }
         let r = match self.file.is_at(d, &aside).then(|| new.put(&self.name, false)) {
             Some(Put::Done) => {
-                self.file.remove(d, &aside);
-                return Swap::Done;
+                return if self.file.remove(d, &aside) { Swap::Done } else { Swap::Left(aside) };
             }
             Some(Put::Failed) => Swap::Failed,
             _ => Swap::Changed,
@@ -437,10 +440,8 @@ mod sys {
             }
         }
 
-        fn delete(&self) {
-            if self.set(DISPOSITION_EX, &GONE.to_le_bytes()) != 0 {
-                self.set(DISPOSITION, &[1]);
-            }
+        fn delete(&self) -> bool {
+            self.set(DISPOSITION_EX, &GONE.to_le_bytes()) == 0 || self.set(DISPOSITION, &[1]) == 0
         }
 
         /// the bytes read (none at the end of the file)
@@ -529,6 +530,10 @@ mod sys {
         at.dir.read_dir()
     }
 
+    pub fn make_program(_at: &Held, _name: &str, _was: (u64, u64)) -> bool {
+        true
+    }
+
     pub fn disk(at: &Held) -> Option<Disk> {
         // (units in all, those this user may take, those that are free; sectors in a unit and
         // bytes in a sector)
@@ -586,8 +591,8 @@ mod sys {
             self.put_back(at, aside, name)
         }
 
-        pub fn remove(&self, _at: &Held, _aside: &str) {
-            self.0.delete();
+        pub fn remove(&self, _at: &Held, _aside: &str) -> bool {
+            self.0.delete()
         }
     }
 
@@ -674,6 +679,15 @@ mod sys {
         os::read_dir(at)
     }
 
+    pub fn make_program(at: &Held, name: &str, was: (u64, u64)) -> bool {
+        // (the file that is opened is the one that is looked at and changed, whatever its name
+        // leads to meanwhile)
+        let Some(fd) = os::open_file(at.hold.0.0, &z(name)) else { return false };
+        let done = os::stat(fd).is_some_and(|(id, mode)| id == was && os::set_mode(fd, (mode & 0o777) | ((mode & 0o444) >> 2)));
+        close(fd);
+        done
+    }
+
     pub fn disk(at: &Held) -> Option<Disk> {
         os::disk(at.hold.0.0)
     }
@@ -722,6 +736,17 @@ mod sys {
             if !self.same(now) || now.is_some_and(|m| m.ctime_ns != self.was.ctime_ns) {
                 return Put::Taken;
             }
+            // (the same step that gives the new one the name then: where the file system has
+            // none, it fails here, and the file was never away)
+            let (fd, a) = (at.hold.0.0, z(name));
+            if let Some(r) = rename_new(fd, &a, &z(aside)) {
+                return r;
+            }
+            let probe = super::hidden();
+            if link(fd, &a, &z(&probe)) != Some(Put::Done) {
+                return Put::Failed;
+            }
+            at.dir.remove(&probe);
             if at.dir.rename(name, &at.dir, aside) { Put::Done } else { Put::Failed }
         }
 
@@ -739,8 +764,8 @@ mod sys {
             at.dir.rename(aside, &at.dir, name)
         }
 
-        pub fn remove(&self, at: &Held, aside: &str) {
-            at.dir.remove(aside);
+        pub fn remove(&self, at: &Held, aside: &str) -> bool {
+            at.dir.remove(aside)
         }
     }
 
@@ -801,7 +826,7 @@ mod sys {
         use super::{took, Disk, Held, Put};
         use alloc::vec::Vec;
         use plat::fs::DirEntry;
-        use rt::os::{syscall3, syscall6, Stat, AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, SYS_CLOSE, SYS_FSTAT, SYS_LINKAT, SYS_OPENAT, SYS_RENAMEAT2, SYS_STATFS};
+        use rt::os::{syscall3, syscall6, Stat, AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_PATH, SYS_CLOSE, SYS_FCHMOD, SYS_FSTAT, SYS_LINKAT, SYS_OPENAT, SYS_RENAMEAT2, SYS_STATFS};
 
         const RENAME_NOREPLACE: usize = 1;
         /// (the next one, on x86-64 as on ARM64)
@@ -840,10 +865,28 @@ mod sys {
         }
 
         pub fn id(fd: i32) -> Option<(u64, u64)> {
+            stat(fd).map(|s| s.0)
+        }
+
+        /// the device and the number, and the mode
+        pub fn stat(fd: i32) -> Option<((u64, u64), u32)> {
             let mut st = core::mem::MaybeUninit::<Stat>::zeroed();
             // SAFETY: an owned descriptor and a struct stat, which may be all zero.
             let (r, st) = unsafe { (syscall3(SYS_FSTAT, fd as usize, st.as_mut_ptr() as usize, 0), st.assume_init()) };
-            (r == 0).then_some((st.st_dev, st.st_ino))
+            (r == 0).then_some(((st.st_dev, st.st_ino), st.st_mode))
+        }
+
+        /// a file in `dir`, and no link (one that is a pipe by now is not waited for)
+        pub fn open_file(dir: i32, name: &[u8]) -> Option<i32> {
+            const O_NONBLOCK: usize = 0x800;
+            // SAFETY: an owned descriptor; a name that ends with NUL.
+            let fd = unsafe { syscall6(SYS_OPENAT, dir as usize, name.as_ptr() as usize, O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0, 0, 0) };
+            (fd >= 0).then_some(fd as i32)
+        }
+
+        pub fn set_mode(fd: i32, mode: u32) -> bool {
+            // SAFETY: an owned descriptor.
+            unsafe { syscall3(SYS_FCHMOD, fd as usize, mode as usize, 0) == 0 }
         }
 
         pub fn rename_new(fd: i32, a: &[u8], b: &[u8]) -> Option<Put> {
@@ -877,6 +920,7 @@ mod sys {
             fn openat(dir: i32, path: *const u8, flags: i32, ...) -> i32;
             #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
             fn fstat(fd: i32, st: *mut [u64; 18]) -> i32;
+            fn fchmod(fd: i32, mode: u16) -> i32;
             fn renameatx_np(from_dir: i32, from: *const u8, to_dir: i32, to: *const u8, flags: u32) -> i32;
             fn linkat(from_dir: i32, from: *const u8, to_dir: i32, to: *const u8, flags: i32) -> i32;
             fn __error() -> *mut i32;
@@ -988,11 +1032,29 @@ mod sys {
         }
 
         pub fn id(fd: i32) -> Option<(u64, u64)> {
-            // (struct stat is 144 bytes: the device is its first u32, the file's number its
-            // second u64)
+            stat(fd).map(|s| s.0)
+        }
+
+        /// the device and the number, and the mode
+        pub fn stat(fd: i32) -> Option<((u64, u64), u32)> {
+            // (struct stat is 144 bytes: the device is its first u32, the mode the u16 behind
+            // it, the file's number its second u64)
             let mut st = [0u64; 18];
             // SAFETY: an owned descriptor and room for a struct stat.
-            (unsafe { fstat(fd, &mut st) } == 0).then(|| (st[0] as u32 as u64, st[1]))
+            (unsafe { fstat(fd, &mut st) } == 0).then(|| ((st[0] as u32 as u64, st[1]), (st[0] >> 32) as u32 & 0xFFFF))
+        }
+
+        /// a file in `dir`, and no link (one that is a pipe by now is not waited for)
+        pub fn open_file(dir: i32, name: &[u8]) -> Option<i32> {
+            const O_NONBLOCK: i32 = 4;
+            // SAFETY: an owned descriptor; a name that ends with NUL.
+            let fd = unsafe { openat(dir, name.as_ptr(), O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) };
+            (fd >= 0).then_some(fd)
+        }
+
+        pub fn set_mode(fd: i32, mode: u32) -> bool {
+            // SAFETY: an owned descriptor.
+            unsafe { fchmod(fd, mode as u16) == 0 }
         }
 
         pub fn rename_new(fd: i32, a: &[u8], b: &[u8]) -> Option<Put> {

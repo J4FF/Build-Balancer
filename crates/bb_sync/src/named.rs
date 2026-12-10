@@ -280,6 +280,8 @@ pub struct Broken {
     pub why: String,
     pub written: u64,
     pub bytes: u64,
+    /// the machine it went to did not say how much that is
+    pub unsure: bool,
 }
 
 impl Broken {
@@ -300,6 +302,8 @@ impl core::fmt::Display for Broken {
         f.write_str(&self.why)?;
         if self.written > 0 {
             write!(f, " -- {} files ({}) were written before that", self.written, size_text(self.bytes))?;
+        } else if self.unsure {
+            f.write_str(" -- how much was written before that is not known")?;
         }
         Ok(())
     }
@@ -321,8 +325,8 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
     // what is there with other content: the chunks it has (none where that does not matter)
     let mut over: BTreeMap<&str, Vec<[u8; 32]>> = BTreeMap::new();
     let mut what: Vec<u8> = Vec::new();
-    // programs that are none here yet, and their modes
-    let mut programs: Vec<(&str, u32)> = Vec::new();
+    // programs that are none here yet, with the number of the file that was read
+    let mut programs: Vec<(&str, (u64, u64))> = Vec::new();
     let mut need: Vec<&Entry> = Vec::new();
     let mut read = 0u64;
     // (files come folder by folder: one that is not there is asked for once)
@@ -354,7 +358,7 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
                 if m.size == e.size && is.as_ref() == Some(&e.chunks) {
                     // (not the other way round: a Windows machine cannot tell whether it is one)
                     if all && e.exec && !cfg!(windows) && m.mode & 0o100 == 0 {
-                        programs.push((&e.path, (m.mode & 0o777) | ((m.mode & 0o444) >> 2)));
+                        programs.push((&e.path, (m.dev, m.ino)));
                     }
                     out.kept += 1;
                     continue;
@@ -395,13 +399,13 @@ pub fn lay(relay: &Relay, key: &DataKey, root: &Place, tree: &Tree, how: &Lay, p
     }
     let out = core::mem::take(&mut sink.out);
     if let Err(why) = r {
-        return Err(Broken { why, written: out.written, bytes: out.bytes });
+        return Err(Broken { why, written: out.written, bytes: out.bytes, unsure: false });
     }
-    for (path, mode) in programs {
+    for (path, was) in programs {
         let (up, name) = split(path);
-        if !sink.way.dir(up).is_some_and(|d| d.set_mode(name, mode)) {
-            let why = format!("everything is there, but {} cannot be made a program (its rights?)", below(root.path(), path));
-            return Err(Broken { why, written: out.written, bytes: out.bytes });
+        if !sink.way.dir(up).is_some_and(|d| d.make_program(name, was)) {
+            let why = format!("everything is there, but {} cannot be made a program (its rights? -- or it was replaced meanwhile)", below(root.path(), path));
+            return Err(Broken { why, written: out.written, bytes: out.bytes, unsure: false });
         }
     }
     Ok(out)
@@ -429,8 +433,13 @@ impl Sink for Folder<'_> {
         self.at = None;
         let (up, name) = split(&e.path);
         let d = self.way.make(up)?;
+        let volume = volume(d);
+        // (the space was looked at where the folder was to come)
+        if !self.room.pools.contains_key(&volume) {
+            return Err(format!("{} is on another disk by now: begin again", d.path()));
+        }
         let new = d.create().ok_or_else(|| format!("{} cannot be written", below(d.path(), name)))?;
-        self.at = Some((new, volume(d)));
+        self.at = Some((new, volume));
         Ok(())
     }
 
@@ -445,7 +454,7 @@ impl Sink for Folder<'_> {
     }
 
     /// the complete file into its place
-    fn end(&mut self, e: &Entry) -> Result<(), String> {
+    fn end(&mut self, e: &Entry, on: &mut dyn FnMut() -> bool) -> Result<(), String> {
         let Some((new, _)) = self.at.take().filter(|(f, _)| f.sync(e.exec)) else {
             return Err(format!("{} cannot be written (disk full?)", below(self.way.root.path(), &e.path)));
         };
@@ -456,19 +465,30 @@ impl Sink for Folder<'_> {
         if there.as_ref().and_then(number).is_some_and(|n| self.ours.contains(&n)) {
             return Err(format!("{} came twice: two of the files have the same name on this machine", abs));
         }
-        let failed = || format!("{} cannot be put in place (is it in use?)", abs);
+        let failed = || {
+            let why = if cfg!(windows) { "is it in use?" } else { "its rights? -- or the file system cannot give a name without the risk to write over a file, as exFAT on a Mac: it takes files only with `bb files put --replace`" };
+            format!("{} cannot be put in place ({})", abs, why)
+        };
         let file = there.is_some_and(|m| m.is_file());
+        let mut left = None;
         match self.over.get(e.path.as_str()).filter(|_| file && !self.all) {
             // (somebody said yes to the file as it was: it is read once more, now that the new
             // one is here)
             Some(was) => {
                 let changed = || format!("{} changed meanwhile: it was left as it is", abs);
                 let old = d.old(name).ok_or_else(failed)?;
-                if hash_open(&old, self.key, &mut |_| true).is_none_or(|(_, ids)| ids != *was) {
+                let mut go = true;
+                let is = hash_open(&old, self.key, &mut |_| {
+                    go = on();
+                    go
+                });
+                told(go && on())?;
+                if is.is_none_or(|(_, ids)| ids != *was) {
                     return Err(changed());
                 }
                 match old.replace(new) {
                     Swap::Done => {}
+                    Swap::Left(now) => left = Some(now),
                     Swap::Changed => return Err(changed()),
                     Swap::Failed => return Err(failed()),
                     Swap::Kept(now) => return Err(format!("another file took the name of {} in that moment: the one that was there is \"{}\" now", abs, now)),
@@ -483,15 +503,18 @@ impl Sink for Folder<'_> {
         self.ours.extend(d.lstat(name).as_ref().and_then(number));
         self.out.written += 1;
         self.out.bytes += e.size;
-        Ok(())
+        match left {
+            Some(now) => Err(format!("{} is the new one, but the one it took the place of cannot be removed: it is \"{}\" now", abs, now)),
+            None => Ok(()),
+        }
     }
 
-    fn whole(&mut self, e: &Entry, data: &[u8]) -> Result<(), String> {
+    fn whole(&mut self, e: &Entry, data: &[u8], on: &mut dyn FnMut() -> bool) -> Result<(), String> {
         self.begin(e)?;
         if !data.is_empty() {
             self.piece(e, 0, data)?;
         }
-        self.end(e)
+        self.end(e, on)
     }
 }
 

@@ -114,6 +114,8 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
     send(fields).map_err(String::from)?;
     let (mut after, mut heard, mut far) = (0u64, tick_ms(), (0u64, 0u64));
     let mut stopping: Option<u64> = None;
+    // (it may have written something by then, and does not say so any more)
+    let silent = |why: String| Broken { why, unsure: op == "put", ..Broken::default() };
     let r = loop {
         match relay.ch_read(&channel, after, 2) {
             Ok(msgs) => {
@@ -131,7 +133,7 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
                 if let Some(r) = last {
                     // (that it was stopped is for this program to know: it stays as it is)
                     let why = if r.error == bb_sync::STOPPED { r.error.clone() } else { format!("\"{}\": {}", worker.name, r.error) };
-                    break if r.error.is_empty() { Ok(r) } else { Err(Broken { why, written: r.written, bytes: r.bytes }) };
+                    break if r.error.is_empty() { Ok(r) } else { Err(Broken { why, written: r.written, bytes: r.bytes, unsure: false }) };
                 }
             }
             // (the relay restarts, the line is gone for a moment)
@@ -142,12 +144,12 @@ fn ask(ctx: &Ctx, worker: &PairedWorker, op: &str, mut fields: Value, on: &mut d
             stopping = Some(tick_ms());
         }
         if stopping.is_some_and(|t| tick_ms().saturating_sub(t) > STOP_MS) {
-            break Err(String::from(bb_sync::STOPPED).into());
+            break Err(silent(String::from(bb_sync::STOPPED)));
         }
         if tick_ms().saturating_sub(heard) > SILENT_MS {
             // (should it still be at it: nobody waits for that any more)
             let _ = send(j::obj([("id", j::s(&id)), ("op", j::s("stop"))]));
-            break Err(format!("\"{}\" does not answer", worker.name).into());
+            break Err(silent(format!("\"{}\" does not answer", worker.name)));
         }
     };
     let _ = relay.ch_delete(&channel);
