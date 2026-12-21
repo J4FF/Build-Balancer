@@ -21,6 +21,7 @@
 extern crate alloc;
 
 mod files;
+mod keep;
 mod pages;
 mod remote;
 mod state;
@@ -65,6 +66,8 @@ pub mod id {
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;
+    /// after how many days finished jobs go: a card of the settings
+    pub const KEEP: u32 = 0x30000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
     /// the tick that refreshes what the pages show

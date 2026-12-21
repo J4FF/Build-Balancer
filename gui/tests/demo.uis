@@ -258,3 +258,17 @@ theme dark
 scale 150
 click #20
 shot target/shots/this-machine-dark-150.png
+
+# the settings: after how many days finished jobs go -- said with a button, not while it is typed
+theme light
+scale 100
+click #25
+expect text:"Fertige Aufträge" exists
+expect #196609 disabled
+click #196608
+key ctrl+a
+type "14"
+key enter
+expect #196609 enabled
+click #196609
+expect text:"In der Demo wird nichts verändert." exists

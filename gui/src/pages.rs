@@ -1201,9 +1201,7 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
         if ui.button(id::JOBS + 4, t("Aus der Liste nehmen")) & EV_ACT != 0 {
             g.job_sel.clear();
             g.act(ui, move |ctx| {
-                for ext in ["json", "log", "lock"] {
-                    plat::delete(&ctx.job_path(&id_s, ext));
-                }
+                ctx.forget_job(&id_s);
                 Ok(String::from(t("Der Auftrag ist aus der Liste.")))
             });
         }
@@ -1432,6 +1430,7 @@ pub fn settings(g: &mut Gui, ui: &mut Ui) {
     card_end(ui);
 
     if g.is_main() {
+        crate::keep::card(g, ui);
         card_begin(ui, t("Die anderen Geräte"));
         ui.text(TS_BODY | TX_SECONDARY | TX_WRAP, t("Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss."));
         card_end(ui);
