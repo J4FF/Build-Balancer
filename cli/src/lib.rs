@@ -8,6 +8,7 @@
 //   ops     setup, pairing, unpairing, projects, cleaning up on workers, what they lend
 //   files   the folder a worker shares: files brought there and taken from there
 //   live    the live view of a worker's screen, with its mouse and keyboard
+//   shell   a terminal of a worker
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -19,3 +20,4 @@ pub mod fleet;
 pub mod jobs;
 pub mod live;
 pub mod ops;
+pub mod shell;
