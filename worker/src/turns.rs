@@ -96,6 +96,10 @@ impl Turns {
     /// `here` whether this worker holds the job's workspace.
     pub fn next(&mut self, queue: &VecDeque<JobSpec>, now: u64, fit: &dyn Fn(&JobSpec) -> Fit, here: &mut dyn FnMut(&JobSpec) -> bool) -> Option<usize> {
         self.due = u64::MAX;
+        // (one that was cancelled while it waited left its entry behind)
+        if self.waits.len() > queue.len() {
+            self.waits.retain(|id, _| queue.iter().any(|q| q.id == *id));
+        }
         // a slot whose jobs stay behind one that waits, the jobs that lack room, and whether
         // room is being kept for one of them
         let mut held: Vec<(&str, &str)> = Vec::new();
