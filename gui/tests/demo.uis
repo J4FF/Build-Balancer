@@ -263,7 +263,7 @@ shot target/shots/this-machine-dark-150.png
 theme light
 scale 100
 click #25
-expect text:"Fertige Aufträge" exists
+expect text:"Fertige Aufträge entfernen nach Tagen (0 = nie)" exists
 expect #196609 disabled
 click #196608
 key ctrl+a
