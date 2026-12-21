@@ -132,6 +132,18 @@ fn let_go(r: &Running, s: &mut Sched) {
     s.dirty = true;
 }
 
+/// a shared job that could not be asked for goes back to where it waited, and waits a little
+pub fn not_now(s: &mut Sched, r: &Running) {
+    let_go(r, s);
+    let end = r.cancel.load(Relaxed).then(cancelled_end);
+    s.turns.waits.insert(r.spec.id.clone(), turns::Wait { again: tick_ms() + AGAIN_MS, end, ..turns::Wait::default() });
+    enqueue(s, r.spec.clone());
+}
+
+fn cancelled_end() -> (String, String) {
+    (String::from(proto::ST_CANCELLED), String::from("cancelled before it started"))
+}
+
 /// Whether a job whose turn it is runs here: at once for this worker's own; a shared one is
 /// asked for first.  When it does not, it has given back what it held and is where it belongs.
 pub fn mine(w: &Arc<Worker>, r: &Arc<Running>) -> bool {
@@ -166,10 +178,7 @@ pub fn mine(w: &Arc<Worker>, r: &Arc<Running>) -> bool {
             false
         }
         _ => {
-            let_go(r, &mut s);
-            let end = r.cancel.load(Relaxed).then(|| (String::from(proto::ST_CANCELLED), String::from("cancelled before it started")));
-            s.turns.waits.insert(spec.id.clone(), turns::Wait { again: tick_ms() + AGAIN_MS, end, ..turns::Wait::default() });
-            enqueue(&mut s, spec.clone());
+            not_now(&mut s, r);
             false
         }
     };
@@ -288,7 +297,7 @@ pub fn hurry(w: &Worker, id: &str) {
 pub fn cancelled(s: &mut Sched, id: &str) -> bool {
     let shared = s.queue.iter().any(|q| q.id == id && !q.shared.is_empty());
     if shared {
-        s.turns.waits.entry(String::from(id)).or_default().end = Some((String::from(proto::ST_CANCELLED), String::from("cancelled before it started")));
+        s.turns.waits.entry(String::from(id)).or_default().end = Some(cancelled_end());
     }
     shared
 }

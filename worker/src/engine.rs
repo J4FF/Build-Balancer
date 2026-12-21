@@ -971,6 +971,11 @@ fn start_jobs(w: &Arc<Worker>) {
         if plat::thread_spawn(0, Box::new(run)).is_none() {
             // give back what the job held and tell its main machine: nothing may wait for a job that never ran
             plat::log_error("worker", "no thread for a job could be started");
+            if !r.spec.shared.is_empty() {
+                // (nobody's yet: it waits on, here and at the other workers)
+                shared::not_now(&mut w.sched.lock(), &r);
+                return;
+            }
             {
                 let mut s = w.sched.lock();
                 s.running.retain(|x| !Arc::ptr_eq(x, &r));
@@ -978,11 +983,6 @@ fn start_jobs(w: &Arc<Worker>) {
                     s.cores.give_back(r.mask);
                 }
                 s.dirty = true;
-            }
-            if !r.spec.shared.is_empty() {
-                // (nobody's yet: it goes from here, and the other workers have theirs)
-                bb_core::util::remove_tree(&config::job_dir(&w.dir, &r.spec.id));
-                return;
             }
             job::refuse(w, &r.spec, proto::ST_ERROR, "the worker could not start a thread for the job (out of threads or memory); run it again");
             return;
@@ -1529,7 +1529,7 @@ fn take_job(w: &Arc<Worker>, mut spec: JobSpec) {
     s.queue.push_back(spec.clone());
     s.dirty = true;
     drop(s);
-    let detail = if ahead == 0 { String::new() } else { format!("{} job(s) ahead on this worker", ahead) };
+    let detail = if ahead == 0 { String::new() } else { format!("{} other job(s) on this worker", ahead) };
     plat::log_info("job", &format!("{} queued: {}", spec.id, spec.command_text()));
     job::Emitter::new(w, &spec.main, &spec.id).send(&Event::State { state: String::from(proto::ST_QUEUED), detail, time: now() }, 20);
     w.wake.notify_all();
