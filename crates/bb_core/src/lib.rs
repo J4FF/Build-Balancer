@@ -4,6 +4,7 @@
 //   util     sizes ("8G"), durations ("30m"), ids, relative paths, the command line
 //   crypt    device keys, pair keys, sealed messages, the pairing code, encrypted blobs
 //   proto    the records that travel: pairing, device lists, a worker's status, jobs, events
+//   shell    the main machine's terminal on a worker: its orders and what comes back
 //   client   the relay's HTTP interface from a program's side (TLS pinned to the relay's
 //            certificate, bearer token, long polls, blob packs)
 //
@@ -18,6 +19,7 @@ pub mod client;
 pub mod crypt;
 pub mod j;
 pub mod proto;
+pub mod shell;
 pub mod util;
 
 pub use j::{Field, Json, Value};

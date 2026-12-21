@@ -133,6 +133,8 @@ pub struct Worker {
     /// thread
     pub live: Mutex<crate::live::View>,
     pub live_wake: Condvar,
+    /// the terminals the main machine has open here (shell.rs)
+    pub shells: crate::shell::Shells,
     /// the machine as a task manager shows it, as the load thread last saw it
     pub load: Mutex<Snapshot>,
     /// the graphics processors, and what each process takes of them (process id, percent),
@@ -391,6 +393,7 @@ impl Engine {
             shot: Mutex::new(Shot::default()),
             live: Mutex::new(crate::live::View::default()),
             live_wake: Condvar::new(),
+            shells: crate::shell::Shells::default(),
             load: Mutex::new(Snapshot::default()),
             gpu: Mutex::new((Vec::new(), Vec::new())),
             auto: Mutex::new((0, 0)),
@@ -476,13 +479,18 @@ impl Engine {
 
     /// Keep jobs from starting, for replacing the programs -> false (and nothing is held)
     /// while a job is at a point a restart would cut off: fetching its files, sending its
-    /// outputs back, or running where its host would not outlive this worker.  A job whose
+    /// outputs back, or running where its host would not outlive this worker -- or while
+    /// somebody works in a terminal here.  A job whose
     /// command runs in its host is no reason to wait: the engine hands it over (hand_over),
     /// and the next one takes it over.  Jobs that arrive meanwhile wait; release() lets
     /// them go, a restart takes them along (they are on disk).
     pub fn hold(&self) -> bool {
         // under the scheduler's lock: it starts jobs under it, so none slips in between
         let s = self.w.sched.lock();
+        // (somebody works in a terminal here: that ends with this program)
+        if self.w.shells.in_use() {
+            return false;
+        }
         if !s.running.is_empty() && !(bb_exec::svc::jobs_outlive_worker() && s.running.iter().all(|r| r.hosted.load(Relaxed))) {
             return false;
         }
@@ -520,6 +528,8 @@ impl Engine {
         if let Some(t) = self.thread.take() {
             t.join();
         }
+        // (what was started in a terminal ends with it, and the main machine is told)
+        self.w.shells.wait_closed();
     }
 }
 
@@ -1042,6 +1052,7 @@ fn status(w: &Worker) -> WorkerStatus {
         shots: !c.no_screenshots,
         shot: w.shot.lock().clone(),
         control: !c.no_screenshots && !c.no_control,
+        terminal: c.terminal,
         files: crate::files::told(&crate::files::shared(&c, &w.dir)),
         disk_used: workspaces.iter().map(|x| x.bytes).sum(),
         enforce_cpu: String::from(if s.cores.pinning() { "affinity" } else { "hint" }),
@@ -1211,7 +1222,10 @@ fn inbox(w: &Arc<Worker>) {
                     }
                     match crypt::open(&w.pair, &aad, &sealed).and_then(|p| j::parse(&p)) {
                         Some(v) => {
-                            live_only &= j::str_of(&v, "t") == proto::ORDER_LIVE;
+                            // (nor is every key of a terminal: an order read again names the
+                            // run of a shell that is gone -- but one that starts a shell is)
+                            let t = j::str_of(&v, "t");
+                            live_only &= t == proto::ORDER_LIVE || t == proto::ORDER_SHELL && v.get("open").and_then(Value::as_bool) != Some(true);
                             order(w, &v)
                         }
                         None => plat::log_warn("worker", "an order that does not open was dropped (not from the paired main machine)"),
@@ -1314,6 +1328,7 @@ fn order(w: &Arc<Worker>, v: &Value) {
             }
         }
         proto::ORDER_LIVE => crate::live::order(w, v),
+        proto::ORDER_SHELL => crate::shell::order(w, v),
         proto::ORDER_FILES => crate::files::order(w, v),
         other => plat::log_warn("worker", &format!("an order of unknown kind \"{}\" was dropped (a newer main machine?)", other)),
     }

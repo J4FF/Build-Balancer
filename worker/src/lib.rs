@@ -11,6 +11,7 @@
 //   settle    the worker as a service: whose it is, and root's commands about it
 //   shot      a picture of the screen for the main machine
 //   live      the live view of the screen, and the main machine's mouse and keyboard in it
+//   shell     the main machine's terminal here
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -27,6 +28,7 @@ pub mod live;
 mod outbox;
 pub mod load;
 pub mod settle;
+pub mod shell;
 pub mod shot;
 
 pub use engine::{Engine, Running, Sched, Worker};
