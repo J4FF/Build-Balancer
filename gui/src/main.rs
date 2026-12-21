@@ -45,6 +45,8 @@ pub mod id {
     pub const FLEET_ROW: u32 = 1100; // + 64 per worker
     pub const JOBS: u32 = 4000;
     pub const JOB_ROW: u32 = 4100; // one per job
+    /// "Vorziehen": a job that waits goes before the others
+    pub const JOB_URGENT: u32 = 0x32000;
     pub const PROJECT: u32 = 6000;
     pub const TASK_ROW: u32 = 6100; // + 2 per task
     pub const DIALOG: u32 = 7000;

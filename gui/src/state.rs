@@ -1124,6 +1124,7 @@ impl Gui {
         }
         let Some(project) = self.project.clone() else { return };
         let worker = if self.run_on > 0 { self.fleet.get(self.run_on as usize - 1).map(|v| v.paired.name.clone()).unwrap_or_default() } else { String::new() };
+        // (urgent: whoever clicks here waits for it, and agents fill the queue with their jobs)
         let req = match &task {
             Some(name) => {
                 let Ok(t) = project.task(name) else { return };
@@ -1142,6 +1143,7 @@ impl Gui {
                     slot: t.slot.clone(),
                     label: t.name.clone(),
                     sync: true,
+                    urgent: true,
                     ..Request::default()
                 }
             }
@@ -1151,7 +1153,7 @@ impl Gui {
                     ui.toast(IB_WARNING, t("Kein Befehl"), t("Einen Befehl eintragen, zum Beispiel: cargo build --release"), 0);
                     return;
                 }
-                Request { worker, argv, outputs: bb_main::conf::split_list(&self.f_out), sync: true, ..Request::default() }
+                Request { worker, argv, outputs: bb_main::conf::split_list(&self.f_out), sync: true, urgent: true, ..Request::default() }
             }
         };
         let dir = self.main_dir.clone();
@@ -1468,7 +1470,7 @@ impl Gui {
         if let Some(r) = done(&mut self.run_task) {
             match r {
                 Ok(rec) => {
-                    ui.toast(IB_SUCCESS, t("Auftrag unterwegs"), &tf("{} läuft auf {}.", &[&rec.id, &rec.worker]), 0);
+                    ui.toast(IB_SUCCESS, t("Auftrag unterwegs"), &if rec.open() { tf("{} geht an das erste freie von: {}.", &[&rec.id, &rec.offered_names.join(", ")]) } else { tf("{} läuft auf {}.", &[&rec.id, &rec.worker]) }, 0);
                     self.job_sel = rec.id.clone();
                     self.job_log.clear();
                     self.go(Page::Jobs);
@@ -1573,7 +1575,7 @@ pub fn offer(cpu: u32, ram_gib: u64, disk_gib: u64) -> Offer {
 }
 
 pub fn brief(id: &str, project: &str, state: &str, cpu: u32, command: &str) -> JobBrief {
-    JobBrief { id: String::from(id), project: String::from(project), slot: String::from("main"), state: String::from(state), cpu, ram: 0, started: now() - 95, command: String::from(command) }
+    JobBrief { id: String::from(id), project: String::from(project), slot: String::from("main"), state: String::from(state), cpu, ram: 0, started: now() - 95, command: String::from(command), ..JobBrief::default() }
 }
 
 /// a program of the demo's task lists: processes, tenths of a percent of the processors, MiB, percent of the graphics processor

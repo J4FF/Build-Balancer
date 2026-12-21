@@ -1131,8 +1131,8 @@ pub fn jobs(g: &mut Gui, ui: &mut Ui) {
     for (i, r) in g.jobs.iter().enumerate().take(40) {
         let (kind, label) = state_badge(&r.state);
         let what = if r.label.is_empty() { r.command.clone() } else { format!("{} · {}", r.label, r.command) };
-        let aside = if proto::is_final(&r.state) { dur_text(r.duration_ms) } else { r.detail.chars().take(30).collect() };
-        let d = CardDesc { title: &what, text: &tf("{} · {} · {}", &[&r.worker, &r.project, &ago(r.created)]), one_line: true, badge: Some((kind, label)), aside: &aside, ..Default::default() };
+        let aside = if proto::is_final(&r.state) { dur_text(r.duration_ms) } else if r.urgent && r.waits() { String::from(t("vorgezogen")) } else if r.open() { String::new() } else { r.detail.chars().take(30).collect() };
+        let d = CardDesc { title: &what, text: &tf("{} · {} · {}", &[&job_place(r), &r.project, &ago(r.created)]), one_line: true, badge: Some((kind, label)), aside: &aside, ..Default::default() };
         ui.next_flags(ST_SUBTLE | if r.id == g.job_sel { ST_CHECKED } else { 0 });
         ui.next_size(-1, 0);
         if ui.action_card(id::JOB_ROW + i as u32, &r.id, &d) & EV_ACT != 0 {
@@ -1148,13 +1148,24 @@ pub fn jobs(g: &mut Gui, ui: &mut Ui) {
     job_detail(g, ui, &r);
 }
 
+/// where a job runs, or which devices it waits for
+fn job_place(r: &JobRec) -> String {
+    if r.open() {
+        tf("wartet auf das erste freie von: {}", &[&r.offered_names.join(", ")])
+    } else if r.worker.is_empty() {
+        String::from(t("kein Gerät"))
+    } else {
+        r.worker.clone()
+    }
+}
+
 fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
     card_begin(ui, &format!("{} · {}", r.id, r.command));
     let fin = proto::is_final(&r.state);
     if !r.error.is_empty() {
         ui.infobar(id::JOBS + 1, if r.state == proto::ST_KILLED { IB_WARNING } else { IB_ERROR }, state_badge(&r.state).1, &r.error);
     }
-    ui.key_value(t("Gerät"), &r.worker, 130);
+    ui.key_value(t("Gerät"), &job_place(r), 130);
     ui.key_value(t("Projekt"), &format!("{} ({})", r.project, r.slot), 130);
     if fin {
         ui.key_value(t("Ergebnis"), &tf("Exit-Code {} nach {}", &[&format!("{}", r.exit), &dur_text(r.duration_ms)]), 130);
@@ -1171,7 +1182,9 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
             };
             ui.key_value(t("Ergebnisdateien"), &out, 130);
         }
-    } else if !r.detail.is_empty() {
+    } else if r.urgent && r.waits() {
+        ui.key_value(t("Stand"), t("vorgezogen: kommt vor allen wartenden Aufträgen, die nicht eilig sind"), 130);
+    } else if !r.detail.is_empty() && !r.open() {
         ui.key_value(t("Stand"), &r.detail, 130);
     }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
@@ -1184,6 +1197,18 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
                 bb_main::jobs::cancel(ctx, &rec)?;
                 Ok(tf("{} wird abgebrochen.", &[&rec.id]))
             });
+        }
+        // (one that waits; agents fill the queue, and a person should not have to wait behind them)
+        if r.waits() && !r.urgent {
+            let id2 = r.id.clone();
+            ui.next_flags(ST_SUBTLE);
+            if ui.button(id::JOB_URGENT, t("Vorziehen")) & EV_ACT != 0 {
+                g.act(ui, move |ctx| {
+                    let rec = ctx.find_job(&id2)?;
+                    bb_main::shared::hurry(ctx, &rec)?;
+                    Ok(tf("{} kommt jetzt vor allen wartenden Aufträgen, die nicht eilig sind.", &[&rec.id]))
+                });
+            }
         }
     } else {
         if !r.artifacts.is_empty() && r.fetched_to.is_empty() {
@@ -1611,6 +1636,9 @@ pub fn demo(g: &mut Gui) {
         job("j-2c5m8r6jpa", "tower", proto::ST_KILLED, "", "python tools/big_bake.py", 90_000, 61_000, 1),
     ];
     g.jobs[3].error = String::from("memory limit: the jobs held 17.2 GiB of the 16.0 GiB this worker lends");
+    // one nobody has yet: the first of two devices with room for it will run it
+    let names = alloc::vec![String::from("laptop"), String::from("tower")];
+    g.jobs.insert(0, JobRec { offered: names.clone(), offered_names: names, ..job("j-7hn3v5xq2t", "", proto::ST_QUEUED, "tests", "cargo test --workspace", 20, 0, -1) });
     g.job_sel = String::from("j-4tq8hw2mzc");
     g.job_log = String::from(DEMO_LOG);
     g.project_dir = String::from("C:/Projekte/kritzel");
