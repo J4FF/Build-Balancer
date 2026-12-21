@@ -7,6 +7,8 @@
 //   fetch       bring the job's outputs into a folder
 //   cancel      ask the worker to stop it
 //
+// A job without a named worker goes to the first of several that has room for it: shared.rs.
+//
 // A record and a log file per job live in the config folder, so every later `bb` call --
 // from another terminal, from an agent -- finds the job by its id.  Whoever reads a job's
 // channel holds the job's lock file; others read what that one wrote.
@@ -23,6 +25,7 @@ use bb_sync::{Apply, Known};
 
 use crate::conf::{Ctx, JobRec, Project};
 use crate::fleet::{self, Needs, WorkerView};
+use crate::shared::{self, Choice};
 
 /// what to run and where
 #[derive(Default, Clone, Debug)]
@@ -47,10 +50,9 @@ pub struct Request {
     pub light: bool,
     /// start the program and leave it running on the worker (JobSpec::leave_running)
     pub leave_running: bool,
+    /// it goes before every waiting job that is not urgent (JobSpec::urgent)
+    pub urgent: bool,
 }
-
-/// the id of the workspace for commands outside a project
-const ADHOC: &str = "p-adhoc";
 
 /// Send a job.  `views` is the fleet as fleet() gave it; the chosen worker's entry is updated,
 /// so several jobs submitted in a row spread over the workers.  `say` gets progress lines.
@@ -71,8 +73,15 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         Some(s) if !s.leave_running => Some(format!("{} lets no program outlive its job: on that machine, `bb-worker config --leave-running yes` (or the switch in the app) allows it", v.paired.name)),
         _ => None,
     };
-    let auto = req.worker.is_empty() || req.worker == "auto";
-    let (worker, key) = {
+    // to one worker, or to the first of several with room for it (`offers`; no worker then)
+    let (name, offers) = match shared::choose(ctx, project, req, light, &slot, &needs, views, say)? {
+        Choice::One(name) => (name, Vec::new()),
+        Choice::First(offers) => (String::new(), offers),
+    };
+    let auto = name.is_empty();
+    let (worker, key) = if !offers.is_empty() {
+        Default::default()
+    } else {
         // (chosen by itself: among the workers that can -- a named one says why it cannot)
         let able: Vec<WorkerView>;
         let pool: &[WorkerView] = if req.leave_running && auto {
@@ -85,7 +94,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         } else {
             views
         };
-        let v = fleet::pick(pool, &req.worker, &needs, req.cpu, req.ram)?;
+        let v = fleet::pick(pool, &name, &needs, req.cpu, req.ram)?;
         if let Some(s) = &v.status {
             let old = bb_update::newer("0.1.4", &s.version);
             if req.leave_running
@@ -95,6 +104,9 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
             }
             if light && old {
                 say(&format!("note: {} runs version {}: it runs this light job as an ordinary one of one processor", v.paired.name, s.version));
+            }
+            if req.urgent && !s.knows_shared() {
+                say(&format!("note: {} runs version {}, which knows no urgent jobs: this one waits its turn there (bb update -w {})", v.paired.name, s.version, v.paired.name));
             }
         }
         (v.paired.clone(), ctx.pair_key(&v.paired).ok_or("the worker's key is damaged; pair it again")?)
@@ -122,7 +134,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
             (p.id.clone(), p.name.clone(), p.dir.clone(), tref)
         }
         (Some(p), false) => (p.id.clone(), p.name.clone(), p.dir.clone(), TreeRef::default()),
-        (None, false) => (String::from(ADHOC), String::from("(no project)"), plat::cwd(), TreeRef::default()),
+        (None, false) => (String::from(proto::ADHOC), String::from("(no project)"), plat::cwd(), TreeRef::default()),
         (None, true) => return Err(format!("this folder is no project yet: `bb init` writes its {} (or --no-sync runs a command without sending files)", crate::conf::PROJECT_FILE)),
     };
 
@@ -148,8 +160,12 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         outputs: req.outputs.clone(),
         created: now(),
         label: req.label.clone(),
+        urgent: req.urgent,
+        shared: offers.iter().map(|o| o.worker.id.clone()).collect(),
+        ..JobSpec::default()
     };
-    let rec = JobRec {
+    let offered_names: Vec<String> = offers.iter().map(|o| o.worker.name.clone()).collect();
+    let mut rec = JobRec {
         id: spec.id.clone(),
         worker_id: worker.id.clone(),
         worker: worker.name.clone(),
@@ -160,7 +176,13 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         label: spec.label.clone(),
         command: spec.command_text(),
         outputs: spec.outputs.clone(),
-        state: String::from(proto::ST_SUBMITTED),
+        // (offered to several, it waits at once: none of them says so while nobody has it)
+        state: String::from(if offers.is_empty() { proto::ST_SUBMITTED } else { proto::ST_QUEUED }),
+        detail: if offers.is_empty() { String::new() } else { shared::waits_text(&offered_names) },
+        offered: spec.shared.clone(),
+        offered_names,
+        looked: spec.created,
+        urgent: spec.urgent,
         created: spec.created,
         exit: -1,
         ..JobRec::default()
@@ -170,6 +192,25 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
     if !ctx.save_job(&rec) {
         return Err(format!("{} cannot be written", ctx.job_path(&rec.id, "json")));
     }
+    if !offers.is_empty() {
+        match shared::send(ctx, &spec, &offers, views) {
+            Ok(unsure) if unsure.is_empty() => {}
+            Ok(unsure) => {
+                // (the app lists every job and may read this one already: what it wrote stays)
+                if let Some(_lock) = plat::FileLock::acquire(&ctx.job_path(&rec.id, "lock")) {
+                    rec = ctx.load_job(&rec.id).unwrap_or(rec);
+                    rec.unsure = unsure;
+                    ctx.save_job(&rec);
+                }
+            }
+            Err(e) => {
+                plat::delete(&ctx.job_path(&rec.id, "json"));
+                return Err(e);
+            }
+        }
+        shared::sent_to_slot(ctx, &spec);
+        return Ok(rec);
+    }
     let inbox = proto::inbox(&worker.id);
     let order = proto::order(proto::ORDER_START, j::obj([("job", spec.to_json())]));
     let sealed = crypt::seal(&key, &crypt::aad(&ctx.main.id, &inbox), j::text(&order).as_bytes());
@@ -178,6 +219,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         plat::delete(&ctx.job_path(&rec.id, "json"));
         return Err(format!("{}", e));
     }
+    shared::sent_to_slot(ctx, &spec);
     // the next job of this batch sees this worker as busier
     if let Some(v) = views.iter_mut().find(|v| v.paired.id == worker.id)
         && let Some(s) = &mut v.status {
@@ -220,19 +262,31 @@ pub fn pump(ctx: &Ctx, rec: &mut JobRec, wait: u32) -> Result<(), String> {
             return Ok(());
         }
     }
-    let worker = ctx.workers.iter().find(|w| w.id == rec.worker_id).ok_or_else(|| format!("the job's worker {} is no longer paired", rec.worker))?;
-    let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
+    let mut voices = shared::voices(ctx, rec)?;
     let channel = proto::job_channel(&ctx.main.id, &rec.id);
-    let aad = crypt::aad(&worker.id, &channel);
     let msgs = ctx.relay.ch_read(&channel, rec.after, wait)?;
     if msgs.is_empty() {
+        if shared::look(ctx, rec)? {
+            ctx.save_job(rec);
+        }
         return Ok(());
     }
     // an event counts as read once what it brought is kept: output that could not be written
     // stays at the relay and is read again
     let mut log_failed = false;
     for (seq, sealed) in msgs {
-        let Some(ev) = crypt::open(&key, &aad, &sealed).and_then(|p| j::parse(&p)).and_then(|v| Event::from_json(&v)) else {
+        let Some((by, v)) = voices.iter().find_map(|x| Some((x.id.clone(), x.open(&sealed)?))) else {
+            rec.after = seq;
+            continue;
+        };
+        if by == ctx.main.id {
+            rec.urgent |= j::str_of(&v, "t") == shared::SAID_URGENT;
+        } else if rec.open() {
+            // the first word of the worker that has it: only that one is listened to from here on
+            shared::has(ctx, rec, &by);
+            voices.retain(|x| x.id == by || x.id == ctx.main.id);
+        }
+        let Some(ev) = Event::from_json(&v) else {
             rec.after = seq;
             continue;
         };
@@ -366,9 +420,17 @@ pub fn fetch(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String
     Ok(tree.files.iter().map(|f| f.path.clone()).collect())
 }
 
-/// ask the job's worker to stop it
+/// ask the job's worker to stop it (one nobody has yet is cancelled right here)
 pub fn cancel(ctx: &Ctx, rec: &JobRec) -> Result<(), String> {
-    let worker = ctx.workers.iter().find(|w| w.id == rec.worker_id).ok_or_else(|| format!("the job's worker {} is no longer paired", rec.worker))?;
+    let id = if rec.open() {
+        match shared::cancel(ctx, rec)? {
+            Some(by) => by,
+            None => return Ok(()),
+        }
+    } else {
+        rec.worker_id.clone()
+    };
+    let worker = ctx.workers.iter().find(|w| w.id == id).ok_or_else(|| format!("the job's worker {} is no longer paired", rec.worker))?;
     let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
     let inbox = proto::inbox(&worker.id);
     let order = proto::order(proto::ORDER_CANCEL, j::obj([("id", j::s(&rec.id))]));
@@ -408,6 +470,13 @@ pub fn job_json(ctx: &Ctx, rec: &JobRec, tail: usize) -> Value {
     if !rec.detail.is_empty() {
         v.insert("detail", j::s(&rec.detail));
     }
+    if rec.open() {
+        // no worker has it yet: the first of these with room for it will
+        v.insert("waits_for", j::strs(&rec.offered_names));
+    }
+    if rec.urgent {
+        v.insert("urgent", Value::Bool(true));
+    }
     if fin {
         v.insert("exit_code", Value::i64(rec.exit));
         v.insert("duration_ms", j::n(rec.duration_ms));
@@ -439,8 +508,11 @@ pub fn job_line(rec: &JobRec) -> String {
         format!("exit {} in {}", rec.exit, bb_core::util::dur_text(rec.duration_ms))
     } else if rec.detail.is_empty() {
         String::new()
+    } else if rec.open() {
+        rec.detail.clone()
     } else {
         rec.detail.chars().take(40).collect()
     };
-    format!("{:<13} {:<10} {:<14} {:<8} {}  {}", rec.id, rec.state, rec.worker, bb_core::util::ago_text(rec.created), what, end)
+    let end = if rec.urgent && rec.waits() { format!("urgent  {}", end) } else { end };
+    format!("{:<13} {:<10} {:<14} {:<8} {}  {}", rec.id, rec.state, if rec.worker.is_empty() { "-" } else { &rec.worker }, bb_core::util::ago_text(rec.created), what, end)
 }

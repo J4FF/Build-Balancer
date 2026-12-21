@@ -156,7 +156,7 @@ pub fn pick<'a>(views: &'a [WorkerView], name: &str, n: &Needs, cpu: u32, ram: u
     }
     let key = |v: &&WorkerView| {
         let s = v.status.as_ref();
-        let jobs = s.map_or(0, |s| s.running.len() + s.queued.len());
+        let jobs = s.map_or(0, WorkerStatus::work);
         (jobs, core::cmp::Reverse(s.map_or(0, |s| s.cpu_idle())), s.map_or(0, |s| s.cpu_busy))
     };
     views.iter().filter(|v| why_not(v, n, cpu, ram).is_none()).min_by_key(key).ok_or_else(|| {
@@ -225,6 +225,10 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("control", Value::Bool(s.knows_live() && s.shots && s.control));
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
+    // (more jobs wait there than its status names)
+    if s.queued_more > 0 {
+        o.insert("queued_more", j::n(s.queued_more as u64));
+    }
     o.insert("tools", Value::Object(s.tools.iter().map(|t| (t.name.clone(), j::s(&t.version))).collect()));
     o.insert("tags", j::strs(&s.tags));
     o.insert("workspaces", Value::Array(s.workspaces.iter().map(|w| w.to_json()).collect()));
@@ -298,7 +302,12 @@ pub fn table(views: &[WorkerView]) -> String {
                 format!("{}/{}{} of {}, {}% busy", s.cpu_idle(), s.offer.cpu, if s.auto { " auto" } else { "" }, s.cpu_total, s.cpu_busy),
                 format!("{}/{}", size_text(s.ram_idle()), size_text(s.offer.ram)),
                 format!("{}/{}", size_text(s.disk_used), size_text(s.offer.disk)),
-                format!("{} running, {} queued", s.running.len(), s.queued.len()),
+                // (shared: they wait at other workers as well, and the first free one runs them)
+                format!("{} running, {} queued{}", s.running.len(), s.waiting(), match s.queued.iter().filter(|q| q.shared > 0).count() {
+                    0 => String::new(),
+                    n if n == s.queued.len() => String::from(" (shared)"),
+                    n => format!(" ({} shared)", n),
+                }),
             ],
             None => [v.paired.name.clone(), state, sys, String::from("-"), String::from("-"), String::from("-"), String::from("-")],
         };

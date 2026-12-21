@@ -9,6 +9,7 @@
 //   bb_logs      a job's output, in pieces
 //   bb_jobs      the newest jobs
 //   bb_cancel    stop a job
+//   bb_urgent    have a job that waits go before the others
 //   bb_fetch     bring a job's outputs into a folder
 //
 // Every tool answers with one JSON document (as text and as structuredContent).  A failure
@@ -108,9 +109,10 @@ fn tool(name: &str, description: &str, props: &[Prop], required: &[&str]) -> Val
 }
 
 const P_DIR: Prop = ("project_dir", "string", "The project's folder on this machine (it or a folder above holds buildbalancer.ini). Default: the folder the server was started in.");
-const P_WORKER: Prop = ("worker", "string", "A worker's name. Leave out to let the least busy fitting worker be picked.");
+const P_WORKER: Prop = ("worker", "string", "A worker's name. Leave out to let the first fitting worker with room for it run the job (one that has the project's files already goes first).");
 const P_NEEDS: Prop = ("needs", "string", "What the worker must have, e.g. \"os=linux cpu>=8 ram>=16G tool=cargo tag=gpu\".");
 const P_WAIT: Prop = ("wait_seconds", "integer", "Wait up to this long for the job to end before answering (0: answer at once with the job id). Keep it below your own tool timeout and ask again with bb_job.");
+const P_URGENT: Prop = ("urgent", "boolean", "Go before every waiting job that is not urgent (it stops none that runs). Only when a person waits for the result: the queue is shared with everybody else's jobs.");
 const P_JOB: Prop = ("job", "string", "A job id, the start of one, or \"last\".");
 
 fn tools() -> Value {
@@ -134,18 +136,20 @@ fn tools() -> Value {
                 ("slot", "string", "A separate copy of the project on the worker (default \"main\"); jobs of one slot run one after the other."),
                 ("sync", "boolean", "Send the project's files first (default true)."),
                 ("light", "boolean", "A light job: it holds no processors and starts at once, beside the jobs that do (a screenshot, a look at a log, `ls`). Two at a time per worker, 10 minutes at most."),
+                P_URGENT,
                 ("leave_running", "boolean", "Start the program and leave it running on the worker (an app with a window, a server): the job ends as soon as it has started. Only where the worker's owner allows it (bb-worker config --leave-running yes). Without it, everything a job starts -- also with nohup or & -- ends with the job."),
                 P_DIR,
                 P_WAIT,
             ],
             &[],
         ),
-        tool("bb_task", "Run a task defined in the project's buildbalancer.ini ([task.NAME]).", &[("task", "string", "The task's name."), P_WORKER, P_DIR, P_WAIT], &["task"]),
+        tool("bb_task", "Run a task defined in the project's buildbalancer.ini ([task.NAME]).", &[("task", "string", "The task's name."), P_WORKER, P_URGENT, P_DIR, P_WAIT], &["task"]),
         tool("bb_tasks", "List the tasks the project's buildbalancer.ini defines.", &[P_DIR], &[]),
         tool("bb_job", "The state of a job: state, exit_code, error, duration, outputs, the end of its log. With wait_seconds it waits for the job to end. Outputs of a finished job are fetched into the project folder.", &[P_JOB, P_WAIT, ("log_tail_lines", "integer", "Lines of output to include (default 40).")], &["job"]),
         tool("bb_logs", "A job's output from a byte position on (the whole log may be large: read it in pieces, or only its tail).", &[P_JOB, ("from_byte", "integer", "Start here (default 0); use next_byte of the last answer to continue."), ("max_bytes", "integer", "At most this much (default 20000)."), ("tail_lines", "integer", "Instead of a position: the last N lines.")], &["job"]),
         tool("bb_jobs", "The newest jobs with their states.", &[("limit", "integer", "How many (default 20).")], &[]),
         tool("bb_cancel", "Stop a job; everything it started on the worker ends.", &[P_JOB], &["job"]),
+        tool("bb_urgent", "Have a job that waits go before every waiting job that is not urgent. Only when a person waits for the result.", &[P_JOB], &["job"]),
         tool("bb_fetch", "Bring a finished job's outputs into a folder (default: the project folder, same relative paths).", &[P_JOB, ("to", "string", "Another folder to write them to.")], &["job"]),
     ])
 }
@@ -239,6 +243,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 sync,
                 light: a.get("light").and_then(Value::as_bool).unwrap_or(false),
                 leave_running: a.get("leave_running").and_then(Value::as_bool).unwrap_or(false),
+                urgent: a.get("urgent").and_then(Value::as_bool).unwrap_or(false),
             };
             let mut views = fleet::fleet(&ctx)?;
             let mut notes = Vec::new();
@@ -264,6 +269,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 outputs: t.outputs.clone(),
                 slot: t.slot.clone(),
                 label: t.name.clone(),
+                urgent: a.get("urgent").and_then(Value::as_bool).unwrap_or(t.urgent),
                 sync: true,
                 ..Request::default()
             };
@@ -315,6 +321,13 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 jobs::follow(&ctx, &mut rec, Some(tick_ms() + 15_000), &mut |_| {}, &mut |_| {})?;
             }
             Ok(jobs::job_json(&ctx, &rec, 10))
+        }
+        "bb_urgent" => {
+            let mut rec = ctx.find_job(a_str(a, "job"))?;
+            jobs::pump(&ctx, &mut rec, 0)?;
+            bb_main::shared::hurry(&ctx, &rec)?;
+            jobs::pump(&ctx, &mut rec, 0)?;
+            Ok(jobs::job_json(&ctx, &rec, 0))
         }
         "bb_fetch" => {
             let mut rec = ctx.find_job(a_str(a, "job"))?;

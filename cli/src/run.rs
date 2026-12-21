@@ -1,5 +1,5 @@
-// run -- the commands around jobs: run, task, sync, jobs, status, logs, wait, cancel, fetch,
-// forget, clean
+// run -- the commands around jobs: run, task, sync, jobs, status, logs, wait, cancel, urgent,
+// fetch, forget, clean
 
 use alloc::format;
 use alloc::string::String;
@@ -14,7 +14,7 @@ use crate::jobs::{self, Request};
 use crate::{ctx, fleet, parse, say, CmdResult, Reply};
 
 const RUN_VALUED: &[&str] = &["--worker", "--needs", "--cpu", "--ram", "--timeout", "--out", "--env", "--slot", "--cwd", "--sh", "--shell", "--label", "--to"];
-const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running"];
+const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running", "--urgent"];
 const RUN_SHORT: &[(&str, &str)] = &[("-w", "--worker"), ("-d", "--detach"), ("-q", "--quiet"), ("-o", "--out")];
 
 /// the options of `bb run` that `bb task` and `bb sync` share, laid over a request
@@ -54,6 +54,9 @@ fn overrides(cli: &Cli, r: &mut Request) -> Result<(), String> {
     if cli.flag("--leave-running") {
         r.leave_running = true;
     }
+    if cli.flag("--urgent") {
+        r.urgent = true;
+    }
     Ok(())
 }
 
@@ -72,6 +75,7 @@ fn task_request(t: &Task) -> Request {
         outputs: t.outputs.clone(),
         slot: t.slot.clone(),
         label: t.name.clone(),
+        urgent: t.urgent,
         sync: true,
         ..Request::default()
     }
@@ -79,7 +83,10 @@ fn task_request(t: &Task) -> Request {
 
 /// what a finished (or detached) job looks like to people
 fn summary(rec: &JobRec, files: &[String]) -> String {
-    let mut s = format!("job {} on {}: {}", rec.id, rec.worker, rec.state);
+    let mut s = format!("job {}{}: {}", rec.id, rec.on(), rec.state);
+    if rec.open() {
+        s += &format!(" ({})", rec.detail);
+    }
     if proto::is_final(&rec.state) {
         s += &format!(" (exit {}, {}", rec.exit, bb_core::util::dur_text(rec.duration_ms));
         if rec.peak_ram > 0 {
@@ -101,6 +108,11 @@ fn summary(rec: &JobRec, files: &[String]) -> String {
         }
     }
     s
+}
+
+/// what stands in front of a job's output among others: its task, else its worker
+fn name_of(rec: &JobRec) -> &str {
+    [&rec.label, &rec.worker, &rec.id].into_iter().find(|n| !n.is_empty()).map_or("", String::as_str)
 }
 
 /// Follow jobs to their end, printing their output (with the job's name in front when there
@@ -130,7 +142,7 @@ fn finish(ctx: &Ctx, mut recs: Vec<JobRec>, cli: &Cli, json: bool, deadline: Opt
                 if !new.is_empty() {
                     if many {
                         // whole lines only, each with its job in front
-                        let name = if rec.label.is_empty() { rec.worker.clone() } else { rec.label.clone() };
+                        let name = String::from(name_of(rec));
                         partial[i] += &String::from_utf8_lossy(&new);
                         while let Some(p) = partial[i].find('\n') {
                             let line: String = partial[i].drain(..=p).collect();
@@ -145,7 +157,7 @@ fn finish(ctx: &Ctx, mut recs: Vec<JobRec>, cli: &Cli, json: bool, deadline: Opt
             if states[i] != now_state {
                 states[i] = now_state;
                 if !quiet && !proto::is_final(&rec.state) {
-                    say(&format!("{}{} on {}: {}{}", if many { format!("[{}] ", rec.label) } else { String::new() }, rec.id, rec.worker, rec.state, if rec.detail.is_empty() { String::new() } else { format!(" ({})", rec.detail) }));
+                    say(&format!("{}{}{}: {}{}", if many { format!("[{}] ", rec.label) } else { String::new() }, rec.id, rec.on(), rec.state, if rec.detail.is_empty() { String::new() } else { format!(" ({})", rec.detail) }));
                 }
             }
         }
@@ -155,7 +167,7 @@ fn finish(ctx: &Ctx, mut recs: Vec<JobRec>, cli: &Cli, json: bool, deadline: Opt
     }
     for (i, rec) in recs.iter().enumerate() {
         if !json && !partial[i].is_empty() {
-            out(&format!("[{}] {}\n", if rec.label.is_empty() { &rec.worker } else { &rec.label }, partial[i]));
+            out(&format!("[{}] {}\n", name_of(rec), partial[i]));
         }
     }
     let mut text = String::new();
@@ -194,8 +206,13 @@ fn finish(ctx: &Ctx, mut recs: Vec<JobRec>, cli: &Cli, json: bool, deadline: Opt
     Ok(Reply { code, text: String::new(), json: json_doc })
 }
 
+/// where a job was sent, in a sentence
+fn sent_to(r: &JobRec) -> String {
+    if r.open() { format!("the first free of: {}", r.offered_names.join(", ")) } else { r.worker.clone() }
+}
+
 fn detached(ctx: &Ctx, recs: &[JobRec]) -> Reply {
-    let text: String = recs.iter().map(|r| format!("job {} sent to {}  (bb status {} / bb logs -f {} / bb wait {})\n", r.id, r.worker, r.id, r.id, r.id)).collect();
+    let text: String = recs.iter().map(|r| format!("job {} sent to {}  (bb status {} / bb logs -f {} / bb wait {})\n", r.id, sent_to(r), r.id, r.id, r.id)).collect();
     let docs: Vec<Value> = recs.iter().map(|r| jobs::job_json(ctx, r, 0)).collect();
     let json = if docs.len() == 1 { docs.into_iter().next().unwrap_or(Value::Null) } else { j::obj([("ok", Value::Bool(true)), ("jobs", Value::Array(docs))]) };
     Reply::ok(text, json)
@@ -284,7 +301,7 @@ pub fn task(args: &[String], json: bool) -> CmdResult {
         })
         .map_err(|e| format!("task {}: {}{}", t.name, e, if recs.is_empty() { String::new() } else { format!(" (already sent: {})", recs.iter().map(|r: &JobRec| r.id.as_str()).collect::<Vec<_>>().join(", ")) }))?;
         if !quiet {
-            say(&format!("task {} -> {} as {}", t.name, rec.worker, rec.id));
+            say(&format!("task {} -> {} as {}", t.name, sent_to(&rec), rec.id));
         }
         let mut rec = rec;
         remember_fetch(&ctx, &mut rec, &cli);
@@ -304,7 +321,7 @@ pub fn tasks(args: &[String]) -> CmdResult {
     for t in &project.tasks {
         let cmd = if t.script.is_empty() { t.argv.join(" ") } else { format!("sh: {}", t.script) };
         text += &format!("  {:<18} {}{}{}\n", t.name, cmd, if t.needs.is_empty() { String::new() } else { format!("   [needs {}]", t.needs) }, if t.outputs.is_empty() { String::new() } else { format!("   [outputs {}]", t.outputs.join(" ")) });
-        list.push(j::obj([("name", j::s(&t.name)), ("command", j::s(&cmd)), ("needs", j::s(&t.needs)), ("worker", j::s(&t.worker)), ("cpu", j::n(t.cpu as u64)), ("ram", j::n(t.ram)), ("timeout_seconds", j::n(t.timeout)), ("outputs", j::strs(&t.outputs))]));
+        list.push(j::obj([("name", j::s(&t.name)), ("command", j::s(&cmd)), ("needs", j::s(&t.needs)), ("worker", j::s(&t.worker)), ("cpu", j::n(t.cpu as u64)), ("ram", j::n(t.ram)), ("urgent", Value::Bool(t.urgent)), ("timeout_seconds", j::n(t.timeout)), ("outputs", j::strs(&t.outputs))]));
     }
     if project.tasks.is_empty() {
         text += &format!("  (no tasks yet: add [task.NAME] sections to {})\n", conf::PROJECT_FILE);
@@ -432,7 +449,7 @@ pub fn wait(args: &[String], json: bool) -> CmdResult {
             Some(a) => a.to_vec(),
             None => alloc::vec![rep.json.clone()],
         };
-        rep.text = docs.iter().map(|d| format!("job {} on {}: {}{}\n", j::str_of(d, "job"), j::str_of(d, "worker"), j::str_of(d, "state"), d.get("exit_code").and_then(Value::as_i64).map_or(String::new(), |c| format!(" (exit {})", c)))).collect();
+        rep.text = docs.iter().map(|d| format!("job {}{}: {}{}\n", j::str_of(d, "job"), Some(j::str_of(d, "worker")).filter(|w| !w.is_empty()).map_or(String::new(), |w| format!(" on {}", w)), j::str_of(d, "state"), d.get("exit_code").and_then(Value::as_i64).map_or(String::new(), |c| format!(" (exit {})", c)))).collect();
     }
     Ok(rep)
 }
@@ -449,6 +466,18 @@ pub fn cancel(args: &[String]) -> CmdResult {
     }
     let text = if proto::is_final(&rec.state) { format!("job {}: {}\n", rec.id, rec.state) } else { format!("job {}: cancel sent; the worker has not confirmed yet (it is {})\n", rec.id, rec.state) };
     Ok(Reply::ok(text, jobs::job_json(&ctx, &rec, 0)))
+}
+
+/// have a job that waits go before the others
+pub fn urgent(args: &[String]) -> CmdResult {
+    let cli = parse(args, &[], &[], &[], false)?;
+    let ctx = ctx(&cli)?;
+    let mut rec = one_job(&cli, &ctx, "urgent")?;
+    jobs::pump(&ctx, &mut rec, 0)?;
+    bb_main::shared::hurry(&ctx, &rec)?;
+    // (this machine's own word about it, for the record)
+    jobs::pump(&ctx, &mut rec, 0)?;
+    Ok(Reply::ok(format!("job {} goes before every waiting job that is not urgent\n", rec.id), jobs::job_json(&ctx, &rec, 0)))
 }
 
 pub fn fetch(args: &[String]) -> CmdResult {

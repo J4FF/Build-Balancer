@@ -5,6 +5,7 @@
 //           project's settings (buildbalancer.ini)
 //   fleet   the workers as they are right now, and which of them fits a job
 //   jobs    submit, follow, fetch, cancel
+//   shared  a job for the first of several workers that has room for it, and urgent ones
 //   ops     setup, pairing, unpairing, projects, cleaning up on workers, what they lend
 //   files   the folder a worker shares: files brought there and taken from there
 //   live    the live view of a worker's screen, with its mouse and keyboard
@@ -19,3 +20,4 @@ pub mod fleet;
 pub mod jobs;
 pub mod live;
 pub mod ops;
+pub mod shared;

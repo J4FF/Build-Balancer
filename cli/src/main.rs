@@ -16,6 +16,7 @@
 //   bb tasks                      the project's tasks
 //   bb sync [-w WORKER | --all]   send the project without running anything
 //   bb jobs | status JOB | logs JOB [-f] | wait JOB.. | cancel JOB | fetch JOB | forget JOB
+//   bb urgent JOB                 a job that waits goes before those that are not urgent
 //   bb clean [-w WORKER | --all]  remove what a worker (every worker) keeps of the project
 //   bb update [--check] [-w WORKER | --workers | --all]   the newest release: for this machine,
 //                                 for workers (they fetch it themselves and start again), or both
@@ -91,7 +92,7 @@ fn usage() -> String {
          \n\
          bb init [--name NAME]                 make this folder a project\n\
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
-         \x20   -w, --worker NAME    this worker (default: the least busy one that fits)\n\
+         \x20   -w, --worker NAME    this worker (default: the first with room for it of all that fit)\n\
          \x20   --needs \"os=linux cpu>=8 ram>=8G tool=cargo tag=gpu\"\n\
          \x20   --cpu N --ram SIZE   what the job holds on the worker (default: all it lends)\n\
          \x20   --out PATTERN        files to bring back (\"build/**/*.exe\"; repeatable)\n\
@@ -101,6 +102,7 @@ fn usage() -> String {
          \x20   --no-sync            do not send the project's files first\n\
          \x20   --light              holds no processors: starts at once beside the other jobs\n\
          \x20                        (a screenshot, a look at a log; 10 minutes at most)\n\
+         \x20   --urgent             before every waiting job that is not urgent (it stops none that runs)\n\
          \x20   --leave-running      start the program and leave it running (an app, a server):\n\
          \x20                        where the worker's owner allows it; otherwise everything a\n\
          \x20                        job starts -- also with nohup or & -- ends with the job\n\
@@ -114,6 +116,7 @@ fn usage() -> String {
          bb logs JOB [-f] [--tail N]           its output (-f: follow)\n\
          bb wait JOB.. [--timeout 30m]         until they ended\n\
          bb cancel JOB\n\
+         bb urgent JOB                         a job that waits goes before those that are not urgent\n\
          bb fetch JOB [--to DIR]               bring its outputs here\n\
          bb forget JOB | --done                drop job records\n\
          bb clean [-w NAME | --all]            remove what a worker (--all: every worker) keeps of this project\n\
@@ -164,6 +167,7 @@ fn main_cmd() -> i32 {
         "logs" | "log" => run::logs(rest, json),
         "wait" => run::wait(rest, json),
         "cancel" => run::cancel(rest),
+        "urgent" => run::urgent(rest),
         "fetch" => run::fetch(rest),
         "forget" => run::forget(rest),
         "clean" => run::clean(rest),

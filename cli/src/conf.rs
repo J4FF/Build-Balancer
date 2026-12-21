@@ -100,6 +100,16 @@ record! {
         pub fetched_to: String,
         pub fetched_files: u64,
         pub log_bytes: u64,
+        /// The workers it was offered to, their ids and names: the first with room for it runs
+        /// it, and until one has it `worker_id` is empty (shared.rs).  Empty: sent to one.
+        pub offered: Vec<String>,
+        pub offered_names: Vec<String>,
+        /// ... those of them it may not have reached (the relay did not answer)
+        pub unsure: Vec<String>,
+        /// when the relay was last asked who has it
+        pub looked: i64,
+        /// it goes before the jobs that are not urgent
+        pub urgent: bool,
     }
 }
 
@@ -268,6 +278,7 @@ pub struct Task {
     pub slot: String,
     pub cwd: String,
     pub env: Vec<EnvVar>,
+    pub urgent: bool,
 }
 
 /// a project: its folder and what buildbalancer.ini says
@@ -368,6 +379,7 @@ impl Project {
                 outputs: split_list(get("outputs")),
                 slot: String::from(get("slot")),
                 cwd: String::from(get("cwd")),
+                urgent: ini.get_int(sec, "urgent", 0) != 0,
                 env: parse_env(&split_list(get("env"))).map_err(|e| format!("{}: [{}] env: {}", path, sec, e))?,
             };
             if t.argv.is_empty() && t.script.is_empty() {

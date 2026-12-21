@@ -1052,8 +1052,11 @@ pub fn recover(dir: &str, main_id: &str) -> (Vec<JobSpec>, Vec<(JobSpec, RunInfo
     for e in plat::fs::read_dir(&root).unwrap_or_default() {
         let jd = plat::fs::join(&root, &e.name);
         let has = |name: &str| plat::file_exists(&plat::fs::join(&jd, name)) == 1;
-        let spec = match j::load::<JobSpec>(&plat::fs::join(&jd, "spec.json")) {
-            Some(s) if s.main == main_id && s.id == e.name => s,
+        // (a shared job that is nobody's yet: a copy, shared.rs)
+        let copy = !has("spec.json");
+        let spec = match j::load::<JobSpec>(&plat::fs::join(&jd, if copy { crate::shared::OFFER } else { "spec.json" })) {
+            // (one that this worker had taken is its own now)
+            Some(s) if s.main == main_id && s.id == e.name => JobSpec { shared: if copy { s.shared.clone() } else { Vec::new() }, ..s },
             _ => {
                 bb_core::util::remove_tree(&jd);
                 continue;
@@ -1084,7 +1087,7 @@ pub fn recover(dir: &str, main_id: &str) -> (Vec<JobSpec>, Vec<(JobSpec, RunInfo
             queue.push(spec);
         }
     }
-    queue.sort_by_key(|s| s.created);
+    queue.sort_by_key(crate::turns::arrived);
     (queue, adopt)
 }
 

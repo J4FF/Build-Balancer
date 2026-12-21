@@ -129,6 +129,10 @@ record! {
         pub ram: u64,
         pub started: i64,
         pub command: String,
+        /// it waits at so many workers, and the first with room for it runs it (0: here only)
+        pub shared: u32,
+        /// it goes before the jobs that are not
+        pub urgent: bool,
     }
 }
 
@@ -297,7 +301,9 @@ record! {
         pub enforce_ram: String,
         pub enforce_disk: String,
         pub running: Vec<JobBrief>,
+        /// the jobs that wait, STATUS_QUEUED of them at the most, and how many more there are
         pub queued: Vec<JobBrief>,
+        pub queued_more: u32,
         pub workspaces: Vec<Workspace>,
         pub tools: Vec<Tool>,
         pub tags: Vec<String>,
@@ -351,6 +357,26 @@ impl WorkerStatus {
     /// whether it shares a folder with the main machine (ORDER_FILES): a worker from 0.1.14 on
     pub fn knows_files(&self) -> bool {
         self.since(0, 1, 14)
+    }
+
+    /// whether it knows jobs shared with other workers, urgent ones, and the projects' turns: a
+    /// worker from 0.1.16 on
+    pub fn knows_shared(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
+    /// how many jobs wait there (its status names the first of them only)
+    pub fn waiting(&self) -> usize {
+        self.queued.len() + self.queued_more as usize
+    }
+
+    /// The jobs it has to do, in thousandths: a job that waits at three workers is a third of
+    /// one at each.
+    pub fn work(&self) -> u64 {
+        let queued: u64 = self.queued.iter().map(|q| 1000 / q.shared.max(1) as u64).sum();
+        // (those it does not name: like the ones it does)
+        let more = if self.queued.is_empty() { 0 } else { self.queued_more as u64 * queued / self.queued.len() as u64 };
+        self.running.len() as u64 * 1000 + queued + more
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -732,8 +758,29 @@ record! {
         pub created: i64,
         /// a name for people (a task's name)
         pub label: String,
+        /// it goes before every waiting job that is not urgent (ORDER_URGENT; it stops none)
+        pub urgent: bool,
+        /// A shared job (ORDER_SHARED): the ids of the workers it was offered to.  The first
+        /// that has room for it takes it (taken.rs) and runs it.  Empty: this worker's alone.
+        pub shared: Vec<String>,
+        /// How long this worker leaves a shared job to the others once it has room for it (ms):
+        /// always, and where it does not hold the project's files yet, but another one does.
+        pub head: u64,
+        pub head_cold: u64,
+        /// (the worker's own note: the order in which its jobs came)
+        pub arrived: u64,
     }
 }
+
+/// The waiting jobs a status names.  The relay takes a status of 256 KiB at the most, and with
+/// hundreds of jobs that wait at every worker a list of all of them would be more than that.
+pub const STATUS_QUEUED: usize = 200;
+/// A shared job nobody had room for in so many days ends with an error instead of waiting on:
+/// a worker that finds one that old in its inbox (it was switched off) does not start it.
+pub const SHARED_DAYS: i64 = 7;
+/// the project id of commands that run outside a project: they share a folder, but none of them
+/// counts on what another one left there
+pub const ADHOC: &str = "p-adhoc";
 
 /// light jobs that run at once on a worker, beside the others
 pub const LIGHT_AT_ONCE: usize = 2;
@@ -772,6 +819,14 @@ pub fn order(kind: &str, fields: Value) -> Value {
 }
 
 pub const ORDER_START: &str = "job.start";
+/// A job for the first of several workers that has room for it: {"job": JobSpec with `shared`}.
+/// Known from 0.1.16 on; a worker before drops it, so it can never run one nobody gave it.
+pub const ORDER_SHARED: &str = "job.shared";
+/// Another worker has a shared job: {"id", "by": its device id}.  From worker to worker, sealed
+/// with taken::seal.
+pub const ORDER_TAKEN: &str = "job.taken";
+/// A job that waits goes before those that are not urgent: {"id"}.  Known from 0.1.16 on.
+pub const ORDER_URGENT: &str = "job.urgent";
 pub const ORDER_CANCEL: &str = "job.cancel";
 pub const ORDER_WS_REMOVE: &str = "ws.remove";
 /// bring the worker's programs up to the newest release and start again (when nothing runs)
