@@ -3,6 +3,7 @@
 # Run it after a build to see that the three programs still work together.
 #
 #   tools/smoke.sh [FOLDER WITH THE PROGRAMS]      default: dist/<this system>
+#   BB_SMOKE_ONLY="NAME .." tools/smoke.sh ..      a fleet, and only these parts of tools/smoke.d
 #
 # Works on Linux, on macOS and in Git Bash on Windows.  Everything it makes lies in one
 # temporary folder; it ends the relay and the worker it started.
@@ -67,6 +68,7 @@ wait_for() { # seconds, command...
         sleep 0.2
     done
 }
+job_of() { grep '"job"' | sed 's/.*: "\(.*\)".*/\1/'; }
 die() { # what is missing, the log that may say why
     echo "FAIL  $1"
     [ -f "$2" ] && sed 's/^/      | /' "$2"
@@ -144,6 +146,35 @@ else
     script='if [ -e ignored ]; then echo ignored-was-sent; else cat src/in.txt > out.txt; fi'
     slow='sleep 30'
 fi
+# The parts in tools/smoke.d: checks of one feature each, read into this script (so they have its
+# functions and this fleet: smoke-main, one worker smoke-worker, the project in "$work/proj").
+# A part leaves the fleet as it found it.
+parts() { # names, or nothing for all of them
+    [ $# = 0 ] && set -- $(ls "$root/tools/smoke.d" 2>/dev/null | sed -n 's/\.sh$//p')
+    for part in "$@"; do
+        [ -f "$root/tools/smoke.d/$part.sh" ] || die "there is no tools/smoke.d/$part.sh" /dev/null
+        cd "$work/proj" || exit 1
+        . "$root/tools/smoke.d/$part.sh"
+    done
+    cd "$work/proj" || exit 1
+}
+finish() { # says how it went, and ends the test
+    echo
+    if [ "$fails" = 0 ]; then
+        echo "all checks passed"
+    else
+        echo "$fails check(s) failed"
+        echo "--- worker.log"
+        tail -n 300 "$work/worker/logs/worker.log"
+    fi
+    exit "$fails"
+}
+if [ -n "${BB_SMOKE_ONLY:-}" ]; then
+    # shellcheck disable=SC2086
+    parts $BB_SMOKE_ONLY
+    finish
+fi
+
 "$bb" run -q --out out.txt --sh "$script"
 check "job runs" 0 $?
 check "output came back" "hello" "$(tr -d '\r' <out.txt 2>/dev/null)"
@@ -296,7 +327,6 @@ check "... the running worker empties the drive" yes "$(wait_for 20 gone)"
 check "... and it is not named any more" 0 "$("$bin/bb-worker$ext" config --data "$work/worker" | grep -c "extern")"
 
 # a light job starts at once beside a job that holds every lent processor
-job_of() { grep '"job"' | sed 's/.*: "\(.*\)".*/\1/'; }
 big=$("$bb" run -d --json --sh "$slow" | job_of)
 wait_for 30 in_state "$big" running >/dev/null || die "the long job did not get to run" "$work/worker.out"
 "$bb" run -q --light --no-sync --sh "echo light" >"$work/light.out" 2>&1
@@ -601,6 +631,9 @@ check "... and a job runs on it" by-itself "$("$bb" logs "$auto" 2>/dev/null | t
 "$bb" limits smoke-worker --auto no >"$work/limits.out" 2>&1
 check "bb limits --auto no: back to what is set" 1 "$(grep -c "lends  *what is set" "$work/limits.out")"
 
+# every part in tools/smoke.d
+parts
+
 # a list of workers that cannot be read is an error, not "no worker" (Linux, macOS: chmod;
 # the Windows case -- a file an administrator wrote -- needs one to test)
 if [ "$win" != 1 ] && [ "$(id -u)" != 0 ]; then
@@ -630,12 +663,4 @@ check "a paired machine that never ran gets a hint" 1 "$("$bb" workers | grep -c
 "$bb" limits smoke-idle --cpu 1 >"$work/limits.out" 2>&1
 check "... and a change of what it lends waits for it" 1 "$(grep -c "is offline: it takes the change over when it is back" "$work/limits.out")"
 
-echo
-if [ "$fails" = 0 ]; then
-    echo "all checks passed"
-else
-    echo "$fails check(s) failed"
-    echo "--- worker.log"
-    tail -n 300 "$work/worker/logs/worker.log"
-fi
-exit "$fails"
+finish
