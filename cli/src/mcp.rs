@@ -41,7 +41,14 @@ fn response(id: Value, result: Result<Value, (i64, String)>) -> Option<String> {
         Ok(r) => v.insert("result", r),
         Err((code, message)) => v.insert("error", j::obj([("code", Value::i64(code)), ("message", j::s(&message))])),
     };
-    Some(format!("{}\n", j::text(&v)))
+    let text = j::text(&v);
+    if text.is_empty() {
+        // (an empty line would leave the client waiting for its answer)
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        let e = j::obj([("code", Value::i64(-32603)), ("message", j::s("the answer cannot be written as JSON"))]);
+        return Some(format!("{}\n", j::text(&j::obj([("jsonrpc", j::s("2.0")), ("id", id), ("error", e)]))));
+    }
+    Some(format!("{}\n", text))
 }
 
 fn handle(dir: &str, line: &[u8]) -> Option<String> {

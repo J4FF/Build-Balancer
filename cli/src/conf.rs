@@ -220,7 +220,7 @@ impl Ctx {
     }
 
     pub fn save_job(&self, r: &JobRec) -> bool {
-        bb_core::util::put_file(&self.job_path(&r.id, "json"), bb_core::j::pretty(&bb_core::j::Json::to_json(r)).as_bytes())
+        bb_core::j::file_text(r).is_some_and(|text| bb_core::util::put_file(&self.job_path(&r.id, "json"), text.as_bytes()))
     }
 
     pub fn load_job(&self, id: &str) -> Option<JobRec> {

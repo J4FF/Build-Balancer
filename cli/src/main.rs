@@ -182,7 +182,9 @@ fn main_cmd() -> i32 {
     match r {
         Ok(rep) => {
             if json {
-                out(&format!("{}\n", j::pretty(&rep.json)));
+                if !print(&rep.json) {
+                    return 1;
+                }
             } else if !rep.text.is_empty() {
                 out(&rep.text);
                 if !rep.text.ends_with('\n') {
@@ -193,7 +195,7 @@ fn main_cmd() -> i32 {
         }
         Err(e) => {
             if json {
-                out(&format!("{}\n", j::pretty(&j::obj([("ok", Value::Bool(false)), ("error", j::s(&e))]))));
+                print(&j::obj([("ok", Value::Bool(false)), ("error", j::s(&e))]));
             } else {
                 err(&format!("bb: {}\n", e));
             }
@@ -208,6 +210,18 @@ pub fn parse(args: &[String], valued: &[&str], flags: &[&str], short: &[(&str, &
     let mut v: Vec<&str> = valued.to_vec();
     v.push("--config");
     let cli = Cli::parse(args, &v, short, command)?;
+/// A document on standard output -> whether it is there.  Never an empty line that looks like
+/// an answer: what cannot be written is an error.
+fn print(doc: &Value) -> bool {
+    let text = j::pretty(doc);
+    if text.is_empty() {
+        err("bb: the answer cannot be written as JSON; without --json it comes as text\n");
+        return false;
+    }
+    out(&format!("{}\n", text));
+    true
+}
+
     let mut known = v.clone();
     known.extend_from_slice(flags);
     known.push("--json");
