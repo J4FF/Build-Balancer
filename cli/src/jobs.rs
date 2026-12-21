@@ -9,7 +9,8 @@
 //
 // A record and a log file per job live in the config folder, so every later `bb` call --
 // from another terminal, from an agent -- finds the job by its id.  Whoever reads a job's
-// channel holds the job's lock file; others read what that one wrote.
+// channel holds the job's lock file; others read what that one wrote.  The lock's file goes
+// with the job's end, record and log some weeks later (records.rs).
 
 use alloc::format;
 use alloc::string::String;
@@ -23,6 +24,7 @@ use bb_sync::{Apply, Known};
 
 use crate::conf::{Ctx, JobRec, Project};
 use crate::fleet::{self, Needs, WorkerView};
+use crate::records;
 
 /// what to run and where
 #[derive(Default, Clone, Debug)]
@@ -206,7 +208,8 @@ pub fn pump(ctx: &Ctx, rec: &mut JobRec, wait: u32) -> Result<(), String> {
     if proto::is_final(&rec.state) {
         return Ok(());
     }
-    let Some(_lock) = plat::FileLock::acquire(&ctx.job_path(&rec.id, "lock")) else {
+    let lock_path = ctx.job_path(&rec.id, "lock");
+    let Some(lock) = plat::FileLock::acquire(&lock_path) else {
         // another bb reads this job right now: take over what it wrote
         plat::sleep_ms(400);
         if let Some(r) = ctx.load_job(&rec.id) {
@@ -217,6 +220,7 @@ pub fn pump(ctx: &Ctx, rec: &mut JobRec, wait: u32) -> Result<(), String> {
     if let Some(r) = ctx.load_job(&rec.id) {
         *rec = r;
         if proto::is_final(&rec.state) {
+            records::drop_lock(lock, &lock_path);
             return Ok(());
         }
     }
@@ -270,8 +274,9 @@ pub fn pump(ctx: &Ctx, rec: &mut JobRec, wait: u32) -> Result<(), String> {
         return Err(format!("{} cannot be written (is the disk full?)", ctx.job_path(&rec.id, if log_failed { "log" } else { "json" })));
     }
     if proto::is_final(&rec.state) {
-        // everything is kept here now: the relay can let the channel go
+        // everything is kept here now: the relay can let the channel go, and nobody reads it again
         let _ = ctx.relay.ch_delete(&channel);
+        records::drop_lock(lock, &lock_path);
     }
     Ok(())
 }
@@ -357,12 +362,27 @@ pub fn fetch(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String
     if rec.artifacts.is_empty() {
         return Ok(Vec::new());
     }
+    // (while it is held, records::tidy keeps the job however old it is; a second fetch goes on
+    // without it)
+    let lock_path = ctx.job_path(&rec.id, "lock");
+    let lock = plat::FileLock::acquire(&lock_path);
+    let r = fetch_into(ctx, rec, to);
+    if let Some(l) = lock {
+        records::drop_lock(l, &lock_path);
+    }
+    r
+}
+
+fn fetch_into(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String>, String> {
     let root = to.map(bb_core::util::abs_path).unwrap_or_else(|| rec.project_dir.clone());
     let tree = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &rec.artifacts)?;
     bb_sync::apply(&ctx.relay, &ctx.data, &root, &tree, &mut Known::default(), &Apply { delete: false, compare: true, budget: u64::MAX }, &mut |_, _| true)?;
     rec.fetched_to = root;
     rec.fetched_files = tree.files.len() as u64;
-    ctx.save_job(rec);
+    // (a job that was removed meanwhile does not come back)
+    if plat::file_exists_checked(&ctx.job_path(&rec.id, "json")) != Some(0) {
+        ctx.save_job(rec);
+    }
     Ok(tree.files.iter().map(|f| f.path.clone()).collect())
 }
 
