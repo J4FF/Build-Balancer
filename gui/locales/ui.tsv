@@ -141,6 +141,16 @@ Festplatte für Projekte	Disk for projects
 Werkzeuge	Tools
 {} räumt „{}“ weg.	{} is clearing “{}” away.
 Hat sich noch nicht gemeldet: läuft Build Balancer dort, und ist „Leistung verleihen“ eingeschaltet?	It has not reported yet: is Build Balancer running there, with “Lend power” switched on?
+Umbenennen	Rename
+Das Gerät anders nennen – hier und, sobald es erreichbar ist, auch dort.	Call the machine something else – here and, once it can be reached, there too.
+Enter übernimmt, Esc lässt es	Enter takes it, Esc leaves it
+So kann das Gerät nicht heißen	The machine cannot be called that
+„{}“ heißt jetzt „{}“.	“{}” is called “{}” now.
+„{}“ heißt jetzt „{}“ – in buildbalancer.ini so eintragen.	“{}” is called “{}” now – change it in buildbalancer.ini.
+Das Gerät erfährt es, sobald es online ist.	The machine hears it once it is online.
+Gilt nur hier: Version {} kennt das noch nicht.	Counts here only: version {} does not know this.
+Gilt nur hier: Dort bestimmt sein Besitzer.	Counts here only: its owner decides there.
+Gilt nur hier, das Gerät weiß es nicht: {}	Counts here only, the machine was not told: {}
 Entkoppeln …	Unpair …
 Was dieses Hauptgerät an die Geräte geschickt hat.	What this main machine has sent to the machines.
 Noch kein Auftrag	No job yet
