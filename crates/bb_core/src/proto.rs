@@ -9,6 +9,7 @@
 //   WorkerStatus    what a worker offers and does right now, to the main machine
 //   JobSpec         a job, main machine -> worker (the worker's inbox channel)
 //   OfferChange     what a worker is to lend from now on, main machine -> worker (its inbox)
+//   ORDER_NAME      what the main machine calls a worker from now on (its inbox)
 //   Shot            a picture of a worker's screen, asked for by the main machine (its status)
 //   Input           the mouse and keyboard on a worker's screen, main machine -> worker
 //   LiveFrame       the live view of a worker's screen, worker -> main machine
@@ -351,6 +352,12 @@ impl WorkerStatus {
     /// whether it shares a folder with the main machine (ORDER_FILES): a worker from 0.1.14 on
     pub fn knows_files(&self) -> bool {
         self.since(0, 1, 14)
+    }
+
+    /// whether it can be told what the main machine calls it (ORDER_NAME): a worker from
+    /// 0.1.16 on
+    pub fn knows_name(&self) -> bool {
+        self.since(0, 1, 16)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -778,6 +785,10 @@ pub const ORDER_WS_REMOVE: &str = "ws.remove";
 pub const ORDER_UPDATE: &str = "update";
 /// lend something else: {"change": OfferChange} (where the worker's owner lets the main machine)
 pub const ORDER_OFFER: &str = "offer.set";
+/// The main machine calls this worker by another name now: {"id": names the order, "name"}.
+/// The worker takes it as its own (Config::name), unless its owner keeps its settings to
+/// itself (WorkerStatus::offer_locked).  Known from 0.1.16 on.
+pub const ORDER_NAME: &str = "name.set";
 /// Someone looks at the worker's load: measure and report every two seconds for the next
 /// WATCH_SECS (asked again while the look lasts), instead of every ten.
 pub const ORDER_WATCH: &str = "watch";

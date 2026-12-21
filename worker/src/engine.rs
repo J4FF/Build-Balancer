@@ -1307,6 +1307,7 @@ fn order(w: &Arc<Worker>, v: &Value) {
             let Some(change) = v.get("change").and_then(OfferChange::from_json) else { return };
             set_offer(w, &change);
         }
+        proto::ORDER_NAME => crate::rename::order(w, v),
         proto::ORDER_SHOT => {
             let (w2, id) = (w.clone(), String::from(j::str_of(v, "id")));
             if plat::thread_spawn(0, Box::new(move || crate::shot::take(&w2, &id))).is_none() {

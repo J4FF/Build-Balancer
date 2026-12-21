@@ -139,7 +139,7 @@ pub fn pick<'a>(views: &'a [WorkerView], name: &str, n: &Needs, cpu: u32, ram: u
         return Err(String::from("no worker is paired yet: run `bb pair` and follow what it prints"));
     }
     if !name.is_empty() && name != "auto" {
-        let v = views.iter().find(|v| v.paired.id == name || v.paired.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no worker \"{}\"; paired: {}", name, views.iter().map(|v| v.paired.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+        let v = views.iter().find(|v| v.paired.called(name)).ok_or_else(|| crate::rename::unknown(views.iter().map(|v| &v.paired), name))?;
         return match why_not(v, n, cpu, ram) {
             // a named worker that is offline still gets the job, which starts once the worker is
             // back -- unless what is known of it says it never could run it

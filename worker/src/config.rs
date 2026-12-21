@@ -321,10 +321,7 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
         c.tools = v.split([',', ' ']).map(|s| String::from(s.trim())).filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).collect();
     }
     if let Some(v) = cli.value("--name") {
-        if v.trim().is_empty() || v.len() > 60 {
-            return Err(String::from("--name takes 1 to 60 characters"));
-        }
-        c.name = String::from(v.trim());
+        c.name = bb_core::names::check(v).map_err(|e| format!("--name: {}", e))?;
     }
     Ok(*c != before)
 }
