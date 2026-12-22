@@ -92,6 +92,8 @@ record! {
         pub sync_files: u64,
         pub sync_bytes: u64,
         pub artifacts: TreeRef,
+        /// they lie at the worker, or did when the job ended (Done::near)
+        pub near: bool,
         /// what `bb run` said of the outputs, for whoever waits for the job later: leave them
         /// at the relay (--no-fetch), or write them to this folder (--to; "": the project)
         pub no_fetch: bool,

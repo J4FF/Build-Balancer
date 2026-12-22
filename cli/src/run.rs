@@ -93,7 +93,7 @@ fn summary(rec: &JobRec, files: &[String]) -> String {
             s += &if rec.artifacts.files == 0 {
                 String::from("\n  outputs: no file matched the patterns")
             } else if rec.fetched_to.is_empty() {
-                format!("\n  outputs: {} files, {} at the relay (bb fetch {})", rec.artifacts.files, size_text(rec.artifacts.bytes), rec.id)
+                format!("\n  outputs: {} files, {} at the {} (bb fetch {})", rec.artifacts.files, size_text(rec.artifacts.bytes), if rec.near { "worker" } else { "relay" }, rec.id)
             } else {
                 let shown: Vec<&str> = files.iter().take(8).map(String::as_str).collect();
                 format!("\n  outputs: {} files, {} -> {}\n    {}{}", rec.artifacts.files, size_text(rec.artifacts.bytes), rec.fetched_to, shown.join("\n    "), if files.len() > 8 { "\n    ..." } else { "" })

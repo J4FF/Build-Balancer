@@ -9,6 +9,8 @@
 //   load      the machine as a task manager shows it, and what it can lend by itself
 //   cleanup   remove a project's files, expire unused ones, forget everything
 //   settle    the worker as a service: whose it is, and root's commands about it
+//   direct    the main machine connects straight to this one, where the owner allows it
+//   store     what goes that way and waits here
 //   shot      a picture of the screen for the main machine
 //   live      the live view of the screen, and the main machine's mouse and keyboard in it
 #![no_std]
@@ -18,6 +20,7 @@ extern crate alloc;
 
 pub mod cleanup;
 pub mod config;
+pub mod direct;
 pub mod engine;
 pub mod files;
 pub mod host;
@@ -28,5 +31,6 @@ mod outbox;
 pub mod load;
 pub mod settle;
 pub mod shot;
+pub mod store;
 
 pub use engine::{Engine, Running, Sched, Worker};

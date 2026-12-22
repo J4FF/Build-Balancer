@@ -100,7 +100,9 @@ pub fn remove_in(root: &str, project_id: &str, slot: &str) -> Result<u64, String
 /// remove a project's files where no worker runs on the data folder (Err when one does)
 pub fn remove_idle(dir: &str, project_id: &str, slot: &str) -> Result<u64, String> {
     let _lock = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).ok_or("a worker runs on this data folder (bb-worker or its service): it has to remove the project -- bb-worker clean asks it to")?;
-    remove_project(dir, project_id, slot)
+    let r = remove_project(dir, project_id, slot);
+    crate::direct::clear_idle(dir);
+    r
 }
 
 /// Remove a project's files (`slot` "": every slot).  The caller makes sure no job runs in it.
@@ -269,7 +271,7 @@ pub fn purge(dir: &str) -> Result<(), String> {
             }
         }
     }
-    for part in ["ws", "jobs", "requests", "logs", "shots"] {
+    for part in ["ws", "jobs", "requests", "logs", "shots", "direct"] {
         let p = plat::fs::join(dir, part);
         if !remove_tree(&p) {
             left.push(p);

@@ -205,7 +205,8 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
     let ctx = Ctx::load(dir)?;
     match name {
         "bb_workers" => {
-            let views = fleet::fleet(&ctx)?;
+            let mut views = fleet::fleet(&ctx)?;
+            bb_main::direct::look(&ctx, &mut views, false);
             Ok(j::obj([("workers", Value::Array(views.iter().map(fleet::view_json).collect()))]))
         }
         "bb_run" => {

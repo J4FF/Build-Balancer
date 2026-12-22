@@ -1,9 +1,9 @@
 // files -- the folder this machine shares with the main machine (proto::ORDER_FILES)
 //
 // The main machine lists it, brings files into it and takes files from it.  They travel as a
-// project's files do: as a tree of blobs at the relay, sealed with the fleet's data key.  Each
-// order is served on a thread of its own and answered on a channel of its own
-// (files_channel): how far it is while files travel, and at the end what came of it.
+// project's files do: as a tree of blobs at the relay (or here, direct.rs), sealed with the
+// fleet's data key.  Each order is served on a thread of its own and answered on a channel of
+// its own (files_channel): how far it is while files travel, and at the end what came of it.
 //
 // Which folder that is, is up to whoever owns this machine (Config::files, `bb-worker config
 // --files`, the switch in the app); the main machine cannot change it.  As a rule it is one
@@ -296,6 +296,7 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
                 });
                 return Ok(FilesReply { there: some.collect(), count, what: r.what, ..told });
             }
+            crate::direct::release(w, &tree);
             plat::log_info("worker", &format!("the main machine brought {} files ({}) to {}", r.written, size_text(r.bytes), dir.path()));
             Ok(told)
         }
@@ -308,9 +309,11 @@ fn serve(w: &Arc<Worker>, v: &Value, a: &Answers) -> Result<FilesReply, String> 
             if most > 0 && tree.bytes() > most {
                 return Err(format!("{} at once is more than the relay keeps ({} at most): take it in parts", size_text(tree.bytes()), size_text(most)));
             }
-            let (tree, _) = bb_sync::send(&w.relay.fork(), &w.data, &picks, &tree, &mut meter)?;
+            // (it stays here where the main machine can fetch it here)
+            let (relay, near) = crate::direct::way_back(w, v.get("near").and_then(Value::as_bool) == Some(true));
+            let (tree, _) = bb_sync::send(&relay, &w.data, &picks, &tree, &mut meter)?;
             plat::log_info("worker", &format!("the main machine took {} files ({}) from {}{}", tree.files, size_text(tree.bytes), from, if skipped > 0 { format!("; {} links and odd names were left out", skipped) } else { String::new() }));
-            Ok(FilesReply { tree, skipped, ..told })
+            Ok(FilesReply { tree, near, skipped, ..told })
         }
         _ => Err(String::from("this worker does not know how to do that: update it first")),
     }

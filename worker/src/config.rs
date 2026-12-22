@@ -14,6 +14,7 @@
 // A drive that is not there (unplugged) is no place for the time being; what lies on it is
 // neither counted nor missed -- a project is a copy, and the next job brings it again.
 //   jobs/<id>/             a job's script, its output (out.log) and its record
+//   direct/                what goes straight between this machine and the main machine (store.rs)
 //   logs/worker.log
 //
 // worker.json holds this machine's secret key and its access token: only its owner can read it.
@@ -98,6 +99,12 @@ record! {
         /// every drive as far as this machine's user may, or a path.  Only its owner here says
         /// so (bb-worker config --files).
         pub files: String,
+        /// The main machine may connect to this one where both are in the same network
+        /// (direct.rs): this worker listens on its private addresses then, on the port named
+        /// here (0: the first free one from 7701 on).  Only its owner here says so (bb-worker
+        /// config --direct yes); off, it opens no port.
+        pub direct: bool,
+        pub direct_port: u32,
     }
 }
 
@@ -298,6 +305,14 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
             _ => return Err(String::from("--files takes a folder, yes (the one in the downloads), all (every drive) or no")),
         };
     }
+    if let Some(v) = cli.value("--direct") {
+        (c.direct, c.direct_port) = match (yes_no(v), v.trim().parse::<u16>()) {
+            // (a port: "0" and "1" are a no and a yes)
+            (None, Ok(port)) if port >= 1024 => (true, port as u32),
+            (Some(on), _) => (on, 0),
+            _ => return Err(String::from("--direct takes yes, no, or the port to listen on (1024 to 65535)")),
+        };
+    }
     if let Some(v) = cli.value("--write-anywhere") {
         c.write_anywhere = yes_no(v).ok_or("--write-anywhere takes yes or no")?;
     }
@@ -381,7 +396,7 @@ pub fn offer_text(c: &Config) -> String {
     let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
     let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  files        {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  files        {}\n  direct       {}\n  set by       {}\n",
         lends,
         set(format!("{} of {}", c.cpu, plat::cpu_count())),
         set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
@@ -407,6 +422,10 @@ pub fn offer_text(c: &Config) -> String {
             "no" => String::from("no: the main machine brings no files here and takes none (--files yes allows it)"),
             "all" => String::from("the main machine may bring and take files anywhere this user may (--files yes: only in the downloads)"),
             path => format!("the main machine may bring files to {} and take them from there (--files no|yes|all)", path),
+        },
+        match (c.direct, c.direct_port) {
+            (false, _) => String::from("no: this worker opens no port, everything goes through the relay (--direct yes: files straight from the main machine when both are in one network)"),
+            (true, port) => format!("the main machine may connect to this one in the same network, on {}: files do not go through the relay then (--direct no)", if port == 0 { format!("port {}/tcp or the next free one", bb_core::near::PORT) } else { format!("port {}/tcp", port) }),
         },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )

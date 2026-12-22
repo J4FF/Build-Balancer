@@ -8,12 +8,14 @@
 //   ops     setup, pairing, unpairing, projects, cleaning up on workers, what they lend
 //   files   the folder a worker shares: files brought there and taken from there
 //   live    the live view of a worker's screen, with its mouse and keyboard
+//   direct  the way to a worker in the same network, without the relay
 #![no_std]
 #![deny(unsafe_code)]
 
 extern crate alloc;
 
 pub mod conf;
+pub mod direct;
 pub mod files;
 pub mod fleet;
 pub mod jobs;

@@ -23,7 +23,8 @@
 //   bb-worker service uninstall | start | stop | status
 //   bb-worker --version | --help                                (every command takes --data DIR)
 //
-// A worker opens no port.  It asks the relay for orders (a long poll), runs jobs of the one
+// A worker opens no port, unless its owner lets the main machine connect to it directly
+// (config --direct yes).  It asks the relay for orders (a long poll), runs jobs of the one
 // main machine it paired with, and reports what it offers and does.  Its owner decides how
 // much it lends: processors (jobs are pinned to them), memory (a job that takes the jobs
 // beyond it is ended), disk space for the projects' workspaces (docs/ARCHITECTURE.md).
@@ -46,8 +47,8 @@ use bb_worker::engine::not_paired;
 use bb_worker::settle::{self, SERVICE};
 use bb_worker::{cleanup, config, engine, host, join, load};
 
-const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files", "--direct"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files", "--direct", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
 /// A command that did not work: said to the person who typed it, with its line breaks (the
 /// log has one line for a message).
@@ -73,6 +74,8 @@ fn usage() -> i32 {
          \x20                [--control yes|no] may the main machine use its mouse and keyboard (live view)\n\
          \x20                [--files FOLDER|yes|all|no] the folder the main machine may bring files to and\n\
          \x20                                  take them from (yes: \"Build Balancer\" in the downloads)\n\
+         \x20                [--direct yes|no|PORT] may the main machine connect to this one when both are in one\n\
+         \x20                                  network, so that files do not go through the relay (no)\n\
          bb-worker status\n\
          bb-worker drives                   the drives projects can be kept on, with their free space\n\
          bb-worker top                      this machine as a task manager shows it: how busy it is and\n\
@@ -453,6 +456,7 @@ fn clean_cmd(cli: &Cli, dir: &str) -> i32 {
                     Err(e) => return fail(&e),
                 }
             }
+            bb_worker::direct::clear_idle(dir);
             out(&format!("{} project(s) removed, {} freed\n", picked.len(), size_text(freed)));
             0
         }

@@ -292,6 +292,12 @@ record! {
         /// the folder it shares with the main machine (ORDER_FILES): its path, "all" (every
         /// drive), or "" (none: its owner switched it off, or a worker before 0.1.14)
         pub files: String,
+        /// Its addresses in private networks (near.rs) -- and, where its owner lets the main
+        /// machine connect to it there, the port its own server listens on at them and the
+        /// SHA-256 of that server's certificate (0 and "": it listens nowhere).
+        pub lan: Vec<String>,
+        pub direct_port: u32,
+        pub direct_fp: String,
         /// how each limit is held: "affinity", "job-object", "watchdog", "quota", "none"
         pub enforce_cpu: String,
         pub enforce_ram: String,
@@ -351,6 +357,12 @@ impl WorkerStatus {
     /// whether it shares a folder with the main machine (ORDER_FILES): a worker from 0.1.14 on
     pub fn knows_files(&self) -> bool {
         self.since(0, 1, 14)
+    }
+
+    /// whether the main machine can connect to it in the same network where its owner allows
+    /// that (near.rs), and it knows ORDER_BLOBS: a worker from 0.1.16 on
+    pub fn knows_direct(&self) -> bool {
+        self.since(0, 1, 16)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -648,8 +660,9 @@ record! {
         pub count: u64,
         pub what: String,
         /// "get": the files as a tree at the relay, and how many links and odd names are not
-        /// among them
+        /// among them; `near`: they lie at the worker (as Done::near)
         pub tree: TreeRef,
+        pub near: bool,
         pub skipped: u64,
         /// how far it is (bytes)
         pub moved: u64,
@@ -729,6 +742,9 @@ record! {
         pub leave_running: bool,
         /// files to send back: glob patterns inside the workspace
         pub outputs: Vec<String>,
+        /// The main machine reaches the worker directly (near.rs): the outputs may stay there
+        /// until it fetched them (Done::near).  A worker before 0.1.16 passes it over.
+        pub near: bool,
         pub created: i64,
         /// a name for people (a task's name)
         pub label: String,
@@ -805,11 +821,18 @@ pub const ORDER_LIVE: &str = "screen.live";
 ///   "put"    "tree", "replace" write the tree's files there; one that is there already stops
 ///                              all of it unless "replace" is true
 ///   "get"    "names", "most"   the files and folders of these names in it, as a tree of so many
-///                              bytes at the most (0: any)
+///                              bytes at the most (0: any); "near": true -- it may stay at the
+///                              worker (FilesReply::near), the main machine reaches it directly
 ///   "mkdir"  "names"           make the folders
 ///   "stop"                     the order `id` is given up
 /// Known from 0.1.14 on.
 pub const ORDER_FILES: &str = "files";
+/// What lies at the worker for the main machine to fetch directly (Done::near): {"op", "tree":
+/// TreeRef, "job": whose outputs they are ("": none's)} and
+///   "push"    bring it to the relay: the direct way is gone
+///   "taken"   it arrived, nobody needs it here any more
+/// Known from 0.1.16 on.
+pub const ORDER_BLOBS: &str = "blobs";
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet
@@ -842,6 +865,10 @@ record! {
         pub peak_ram: u64,
         /// the outputs it sent back
         pub artifacts: TreeRef,
+        /// ... which lie at the worker, not (all of them) at the relay: the main machine fetches
+        /// them there, or has them brought to the relay (ORDER_BLOBS).  Nobody does either for a
+        /// while: the worker brings them there by itself.
+        pub near: bool,
         /// what the sync before it had to fetch
         pub sync_files: u64,
         pub sync_bytes: u64,

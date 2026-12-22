@@ -10,8 +10,9 @@
 //   engine.remove_project  remove a project's files here (cleanup.rs)
 //   engine.stop()          end the jobs, let the threads go
 //
-// A worker opens no port.  It asks the relay for orders (a long poll), runs jobs of the one
-// main machine it paired with, and reports what it offers and does.
+// A worker opens no port (but where its owner lets the main machine connect to it in the same
+// network: direct.rs).  It asks the relay for orders (a long poll), runs jobs of the one main
+// machine it paired with, and reports what it offers and does.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -34,7 +35,7 @@ use plat::sync::{Condvar, Mutex};
 
 use crate::config::{self, Config, State};
 use crate::load::{self, Snapshot};
-use crate::{cleanup, job};
+use crate::{cleanup, direct, job};
 
 /// a job that holds processors right now
 pub struct Running {
@@ -106,6 +107,9 @@ pub struct Worker {
     pub pair: [u8; 32],
     pub data: DataKey,
     pub relay: Relay,
+    /// what goes between the main machine and this one without the relay (`relay` looks there
+    /// first for everything it fetches)
+    pub direct: Arc<direct::Direct>,
     pub sched: Mutex<Sched>,
     pub wake: Condvar,
     pub tools: Mutex<Vec<Tool>>,
@@ -361,6 +365,8 @@ impl Engine {
         let cfg = config::load(dir).ok_or_else(|| not_paired(dir))?;
         let p = config::paired(&cfg)?;
         let relay = Relay::open(&cfg.relay, &cfg.relay_fp, &cfg.id, &cfg.token)?;
+        let direct = direct::Direct::new(dir, &relay);
+        let relay = relay.with_near(direct::Direct::near(&direct, false));
         let cores = Cores::new(cfg.cpu);
         let mut state = j::load::<State>(&plat::fs::join(dir, "state.json")).filter(|s| s.worker.is_empty() || s.worker == cfg.id).unwrap_or_default();
         state.worker = cfg.id.clone();
@@ -376,6 +382,7 @@ impl Engine {
             pair: p.pair,
             data: p.data,
             relay,
+            direct,
             sched: Mutex::new(Sched { queue, running: Vec::new(), cores, removing: Vec::new(), dirty: true }),
             wake: Condvar::new(),
             tools: Mutex::new(Vec::new()),
@@ -433,6 +440,11 @@ impl Engine {
         }
         // (without it the load is told without the graphics processors)
         let _ = plat::thread_spawn(0, Box::new(move || gpu_loop(&w5)));
+        // (without it everything goes through the relay)
+        let w6 = w.clone();
+        if plat::thread_spawn(0, Box::new(move || direct::run(&w6))).is_none() {
+            plat::log_warn("worker", "the main machine cannot connect to this worker directly (no thread)");
+        }
         // which process lends on this data folder: `bb-worker top` tells its jobs by it
         bb_core::util::put_file(&pid_file(dir), format!("{}", bb_exec::sys::own_pid()).as_bytes());
         // the tools are a help for choosing a worker; jobs run without the list too
@@ -999,7 +1011,7 @@ fn status(w: &Worker) -> WorkerStatus {
     let (lent, load) = (w.lent(), w.load.lock().clone());
     // everything that asks the system or takes another lock comes before the scheduler's lock
     let (host, cpu_model, ram_free, cpu_busy) = (plat::net::hostname(), plat::cpu_brand(), bb_exec::sys::mem_available(), w.meter.lock().percent());
-    let tools = w.tools.lock().clone();
+    let (tools, near) = (w.tools.lock().clone(), w.direct.told());
     let s = w.sched.lock();
     WorkerStatus {
         time: now(),
@@ -1043,6 +1055,9 @@ fn status(w: &Worker) -> WorkerStatus {
         shot: w.shot.lock().clone(),
         control: !c.no_screenshots && !c.no_control,
         files: crate::files::told(&crate::files::shared(&c, &w.dir)),
+        lan: near.lan.iter().map(|a| format!("{}", a)).collect(),
+        direct_port: near.port as u32,
+        direct_fp: near.fp,
         disk_used: workspaces.iter().map(|x| x.bytes).sum(),
         enforce_cpu: String::from(if s.cores.pinning() { "affinity" } else { "hint" }),
         enforce_ram: String::from("watchdog"),
@@ -1209,6 +1224,11 @@ fn inbox(w: &Arc<Worker>) {
                     if w.stopping() {
                         break;
                     }
+                    // (one that came directly as well was done then)
+                    if w.direct.ordered(&sealed) {
+                        w.state.lock().inbox_after = seq;
+                        continue;
+                    }
                     match crypt::open(&w.pair, &aad, &sealed).and_then(|p| j::parse(&p)) {
                         Some(v) => {
                             live_only &= j::str_of(&v, "t") == proto::ORDER_LIVE;
@@ -1244,7 +1264,7 @@ fn inbox(w: &Arc<Worker>) {
     }
 }
 
-fn order(w: &Arc<Worker>, v: &Value) {
+pub(crate) fn order(w: &Arc<Worker>, v: &Value) {
     match j::str_of(v, "t") {
         proto::ORDER_START => {
             let Some(spec) = v.get("job").and_then(JobSpec::from_json) else { return };
@@ -1315,6 +1335,7 @@ fn order(w: &Arc<Worker>, v: &Value) {
         }
         proto::ORDER_LIVE => crate::live::order(w, v),
         proto::ORDER_FILES => crate::files::order(w, v),
+        proto::ORDER_BLOBS => direct::order(w, v),
         other => plat::log_warn("worker", &format!("an order of unknown kind \"{}\" was dropped (a newer main machine?)", other)),
     }
 }

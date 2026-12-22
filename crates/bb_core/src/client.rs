@@ -7,8 +7,11 @@
 //   info / claim / devices / device_add / device_remove
 //   pair_open / pair_put / pair_get                    the two messages of a pairing
 //   status_put                   a worker's sealed status
-//   ch_append / ch_read / ch_delete                    channels: sealed messages in order, long polls
+//   ch_open / ch_append / ch_read / ch_delete          channels: sealed messages in order, long polls
 //   blobs_has / blobs_put / blobs_get                  content by id, in packs
+//   with_near                    something nearer is asked first (near.rs): what goes over the
+//                                last two lines then stays in the local network where it can
+//   direct                       a client for a worker's own server there
 //
 // One Relay holds one kept-alive connection behind a lock; a thread that waits in a long poll
 // takes its own with fork().  Every call is blocking with timeouts.
@@ -21,12 +24,13 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use netio::client::{Connector, Session};
-use netio::tls::{self, ClientConfig, Trust};
+use netio::tls::{self, ClientConfig, Identity, Trust};
 use netio::{Client, Headers, HttpError, Stream, Url};
-use plat::net::TcpStream;
+use plat::net::{SocketAddr, TcpStream};
 use plat::sync::Mutex;
 
 use crate::j::{self, Json, Value};
+use crate::near::Near;
 use crate::proto::{Device, RelayInfo};
 
 /// why a call failed: `status` is the relay's answer (0: it was not reached)
@@ -94,8 +98,8 @@ pub fn normalize_addr(addr: &str) -> Option<String> {
 }
 
 /// the TLS layer: exactly the pinned certificate, or any (to learn it); the certificate seen
-/// lands in `seen`
-fn connector(pin: Option<[u8; 32]>, seen: Arc<Mutex<Option<[u8; 32]>>>) -> Connector {
+/// lands in `seen`.  `who`: this side's own certificate, where the other one asks for it
+fn connector(pin: Option<[u8; 32]>, who: Option<Identity>, seen: Arc<Mutex<Option<[u8; 32]>>>) -> Connector {
     Arc::new(move |_url: &Url, tcp: TcpStream| {
         let _ = tcp.set_nodelay(true);
         let trust = match pin {
@@ -103,7 +107,7 @@ fn connector(pin: Option<[u8; 32]>, seen: Arc<Mutex<Option<[u8; 32]>>>) -> Conne
             None => Trust::Any,
         };
         // a pinned certificate needs no name: the relay is whoever holds its key
-        let cfg = ClientConfig { trust, identity: None, server_name: String::new() };
+        let cfg = ClientConfig { trust, identity: who.clone(), server_name: String::new() };
         let s = tls::connect(Box::new(tcp), cfg).map_err(|e| HttpError::Tls(format!("{}", e)))?;
         if let Some(c) = s.peer_certs().first() {
             *seen.lock() = Some(crypto::sha256(&c.der));
@@ -118,7 +122,15 @@ pub struct Relay {
     auth: String,
     session: Mutex<Session>,
     seen: Arc<Mutex<Option<[u8; 32]>>>,
+    /// a worker's own server: how this side signs in there
+    who: Option<Identity>,
+    near: Option<Box<dyn Near>>,
 }
+
+/// how long a worker's server in the same network may take for the connection, and for any read
+/// or write (ms): the relay is there as well, so nobody waits long
+const NEAR_CONNECT_MS: u32 = 500;
+const NEAR_TIMEOUT_MS: u32 = 15_000;
 
 impl Relay {
     /// A client for the relay at `addr`.  `fingerprint`: hex of the SHA-256 of its certificate
@@ -132,20 +144,42 @@ impl Relay {
             (false, _) => None,
         };
         let auth = if device.is_empty() { String::new() } else { format!("{}.{}", device, token) };
-        Ok(Relay::build(base, pin, auth, false))
+        Ok(Relay::build(base, pin, auth, false, None))
     }
 
-    fn build(base: Url, pin: Option<[u8; 32]>, auth: String, learn: bool) -> Relay {
+    /// A client for the server a worker runs in the same network (WorkerStatus::direct_port):
+    /// its certificate is pinned, `who` signs this machine in (near::main_identity).
+    pub fn direct(addr: &SocketAddr, fingerprint: &str, who: Identity) -> Option<Relay> {
+        let base = Url::parse(&format!("https://{}/", addr))?;
+        Some(Relay::build(base, Some(crate::crypt::key32(fingerprint)?), String::new(), false, Some(who)))
+    }
+
+    /// this client, with something nearer that is asked before the relay
+    pub fn with_near(mut self, near: Box<dyn Near>) -> Relay {
+        self.near = Some(near);
+        self
+    }
+
+    /// another client for the relay itself, whatever is nearer
+    pub fn far(&self) -> Relay {
+        Relay::build(self.base.clone(), self.pin, self.auth.clone(), false, self.who.clone())
+    }
+
+    /// whether something nearer was there and is no more: the relay does everything since then
+    pub fn near_broken(&self) -> bool {
+        self.near.as_ref().is_some_and(|n| n.broken())
+    }
+
+    fn build(base: Url, pin: Option<[u8; 32]>, auth: String, learn: bool, who: Option<Identity>) -> Relay {
         let seen = Arc::new(Mutex::new(None));
         let mut client = Client::new();
         if base.is_https() {
-            client = client.with_connector(connector(if learn { None } else { pin }, seen.clone()));
+            client = client.with_connector(connector(if learn { None } else { pin }, who.clone(), seen.clone()));
         }
-        client.connect_ms = 8000;
-        client.timeout_ms = 90_000;
+        (client.connect_ms, client.timeout_ms) = if who.is_some() { (NEAR_CONNECT_MS, NEAR_TIMEOUT_MS) } else { (8000, 90_000) };
         client.max_body = 96 << 20;
         client.user_agent = format!("build-balancer/{}", crate::VERSION);
-        Relay { session: Mutex::new(Session::new(client, base.clone())), base, pin, auth, seen }
+        Relay { session: Mutex::new(Session::new(client, base.clone())), base, pin, auth, seen, who, near: None }
     }
 
     /// The relay's info for a first contact (setup, pairing).  A relay that does not answer
@@ -159,7 +193,7 @@ impl Relay {
     pub fn probe(addr: &str) -> Result<(RelayInfo, String), String> {
         let norm = normalize_addr(addr).ok_or_else(|| format!("{} is not a relay address (host:port)", addr))?;
         let base = Url::parse(&format!("{}/", norm)).ok_or_else(|| format!("{} is not a relay address", addr))?;
-        let r = Relay::build(base, None, String::new(), true);
+        let r = Relay::build(base, None, String::new(), true, None);
         let info = r.first_info()?;
         let fp = r.seen.lock().map(|d| crypto::hex(&d)).unwrap_or_default();
         Ok((info, fp))
@@ -167,7 +201,7 @@ impl Relay {
 
     /// another client for the same relay and device, with a connection of its own
     pub fn fork(&self) -> Relay {
-        Relay::build(self.base.clone(), self.pin, self.auth.clone(), false)
+        Relay { near: self.near.as_ref().map(|n| n.fork()), ..self.far() }
     }
 
     /// "https://host:port"
@@ -266,6 +300,9 @@ impl Relay {
 
     /// add a message to a channel -> its number
     pub fn ch_append(&self, channel: &str, body: &[u8]) -> RelayResult<u64> {
+        if let Some(r) = self.near.as_ref().and_then(|n| n.append(channel, body)) {
+            return r;
+        }
         let b = self.call("POST", &format!("/v1/ch/{}", channel), false, body)?;
         Ok(j::parse(&b).map(|v| j::u64_of(&v, "seq")).unwrap_or(0))
     }
@@ -273,6 +310,9 @@ impl Relay {
     /// the messages of a channel after number `after` (in order), waiting up to `wait` seconds
     /// for the first
     pub fn ch_read(&self, channel: &str, after: u64, wait: u32) -> RelayResult<Vec<(u64, Vec<u8>)>> {
+        if let Some(r) = self.near.as_ref().and_then(|n| n.read(channel, after, wait)) {
+            return r;
+        }
         let b = self.call("GET", &format!("/v1/ch/{}?after={}&wait={}", channel, after, wait), false, &[])?;
         let mut out = Vec::new();
         let mut p = 0;
@@ -289,12 +329,32 @@ impl Relay {
         Ok(out)
     }
 
+    /// Empty a channel this side is about to read: what an earlier reader left there is not this
+    /// one's.  (Before the other side is asked to write to it: near.rs keeps what comes then.)
+    pub fn ch_open(&self, channel: &str) -> RelayResult<()> {
+        let r = self.ch_delete(channel);
+        if let Some(n) = &self.near {
+            n.open(channel);
+        }
+        r
+    }
+
     pub fn ch_delete(&self, channel: &str) -> RelayResult<()> {
+        if let Some(n) = &self.near {
+            n.delete(channel);
+        }
         self.call("DELETE", &format!("/v1/ch/{}", channel), false, &[]).map(|_| ())
     }
 
     /// which of these blobs the relay has (asking marks them as in use)
     pub fn blobs_has(&self, ids: &[[u8; 32]]) -> RelayResult<Vec<bool>> {
+        match self.near.as_ref().and_then(|n| n.has(ids)) {
+            Some(has) => Ok(has),
+            None => self.far_has(ids),
+        }
+    }
+
+    fn far_has(&self, ids: &[[u8; 32]]) -> RelayResult<Vec<bool>> {
         let mut out = Vec::with_capacity(ids.len());
         for part in ids.chunks(8192) {
             let b = self.call_blobs("/v1/blobs/has", part.as_flattened())?;
@@ -308,12 +368,42 @@ impl Relay {
 
     /// upload a pack made with pack_add
     pub fn blobs_put(&self, pack: &[u8]) -> RelayResult<()> {
+        match self.near.as_ref().and_then(|n| n.put(pack)) {
+            None => return self.far_put(pack),
+            Some(true) => return Ok(()),
+            Some(false) => {}
+        }
+        // (what is in the pack was missing where it was to go, not at the relay)
+        let blobs = crate::proto::live_tiles(pack).ok_or(RelayError { status: 0, text: String::from("a pack of blobs is damaged") })?;
+        let ids: Vec<[u8; 32]> = blobs.iter().map(|b| b.0).collect();
+        let mut rest = Vec::new();
+        for ((id, blob), has) in blobs.iter().zip(self.far_has(&ids)?) {
+            if !has {
+                pack_add(&mut rest, id, blob);
+            }
+        }
+        if rest.is_empty() { Ok(()) } else { self.far_put(&rest) }
+    }
+
+    fn far_put(&self, pack: &[u8]) -> RelayResult<()> {
         self.call_blobs("/v1/blobs/put", pack).map(|_| ())
     }
 
     /// fetch blobs; `on` gets each id with its bytes, None for one the relay does not have.
     /// The caller keeps a request below PACK_MAX of content.
     pub fn blobs_get(&self, ids: &[[u8; 32]], on: &mut dyn FnMut(&[u8; 32], Option<&[u8]>)) -> RelayResult<()> {
+        let Some(n) = &self.near else { return self.far_get(ids, on) };
+        let mut here: alloc::collections::BTreeSet<[u8; 32]> = alloc::collections::BTreeSet::new();
+        n.get(ids, &mut |id, blob| {
+            if here.insert(*id) {
+                on(id, Some(blob));
+            }
+        });
+        let rest: Vec<[u8; 32]> = ids.iter().filter(|id| !here.contains(*id)).copied().collect();
+        self.far_get(&rest, on)
+    }
+
+    fn far_get(&self, ids: &[[u8; 32]], on: &mut dyn FnMut(&[u8; 32], Option<&[u8]>)) -> RelayResult<()> {
         if ids.is_empty() {
             return Ok(());
         }
