@@ -1040,6 +1040,9 @@ main machine and worker on the one runner:
   - *the terminal*: refused until it is allowed, commands from a pipe with their exit code,
     200 000 lines complete and in order; a person at a terminal (played by a Python script)
     with Ctrl+C and the window's size; what was started in it ends with it.
+  - *the direct connection*, both sides on this machine: a job's files, its outputs and `bb files`
+    go past the relay; switched off, everything goes through it again, also outputs that still
+    lay at the worker; a stranger gets no answer.
   - *copy and paste* with a stand-in for the worker's screen, keys and clipboard (development
     builds only); on Windows and macOS the runner's own clipboard, too.
   - *messages*: which jobs are told, once and not again after a restart; the symbol's menu;
@@ -1091,6 +1094,10 @@ machine again.
   last` 0.2 s (2.6 s); the first list after the update 9 s, once.
 - The messages, without a display: many jobs at once, a worker that is gone and back, a full
   place, a phone service that fails first, pausing and ending from the symbol's menu.
+- The direct connection: the worker killed and the way switched off in the middle of 860 MB (the
+  job ran once, its output was right), another worker at the same address, strangers and silent
+  connections. With the relay behind a line of 1 MB/s, 30 MB of a project's files took 5 s
+  instead of 43 s, 20 MB of outputs 3 s instead of 27 s.
 - The Windows clipboard, in a window station of its own, not the desktop's.
 
 **By hand, end to end, with an earlier state of the code** (relay and main machine on
@@ -1103,8 +1110,8 @@ too much is ended on both systems), tasks at once in separate slots, worker choi
 **Not tested yet:**
 
 - The features of 0.1.16 by hand on Linux or macOS: there only the CI has run them.
-- The direct connection in the same network: the tests here cover its switch and what the app
-  shows of it, not files that go that way.
+- The direct connection between two real machines in a real network: here both sides were on one
+  PC. The live view went that way with made-up pictures only.
 - The symbol in the notification area, its menu and real messages on any desktop, and real
   messages to a phone. Text pasted into a real program in the remote control.
 - The install lines for Linux and macOS against the release on GitHub: the tests let them
