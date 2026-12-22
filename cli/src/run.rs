@@ -11,7 +11,7 @@ use bb_core::util::{out, size_text, tick_ms, Cli};
 
 use crate::conf::{self, Ctx, JobRec, Project, Task};
 use crate::jobs::{self, Request};
-use crate::{ctx, fleet, parse, say, CmdResult, Reply};
+use crate::{ctx, fleet, parse, records, say, CmdResult, Reply};
 
 const RUN_VALUED: &[&str] = &["--worker", "--needs", "--cpu", "--ram", "--timeout", "--out", "--env", "--slot", "--cwd", "--sh", "--shell", "--label", "--to"];
 const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running"];
@@ -338,21 +338,37 @@ pub fn sync(args: &[String], json: bool) -> CmdResult {
 }
 
 pub fn jobs(args: &[String]) -> CmdResult {
-    let cli = parse(args, &[], &["--all"], &[], false)?;
+    let cli = parse(args, &["--project", "--state", "--count", "--keep-days"], &["--all"], &[("-n", "--count")], false)?;
     let ctx = ctx(&cli)?;
-    let mut all = ctx.jobs();
-    if !cli.flag("--all") {
-        all.truncate(20);
+    if let Some(v) = cli.value("--keep-days") {
+        let days = v.parse::<u32>().ok().filter(|d| *d <= 36_500).ok_or("--keep-days takes a number of days (0: finished jobs are never removed)")?;
+        records::set_keep_days(&ctx.dir, days)?;
+        let text = if days == 0 { String::from("Finished jobs stay until `bb forget` drops them.\n") } else { format!("Finished jobs go by themselves from now on, record and output, once they are {} days old: a few with every command.\nOne that still runs, or whose outputs wait at the relay to be fetched, stays.\n", days) };
+        return Ok(Reply::ok(text, j::obj([("ok", Value::Bool(true)), ("keep_days", j::n(days as u64))])));
     }
-    // what is still open may have moved on
-    for r in all.iter_mut().filter(|r| !proto::is_final(&r.state)) {
-        let _ = jobs::pump(&ctx, r, 0);
-    }
-    let mut text = if all.is_empty() { String::from("No jobs yet.  `bb run -- COMMAND` starts one.\n") } else { format!("{:<13} {:<10} {:<14} {:<8} {}\n", "JOB", "STATE", "WORKER", "AGE", "COMMAND") };
-    for r in &all {
+    let count = match cli.value("--count") {
+        Some(v) => v.parse().map_err(|_| "-n takes a number of jobs")?,
+        None if cli.flag("--all") => usize::MAX,
+        None => 20,
+    };
+    let filter = records::Filter { project: String::from(cli.value("--project").unwrap_or("")), state: String::from(cli.value("--state").unwrap_or("")), count };
+    filter.check()?;
+    let (list, more) = records::pick(&ctx, &filter);
+    let mut text = if !list.is_empty() {
+        format!("{:<13} {:<10} {:<14} {:<8} {}\n", "JOB", "STATE", "WORKER", "AGE", "COMMAND")
+    } else if !filter.project.is_empty() || !filter.state.is_empty() {
+        String::from("No job like that.\n")
+    } else {
+        String::from("No jobs yet.  `bb run -- COMMAND` starts one.\n")
+    };
+    for r in &list {
         text += &format!("{}\n", jobs::job_line(r));
     }
-    Ok(Reply::ok(text, j::obj([("jobs", Value::Array(all.iter().map(|r| jobs::job_json(&ctx, r, 0)).collect()))])))
+    if more > 0 {
+        text += &format!("... and {} older (-n COUNT or --all shows them)\n", more);
+    }
+    let docs = list.iter().map(|r| jobs::job_json(&ctx, r, 0)).collect();
+    Ok(Reply::ok(text, j::obj([("jobs", Value::Array(docs)), ("more", j::n(more as u64)), ("keep_days", j::n(records::keep_days(&ctx.dir) as u64))])))
 }
 
 fn one_job(cli: &Cli, ctx: &Ctx, what: &str) -> Result<JobRec, String> {
@@ -466,16 +482,19 @@ pub fn fetch(args: &[String]) -> CmdResult {
 pub fn forget(args: &[String]) -> CmdResult {
     let cli = parse(args, &[], &["--done"], &[], false)?;
     let ctx = ctx(&cli)?;
-    let recs: Vec<JobRec> = if cli.flag("--done") { ctx.jobs().into_iter().filter(|r| proto::is_final(&r.state)).collect() } else { alloc::vec![one_job(&cli, &ctx, "forget")?] };
-    for r in &recs {
+    let ids: Vec<String> = if cli.flag("--done") {
+        records::JobList::load(&ctx.dir, None).rows.into_iter().filter(|r| proto::is_final(&r.state)).map(|r| r.id).collect()
+    } else {
+        let r = one_job(&cli, &ctx, "forget")?;
         if !proto::is_final(&r.state) {
             let _ = ctx.relay.ch_delete(&proto::job_channel(&ctx.main.id, &r.id));
         }
-        for ext in ["json", "log", "lock"] {
-            plat::delete(&ctx.job_path(&r.id, ext));
-        }
+        alloc::vec![r.id]
+    };
+    for id in &ids {
+        ctx.forget_job(id);
     }
-    Ok(Reply::ok(format!("{} job record(s) dropped\n", recs.len()), j::obj([("ok", Value::Bool(true)), ("dropped", j::n(recs.len() as u64))])))
+    Ok(Reply::ok(format!("{} job record(s) dropped\n", ids.len()), j::obj([("ok", Value::Bool(true)), ("dropped", j::n(ids.len() as u64))])))
 }
 
 pub fn clean(args: &[String]) -> CmdResult {

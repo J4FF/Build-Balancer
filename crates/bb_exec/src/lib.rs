@@ -1,10 +1,11 @@
 // bb_exec -- running a job on a machine, under the limits its owner set
 //
 //   sys     processors a process may use, priority, free memory, processor load, the process
-//           list (with desk/unix.rs the files with `unsafe`: system calls JFLib's platform
+//           list (with dir.rs and desk/unix.rs the files with `unsafe`: system calls JFLib's platform
 //           layer has no use for)
 //   desk    Linux: the screen and its mouse and keyboard through the desktop's own ways
 //           (GNOME's remote desktop with PipeWire, KWin, X11)
+//   dir     the files of a folder with size and time, in one go (Windows: `unsafe` too)
 //   confine a job may write only into its own folders (Linux: Landlock, macOS: the sandbox)
 //   load    what the programs of the machine take right now: a task manager's list
 //   screen  a picture of the screen (PNG), and its tiles in the live view
@@ -22,6 +23,7 @@ extern crate alloc;
 pub mod confine;
 #[cfg(target_os = "linux")]
 pub mod desk;
+pub mod dir;
 pub mod input;
 pub mod load;
 pub mod run;

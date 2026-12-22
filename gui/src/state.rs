@@ -16,6 +16,7 @@ use bb_main::conf::{Ctx, JobRec, MainConfig, PairedWorker, Project};
 use bb_main::fleet::WorkerView;
 use bb_main::jobs::Request;
 use bb_main::ops::{self, Pairing};
+use bb_main::records;
 use bb_worker::cleanup;
 use bb_worker::config::{self, Config};
 use bb_worker::{Engine, Worker};
@@ -281,6 +282,8 @@ pub struct Gui {
     /// "Dieses Gerät": another folder for the main machine's files is chosen
     pub share_pick: Shared<i32>,
 
+    /// how long finished jobs are kept (keep.rs)
+    pub keep: crate::keep::State,
     pub jobs: Vec<JobRec>,
     jobs_task: Outcome<(Vec<JobRec>, String)>,
     pub job_sel: String,
@@ -379,6 +382,7 @@ impl Gui {
             remote_displaced: Vec::new(),
             files: Default::default(),
             share_pick: Shared::new(0),
+            keep: Default::default(),
             jobs: Vec::new(),
             jobs_task: None,
             job_sel: String::new(),
@@ -509,6 +513,9 @@ impl Gui {
     pub fn go(&mut self, page: Page) {
         self.page = page;
         self.ticks = 0;
+        if page == Page::Settings && !self.demo {
+            self.keep.read(&self.main_dir);
+        }
     }
 
     /// what the page says where this machine has no role yet
@@ -884,12 +891,9 @@ impl Gui {
         let (dir, sel) = (self.main_dir.clone(), self.job_sel.clone());
         self.jobs_task = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
-            let mut all = ctx.jobs();
-            all.truncate(60);
-            for r in all.iter_mut().filter(|r| !proto::is_final(&r.state)) {
-                let _ = bb_main::jobs::pump(&ctx, r, 0);
-            }
+            let (all, _) = records::pick(&ctx, &records::Filter { project: String::new(), state: String::new(), count: 60 });
             let log = all.iter().find(|r| r.id == sel).map(|r| bb_main::jobs::log_tail(&ctx, r, 400)).unwrap_or_default();
+            records::tidy(&dir);
             Ok((all, log))
         })));
     }

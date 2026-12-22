@@ -21,6 +21,7 @@
 extern crate alloc;
 
 mod files;
+mod keep;
 mod pages;
 mod remote;
 mod rename;
@@ -68,6 +69,8 @@ pub mod id {
     /// another name for a device: the pencil in its card, and 0x800 on the field, + 1 per device
     pub const RENAME: u32 = 0x37000;
     pub const FILEDLG: u32 = 0x10000;
+    /// after how many days finished jobs go: a card of the settings
+    pub const KEEP: u32 = 0x30000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
     /// the tick that refreshes what the pages show

@@ -45,7 +45,7 @@ use bb_core::proto::OfferChange;
 use bb_core::util::{err, out, size_text, Cli};
 // the library half of this program: its modules under the names the command files use
 use bb_main::conf::Ctx;
-use bb_main::{conf, fleet, jobs, ops};
+use bb_main::{conf, fleet, jobs, ops, records};
 
 /// a command's result: text for people or a document for programs, and the exit code
 pub struct Reply {
@@ -111,7 +111,9 @@ fn usage() -> String {
          bb tasks                              list them\n\
          bb sync [-w NAME | --all]             send the project only\n\
          \n\
-         bb jobs [--all]                       the jobs, newest first\n\
+         bb jobs [--all | -n COUNT]            the jobs, newest first (20 without either)\n\
+         \x20   --project NAME  --state STATE    only those (open: every one that has not ended)\n\
+         \x20   --keep-days N       finished jobs go by themselves after N days (30; 0: never)\n\
          bb status JOB                         one job (JOB: an id, its start, or \"last\")\n\
          bb logs JOB [-f] [--tail N]           its output (-f: follow)\n\
          bb wait JOB.. [--timeout 30m]         until they ended\n\
@@ -185,24 +187,42 @@ fn main_cmd() -> i32 {
     match r {
         Ok(rep) => {
             if json {
-                out(&format!("{}\n", j::pretty(&rep.json)));
+                if !print(&rep.json) {
+                    return 1;
+                }
             } else if !rep.text.is_empty() {
                 out(&rep.text);
                 if !rep.text.ends_with('\n') {
                     out("\n");
                 }
             }
+            // (the answer is out: now is the time for the look at old jobs, once a day)
+            if matches!(cmd, "run" | "task" | "sync" | "wait" | "jobs") {
+                records::tidy(&CONFIG.lock());
+            }
             rep.code
         }
         Err(e) => {
             if json {
-                out(&format!("{}\n", j::pretty(&j::obj([("ok", Value::Bool(false)), ("error", j::s(&e))]))));
+                print(&j::obj([("ok", Value::Bool(false)), ("error", j::s(&e))]));
             } else {
                 err(&format!("bb: {}\n", e));
             }
             1
         }
     }
+}
+
+/// A document on standard output -> whether it is there.  Never an empty line that looks like
+/// an answer: what cannot be written is an error.
+fn print(doc: &Value) -> bool {
+    let text = j::pretty(doc);
+    if text.is_empty() {
+        err("bb: the answer cannot be written as JSON; without --json it comes as text\n");
+        return false;
+    }
+    out(&format!("{}\n", text));
+    true
 }
 
 /// a command's options: `valued` take a value, everything else in `flags` is a switch; --json
@@ -218,8 +238,13 @@ pub fn parse(args: &[String], valued: &[&str], flags: &[&str], short: &[(&str, &
     Ok(cli)
 }
 
+/// the config folder this run works with, once ctx() opened it
+static CONFIG: plat::sync::Mutex<String> = plat::sync::Mutex::new(String::new());
+
 pub fn ctx(cli: &Cli) -> Result<Ctx, String> {
-    Ctx::load(&conf::config_dir(cli.value("--config")))
+    let ctx = Ctx::load(&conf::config_dir(cli.value("--config")))?;
+    *CONFIG.lock() = ctx.dir.clone();
+    Ok(ctx)
 }
 
 fn setup(args: &[String]) -> CmdResult {

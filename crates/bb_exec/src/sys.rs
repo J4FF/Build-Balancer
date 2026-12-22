@@ -18,7 +18,7 @@
 //   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: desk/,
 //                                     or input.rs runs ydotool)
 //
-// With desk/unix.rs and bb_sync's place.rs the only file of Build Balancer with `unsafe`:
+// With dir.rs, desk/unix.rs and bb_sync's place.rs the only file of Build Balancer with `unsafe`:
 // Windows calls through raw-dylib imports (no import libraries), Linux through the system calls
 // of rt::os and the files of /proc, macOS through libSystem.
 #![allow(unsafe_code)]

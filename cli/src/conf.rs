@@ -5,7 +5,7 @@
 //
 //   main.json          this machine's identity: relay, token, secret key, the fleet's data key
 //   workers.json       the paired workers with their public keys, and what each is called here
-//   jobs/<id>.json     a job's record;  jobs/<id>.log  its output
+//   jobs/<id>.json     a job's record;  jobs/<id>.log  its output  (jobs.cache, jobs.json: records.rs)
 //   projects/<id>/known   what the last scan of a project hashed (so unchanged files are not read again)
 //
 // In a project, one file -- buildbalancer.ini in its root:
@@ -27,6 +27,8 @@ use bb_core::client::Relay;
 use bb_core::crypt::{DataKey, Keys};
 use bb_core::proto::{EnvVar, TreeRef};
 use bb_core::util::below;
+
+use crate::records::JobList;
 
 pub const PROJECT_FILE: &str = "buildbalancer.ini";
 
@@ -221,23 +223,33 @@ impl Ctx {
     }
 
     pub fn save_job(&self, r: &JobRec) -> bool {
-        bb_core::util::put_file(&self.job_path(&r.id, "json"), bb_core::j::pretty(&bb_core::j::Json::to_json(r)).as_bytes())
+        bb_core::j::file_text(r).is_some_and(|text| bb_core::util::put_file(&self.job_path(&r.id, "json"), text.as_bytes()))
     }
 
     pub fn load_job(&self, id: &str) -> Option<JobRec> {
-        let mut r = bb_core::j::load::<JobRec>(&self.job_path(id, "json")).filter(|r| !r.id.is_empty())?;
-        // (a worker that got another name since: the job says the one it can be found by now)
+        crate::records::load(&self.dir, id).map(|r| self.named(r))
+    }
+
+    /// A record with its worker's name of today: one that was renamed since is found by that.
+    pub fn named(&self, mut r: JobRec) -> JobRec {
         if let Some(w) = self.workers.iter().find(|w| w.id == r.worker_id) {
             r.worker = w.name.clone();
         }
-        Some(r)
+        r
     }
 
-    /// every job record, newest first
+    /// Remove a job's files.
+    pub fn forget_job(&self, id: &str) {
+        for ext in ["json", "log", "lock"] {
+            plat::delete(&self.job_path(id, ext));
+        }
+    }
+
+    /// Every job record, newest first.  (Where a few are enough, records::pick and JobList read
+    /// only those.)
     pub fn jobs(&self) -> Vec<JobRec> {
-        let mut v: Vec<JobRec> = plat::fs::read_dir(&self.jobs_dir()).unwrap_or_default().iter().filter_map(|e| e.name.strip_suffix(".json")).filter_map(|id| self.load_job(id)).collect();
-        v.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
-        v
+        let list = JobList::load(&self.dir, None);
+        list.rows.iter().filter_map(|r| list.record(r)).map(|r| self.named(r)).collect()
     }
 
     /// A job by its id, the start of its id, or "last" for the newest.
@@ -245,15 +257,17 @@ impl Ctx {
         if let Some(r) = self.load_job(name) {
             return Ok(r);
         }
-        let all = self.jobs();
         if name == "last" {
-            return all.into_iter().next().ok_or_else(|| String::from("there is no job yet"));
+            let list = JobList::load(&self.dir, None);
+            return list.rows.iter().find_map(|r| list.record(r)).map(|r| self.named(r)).ok_or_else(|| String::from("there is no job yet"));
         }
-        let hits: Vec<JobRec> = all.into_iter().filter(|r| r.id.starts_with(name) || r.id.trim_start_matches("j-").starts_with(name)).collect();
-        match hits.len() {
-            1 => Ok(hits.into_iter().next().unwrap_or_default()),
-            0 => Err(format!("no job \"{}\" (bb jobs lists them)", name)),
-            _ => Err(format!("\"{}\" fits several jobs: {}", name, hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "))),
+        // (the files' names say it: no record is opened but the one meant)
+        let files = bb_exec::dir::files(&self.jobs_dir(), ".json").unwrap_or_default();
+        let hits: Vec<&str> = files.iter().filter_map(|f| f.name.strip_suffix(".json")).filter(|id| id.starts_with(name) || id.trim_start_matches("j-").starts_with(name)).collect();
+        match hits.as_slice() {
+            [] => Err(format!("no job \"{}\" (bb jobs lists them)", name)),
+            [id] => self.load_job(id).ok_or_else(|| format!("{} cannot be read", self.job_path(id, "json"))),
+            _ => Err(format!("\"{}\" fits {} jobs: {}{}", name, hits.len(), hits[..hits.len().min(10)].join(", "), if hits.len() > 10 { " ..." } else { "" })),
         }
     }
 }

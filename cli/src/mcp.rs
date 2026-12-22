@@ -25,7 +25,7 @@ use bb_core::util::tick_ms;
 
 use crate::conf::{Ctx, JobRec, Project};
 use crate::jobs::{self, Request};
-use crate::{fleet, guide};
+use crate::{fleet, guide, records};
 
 /// the newest protocol revision this server was written against; an older client's own
 /// revision is answered with that one
@@ -41,7 +41,14 @@ fn response(id: Value, result: Result<Value, (i64, String)>) -> Option<String> {
         Ok(r) => v.insert("result", r),
         Err((code, message)) => v.insert("error", j::obj([("code", Value::i64(code)), ("message", j::s(&message))])),
     };
-    Some(format!("{}\n", j::text(&v)))
+    let text = j::text(&v);
+    if text.is_empty() {
+        // (an empty line would leave the client waiting for its answer)
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        let e = j::obj([("code", Value::i64(-32603)), ("message", j::s("the answer cannot be written as JSON"))]);
+        return Some(format!("{}\n", j::text(&j::obj([("jsonrpc", j::s("2.0")), ("id", id), ("error", e)]))));
+    }
+    Some(format!("{}\n", text))
 }
 
 fn handle(dir: &str, line: &[u8]) -> Option<String> {
@@ -144,7 +151,16 @@ fn tools() -> Value {
         tool("bb_tasks", "List the tasks the project's buildbalancer.ini defines.", &[P_DIR], &[]),
         tool("bb_job", "The state of a job: state, exit_code, error, duration, outputs, the end of its log. With wait_seconds it waits for the job to end. Outputs of a finished job are fetched into the project folder.", &[P_JOB, P_WAIT, ("log_tail_lines", "integer", "Lines of output to include (default 40).")], &["job"]),
         tool("bb_logs", "A job's output from a byte position on (the whole log may be large: read it in pieces, or only its tail).", &[P_JOB, ("from_byte", "integer", "Start here (default 0); use next_byte of the last answer to continue."), ("max_bytes", "integer", "At most this much (default 20000)."), ("tail_lines", "integer", "Instead of a position: the last N lines.")], &["job"]),
-        tool("bb_jobs", "The newest jobs with their states.", &[("limit", "integer", "How many (default 20).")], &[]),
+        tool(
+            "bb_jobs",
+            "The newest jobs with their states; `more` says how many older ones fit as well.",
+            &[
+                ("limit", "integer", "How many (default 20, at most 200)."),
+                ("project", "string", "Only this project's jobs (its name)."),
+                ("state", "string", "Only jobs in this state: submitted, queued, syncing, running, collecting, done, failed, cancelled, killed, error, or open for every job that has not ended."),
+            ],
+            &[],
+        ),
         tool("bb_cancel", "Stop a job; everything it started on the worker ends.", &[P_JOB], &["job"]),
         tool("bb_fetch", "Bring a finished job's outputs into a folder (default: the project folder, same relative paths).", &[P_JOB, ("to", "string", "Another folder to write them to.")], &["job"]),
     ])
@@ -195,6 +211,8 @@ fn settle(ctx: &Ctx, rec: &mut JobRec, secs: u64, tail: usize) -> Result<Value, 
     if !fetch_error.is_empty() {
         doc.insert("fetch_error", j::s(&fetch_error));
     }
+    // (this server may be all that ever runs here: `bb` looks for old jobs after its answer)
+    records::tidy(&ctx.dir);
     if !proto::is_final(&rec.state) {
         doc.insert("hint", j::s("not finished yet: call bb_job with this job id (and wait_seconds) to follow it"));
     }
@@ -300,12 +318,10 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
         }
         "bb_jobs" => {
             let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 200) as usize;
-            let mut all = ctx.jobs();
-            all.truncate(limit);
-            for r in all.iter_mut().filter(|r| !proto::is_final(&r.state)) {
-                let _ = jobs::pump(&ctx, r, 0);
-            }
-            Ok(j::obj([("jobs", Value::Array(all.iter().map(|r| jobs::job_json(&ctx, r, 0)).collect()))]))
+            let filter = records::Filter { project: String::from(a_str(a, "project")), state: String::from(a_str(a, "state")), count: limit };
+            filter.check()?;
+            let (list, more) = records::pick(&ctx, &filter);
+            Ok(j::obj([("jobs", Value::Array(list.iter().map(|r| jobs::job_json(&ctx, r, 0)).collect())), ("more", j::n(more as u64))]))
         }
         "bb_cancel" => {
             let mut rec = ctx.find_job(a_str(a, "job"))?;

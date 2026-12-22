@@ -226,6 +226,11 @@ Jetzt aktualisieren	Update now
 Nach Updates suchen	Check for updates
 Beim Start nach Updates suchen	Check for updates when the app starts
 Neue Versionen kommen von {} und werden vor dem Einspielen gegen ihre Prüfsumme geprüft. Die Programme liegen in {}.	New versions come from {} and are checked against their checksum before they are installed. The programs are in {}.
+Fertige Aufträge	Finished jobs
+Fertige Aufträge entfernen nach Tagen (0 = nie)	Remove finished jobs after days (0 = never)
+Fertige Aufträge bleiben, bis du sie aus der Liste nimmst.	Finished jobs stay until you take them off the list.
+Fertige Aufträge gehen von jetzt an nach {} Tagen.	Finished jobs go after {} days from now on.
+Mit dem Auftrag gehen sein Eintrag und seine Ausgabe auf diesem Gerät. Was noch läuft oder am Relay darauf wartet, geholt zu werden, bleibt.	A job's entry and its output on this machine go with it. What still runs or waits at the relay to be fetched stays.
 Die anderen Geräte	The other machines
 Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss.	“Machines” shows the version of every machine. “Install update” there has it fetch the new version itself and start again – nobody has to walk over.
 Update einspielen	Install update
