@@ -258,3 +258,36 @@ theme dark
 scale 150
 click #20
 shot target/shots/this-machine-dark-150.png
+
+# what is told while nobody looks, and the phone (notify.rs, ids from 0x34000 on); in the demo
+# nothing is written, started or sent
+theme light
+scale 100
+size 1040 1400
+click #25
+expect text:"Auch aufs Handy" exists
+expect #213008 missing
+click #212992
+expect #213008 exists
+expect "Auch alle fehlgeschlagenen" exists
+click #213008
+expect "Auch alle fehlgeschlagenen" missing
+click #213008
+shot target/shots/notify.png
+expect #213028 disabled
+click #213025
+type "https://ntfy.sh"
+click #213028
+expect text:"Diese Adresse geht nicht" exists
+click #213025
+type "/my-topic"
+click #213028
+expect text:"Nachrichten gehen an ntfy (ntfy.sh)." exists
+expect text:"my-topic" missing
+click "Testnachricht schicken"
+expect text:"In der Demo wird nichts geschickt." exists
+shot target/shots/notify-phone.png
+click "Adresse vergessen"
+expect #213025 exists
+click #212992
+expect #213008 missing

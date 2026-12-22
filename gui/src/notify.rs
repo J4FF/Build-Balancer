@@ -274,7 +274,8 @@ fn what(g: &mut Gui, ui: &mut Ui, set: &Settings) {
         let kinds = ["", "failed", "all"];
         let mut sel = kinds.iter().position(|k| *k == set.which).unwrap_or(0) as i32;
         ui.next_size(520, 0);
-        if ui.segmented(ID + 1, &mut sel, &[t("Nur meine"), t("Auch alle fehlgeschlagenen"), t("Alle")]) & EV_ACT != 0 {
+        // (its items have the ids after it)
+        if ui.segmented(ID + 8, &mut sel, &[t("Nur meine"), t("Auch alle fehlgeschlagenen"), t("Alle")]) & EV_ACT != 0 {
             g.set_notify(ui, |s| s.which = String::from(kinds[sel.clamp(0, 2) as usize]));
         }
         ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Meine: hier in der App gestartet oder mit `bb run --notify` und `bb task --notify` geschickt. Enden viele kurz nacheinander, kommt eine Nachricht für alle."));
@@ -300,7 +301,7 @@ fn phone(g: &mut Gui, ui: &mut Ui, set: &Settings) {
         g.notify.url = url;
         ui.text(TS_BODY, t("Dienst"));
         ui.next_size(420, 0);
-        ui.segmented(ID + 2, &mut g.notify.kind, &[t("An der Adresse erkennen"), "ntfy", "Discord"]);
+        ui.segmented(ID + 8, &mut g.notify.kind, &[t("An der Adresse erkennen"), "ntfy", "Discord"]);
         ui.gridbox_end();
         if !g.notify.error.is_empty() && ui.infobar(ID + 3, IB_WARNING, t("Diese Adresse geht nicht"), &g.notify.error.clone()) & EV_ACT != 0 {
             g.notify.error.clear();
