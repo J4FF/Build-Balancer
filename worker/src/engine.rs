@@ -753,7 +753,9 @@ fn remove_asked(w: &Worker) {
 /// start jobs, hold the limits, report, follow the settings, tidy up -- until the engine stops
 fn scheduler(w: &Arc<Worker>) {
     w.meter.lock().percent();
-    let mut cfg_time = plat::fs::stat(&plat::fs::join(&w.dir, "worker.json")).map_or(0, |m| m.mtime_ns);
+    // (0: the first look reads the file in any case -- it may have changed since this worker read
+    // it, a moment ago when it started)
+    let mut cfg_time = 0;
     let (mut next_status, mut next_cfg, mut next_tidy, mut next_resend) = (0u64, tick_ms() + 3000, tick_ms() + 5000, 0u64);
     // an end is told again once the job's own attempt (five minutes at most) is surely over
     let mut resend_age = 0i64;
