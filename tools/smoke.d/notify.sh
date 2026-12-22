@@ -61,7 +61,10 @@ if [ -f "$n_app" ]; then
     n_told() { # what to look for, its description
         check "$2" yes "$(wait_for 40 n_says "$1" >/dev/null && echo yes)"
     }
-    n_ended() { kill -0 "$n_pid" 2>/dev/null || echo yes; }
+    n_ended() { # (a child that ended still takes signals until the shell asked for its end)
+        kill -0 "$n_pid" 2>/dev/null || { echo yes; return; }
+        [ "$win" = 1 ] || case "$(ps -o stat= -p "$n_pid" 2>/dev/null)" in '' | Z*) echo yes ;; esac
+    }
     n_click() { # (in one step: the app looks at the file while it is written)
         echo "$1" >"$BB_CONFIG/tray.click.new" && mv "$BB_CONFIG/tray.click.new" "$BB_CONFIG/tray.click"
     }

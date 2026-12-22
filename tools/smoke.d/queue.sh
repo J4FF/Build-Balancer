@@ -27,17 +27,20 @@ q_b_pid=$q_pid q_b_win=$(winpid "$q_pid")
 q_join q-c
 q_c_pid=$q_pid q_c_win=$(winpid "$q_pid")
 
+# (what a job notes goes into the tools' cache of its worker: Linux and macOS let it write nowhere
+# else that is still there after it)
+q_cache="ws/c-tools/shared"
 if [ "$win" = 1 ]; then
-    q_note=">> \"$work/ran-%BB_WORKER%.txt\" echo %BB_JOB_ID%"
-    q_say() { echo "echo $1>> \"$work/turns.txt\""; }
+    q_note='>> "%BB_CACHE%/q-ran.txt" echo %BB_JOB_ID%'
+    q_say() { echo "echo $1>> \"%BB_CACHE%/q-turns.txt\""; }
     # (long enough for a busy machine: each of them is cancelled in the end)
     q_slow='ping -n 400 127.0.0.1 >nul'
 else
-    q_note="echo \"\$BB_JOB_ID\" >> '$work'/ran-\"\$BB_WORKER\".txt"
-    q_say() { echo "echo $1 >> '$work/turns.txt'"; }
+    q_note='echo "$BB_JOB_ID" >> "$BB_CACHE/q-ran.txt"'
+    q_say() { echo "echo $1 >> \"\$BB_CACHE/q-turns.txt\""; }
     q_slow='sleep 400'
 fi
-q_ran() { cat "$work"/ran-*.txt 2>/dev/null | tr -d '\r ' | sort; }
+q_ran() { cat "$work"/*/"$q_cache"/q-ran.txt 2>/dev/null | tr -d '\r ' | sort; }
 q_waiting() { "$bb" workers --json | tr -d ' \r\n' | grep -o '"queued":\[[^]]*\]' | grep -c '"id"'; }
 q_none_waits() { [ "$(q_waiting)" = 0 ] && echo yes; }
 
@@ -102,7 +105,7 @@ check "bb urgent moves a job that waits" 1 "$("$bb" urgent "$q_2" | grep -c "goe
 check "... and bb status --json says so" 1 "$("$bb" status "$q_2" --json | grep -c '"urgent": true')"
 "$bb" cancel "$q_a_job" >/dev/null 2>&1
 "$bb" wait "$q_1" "$q_2" "$q_3" "$q_4" --timeout 1m >/dev/null 2>&1
-check "urgent jobs go first, then the projects take turns" "second urgent other first" "$(tr -d '\r' <"$work/turns.txt" | tr '\n' ' ' | sed 's/ *$//; s/  */ /g')"
+check "urgent jobs go first, then the projects take turns" "second urgent other first" "$(tr -d '\r' <"$work/worker/$q_cache/q-turns.txt" | tr '\n' ' ' | sed 's/ *$//; s/  */ /g')"
 
 "$bb" unpair q-b >/dev/null 2>&1
 "$bb" unpair q-c >/dev/null 2>&1
