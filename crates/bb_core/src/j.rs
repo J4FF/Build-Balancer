@@ -12,14 +12,26 @@ pub fn big() -> agent_core::json::Limits {
     agent_core::json::Limits { bytes: 8 << 20, depth: 32, values: 200_000, string_bytes: 2 << 20, members: 100_000 }
 }
 
-/// the encoded text of a value on one line (empty on a limit violation)
+/// What is written has no limits: they protect a reader from what others send, but a document
+/// of our own that is cut off at one is no document (`bb jobs --all --json` was an empty line
+/// once there were 7 000 jobs).  A record that has to be read back is written with file_text().
+const WHOLE: agent_core::json::Limits = agent_core::json::Limits { bytes: usize::MAX, depth: 256, values: usize::MAX, string_bytes: usize::MAX, members: usize::MAX };
+
+/// the encoded text of a value on one line (empty only for a value that is no JSON: a member
+/// named twice, or arrays within arrays without end)
 pub fn text(v: &Value) -> String {
-    agent_core::json::stringify_with_limits(v, big()).unwrap_or_default()
+    agent_core::json::stringify_with_limits(v, WHOLE).unwrap_or_default()
 }
 
-/// the encoded text of a value for people: indented, one member per line
+/// the encoded text of a value for people: indented, one member per line (empty: as text())
 pub fn pretty(v: &Value) -> String {
-    agent_core::json::stringify_pretty(v, big(), 2).unwrap_or_default()
+    agent_core::json::stringify_pretty(v, WHOLE, 2).unwrap_or_default()
+}
+
+/// the text of a record for a file that is read again (None: load() would refuse it for its
+/// size, so the file as it is should stay)
+pub fn file_text<T: Json>(v: &T) -> Option<String> {
+    agent_core::json::stringify_pretty(&v.to_json(), big(), 2).ok()
 }
 
 /// parse (None: not JSON or over the limits)
@@ -34,9 +46,7 @@ pub fn load<T: Json>(path: &str) -> Option<T> {
 
 /// a record written to a file only its owner can read, replaced in one step
 pub fn save<T: Json>(path: &str, v: &T) -> bool {
-    // a record beyond the limits has no text: the file as it is stays rather than an empty one
-    let text = pretty(&v.to_json());
-    let ok = !text.is_empty() && plat::fs::write_file_private(path, text.as_bytes());
+    let ok = file_text(v).is_some_and(|text| plat::fs::write_file_private(path, text.as_bytes()));
     if ok {
         crate::util::share_with_user(path);
     }

@@ -4,11 +4,13 @@
 //   bb pair                       add a worker: prints the command to run there, with a one-time code
 //   bb workers                    what every worker is, lends and does right now
 //   bb unpair WORKER
+//   bb rename WORKER NEW-NAME     what a worker is called here (it is told, and shows the same)
 //   bb limits WORKER [--cpu N] [--ram SIZE] [--disk SIZE] [--store DRIVE=SIZE] [--jobs N] [--priority P]
 //                                 what a worker lends, set from here (where its owner lets this machine);
 //                                 --auto yes: it lends by itself what the machine has free
 //   bb top WORKER [-f]            the worker's machine as a task manager shows it
 //   bb screenshot WORKER [-o FILE]  a picture of the worker's screen, as a PNG file here
+//   bb shell WORKER               a terminal there, or commands from standard input
 //   bb files WORKER [ls|put|get|mkdir]   the folder a worker shares: files there and back
 //   bb init                       make the current folder a project (writes buildbalancer.ini)
 //   bb run [options] COMMAND..    send the project to a worker, run COMMAND there, bring the outputs back
@@ -16,7 +18,9 @@
 //   bb tasks                      the project's tasks
 //   bb sync [-w WORKER | --all]   send the project without running anything
 //   bb jobs | status JOB | logs JOB [-f] | wait JOB.. | cancel JOB | fetch JOB | forget JOB
+//   bb urgent JOB                 a job that waits goes before those that are not urgent
 //   bb clean [-w WORKER | --all]  remove what a worker (every worker) keeps of the project
+//   bb notify [--url URL|-] [--test] [--off] what the app tells the person here, and their phone's address
 //   bb update [--check] [-w WORKER | --workers | --all]   the newest release: for this machine,
 //                                 for workers (they fetch it themselves and start again), or both
 //   bb relay                      what the relay holds
@@ -33,7 +37,9 @@ extern crate alloc;
 
 mod guide;
 mod mcp;
+mod notify_cmd;
 mod run;
+mod terminal;
 
 use alloc::format;
 use alloc::string::String;
@@ -44,7 +50,7 @@ use bb_core::proto::OfferChange;
 use bb_core::util::{err, out, size_text, Cli};
 // the library half of this program: its modules under the names the command files use
 use bb_main::conf::Ctx;
-use bb_main::{conf, fleet, jobs, ops};
+use bb_main::{conf, direct, each, fleet, jobs, ops, records};
 
 /// a command's result: text for people or a document for programs, and the exit code
 pub struct Reply {
@@ -72,6 +78,7 @@ fn usage() -> String {
          bb pair [--minutes N]                 add a worker (prints the command for that machine)\n\
          bb workers                            what the workers are, lend and do\n\
          bb unpair WORKER\n\
+         bb rename WORKER NEW-NAME             call a worker something else (blanks: in quotes)\n\
          bb limits WORKER [options]            what a worker lends; change it from here (where its owner lets you):\n\
          \x20   --cpu N|P%  --ram SIZE|P%  --disk SIZE|P% (in its data folder)  --jobs N  --priority low|normal\n\
          \x20   --store DRIVE=SIZE|off    a drive of its own   --no-wait   --timeout 30s\n\
@@ -85,14 +92,21 @@ fn usage() -> String {
          \x20                                     bb-worker config --control); -o: a picture of the screen afterwards\n\
          \x20   click X Y [right|middle] [double]   down|up|move X Y   scroll X Y [NOTCHES, up positive; -3]\n\
          \x20   key KEY (enter, ctrl+s, alt+f4 ...)   type TEXT      X, Y: pixels of bb screenshot's picture\n\
+         \x20   paste TEXT|-     put a text (-: standard input) into its clipboard and paste it\n\
+         \x20   copy             print the text in its clipboard\n\
+         bb shell WORKER                       a terminal on the worker, as its user (where its owner allows it:\n\
+         \x20                                     bb-worker config --terminal yes); commands also from a pipe:\n\
+         \x20                                     echo uptime | bb shell WORKER\n\
          bb files WORKER [ls [FOLDER]]         what is in the folder the worker shares (bb-worker config --files)\n\
          \x20   put FILE.. [--to FOLDER]    bring files and folders there    --replace: over what is there already\n\
          \x20   get NAME.. [-o FOLDER]      bring files and folders here     mkdir FOLDER: make one there\n\
          \n\
          bb init [--name NAME]                 make this folder a project\n\
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
-         \x20   -w, --worker NAME    this worker (default: the least busy one that fits)\n\
+         \x20   -w, --worker NAME    this worker (default: the first with room for it of all that fit)\n\
          \x20   --needs \"os=linux cpu>=8 ram>=8G tool=cargo tag=gpu\"\n\
+         \x20   --each os|worker     on one machine of every system at once, or on every machine that fits\n\
+         \x20                        (outputs: bb-out/SYSTEM/; a task may say it: each = os)\n\
          \x20   --cpu N --ram SIZE   what the job holds on the worker (default: all it lends)\n\
          \x20   --out PATTERN        files to bring back (\"build/**/*.exe\"; repeatable)\n\
          \x20   --env NAME=VALUE     (repeatable)   --cwd DIR   --timeout 30m   --slot NAME\n\
@@ -101,24 +115,35 @@ fn usage() -> String {
          \x20   --no-sync            do not send the project's files first\n\
          \x20   --light              holds no processors: starts at once beside the other jobs\n\
          \x20                        (a screenshot, a look at a log; 10 minutes at most)\n\
+         \x20   --urgent             before every waiting job that is not urgent (it stops none that runs)\n\
          \x20   --leave-running      start the program and leave it running (an app, a server):\n\
          \x20                        where the worker's owner allows it; otherwise everything a\n\
          \x20                        job starts -- also with nohup or & -- ends with the job\n\
          \x20   --no-fetch           leave the outputs at the relay (bb fetch JOB)   --to DIR\n\
-         bb task NAME.. | --all [-w NAME] [-d] run tasks of buildbalancer.ini (several: at once)\n\
+         \x20   --notify             have the app tell you when the job ended (bb notify)\n\
+         bb task NAME.. | --all [-w NAME | --each os] [-d]\n\
+         \x20                                     run tasks of buildbalancer.ini (several: at once)\n\
          bb tasks                              list them\n\
          bb sync [-w NAME | --all]             send the project only\n\
          \n\
-         bb jobs [--all]                       the jobs, newest first\n\
+         bb jobs [--all | -n COUNT]            the jobs, newest first (20 without either)\n\
+         \x20   --project NAME  --state STATE    only those (open: every one that has not ended)\n\
+         \x20   --keep-days N       finished jobs go by themselves after N days (30; 0: never)\n\
          bb status JOB                         one job (JOB: an id, its start, or \"last\")\n\
          bb logs JOB [-f] [--tail N]           its output (-f: follow)\n\
-         bb wait JOB.. [--timeout 30m]         until they ended\n\
+         bb wait JOB.. [--timeout 30m]         until they ended (several: with a table of how)\n\
          bb cancel JOB\n\
+         bb urgent JOB                         a job that waits goes before those that are not urgent\n\
          bb fetch JOB [--to DIR]               bring its outputs here\n\
          bb forget JOB | --done                drop job records\n\
          bb clean [-w NAME | --all]            remove what a worker (--all: every worker) keeps of this project\n\
          bb update [--check]                   fetch the newest release for this machine (--check: only look)\n\
          bb update -w NAME | --workers | --all have a worker, all workers, or them and this machine update\n\
+         bb notify                             what the app tells you (jobs that ended, machines that are gone)\n\
+         \x20   --url URL            ... on your phone, too: an ntfy topic, or a Discord webhook\n\
+         \x20                        (--kind ntfy|discord where the address does not show which;\n\
+         \x20                        --url -: from standard input, not in the shell's history)\n\
+         \x20   --test               send a message there      --off   forget the address\n\
          \n\
          bb relay                              what the relay holds\n\
          bb mcp                                serve these as tools for an AI agent (MCP, stdio)\n\
@@ -148,6 +173,7 @@ fn main_cmd() -> i32 {
         "pair" => pair(rest, json),
         "workers" | "ls" => workers(rest),
         "unpair" => unpair(rest),
+        "rename" => rename(rest),
         "limits" => limits(rest),
         "top" => top(rest, json),
         "screenshot" | "screen" => screenshot(rest),
@@ -164,10 +190,18 @@ fn main_cmd() -> i32 {
         "logs" | "log" => run::logs(rest, json),
         "wait" => run::wait(rest, json),
         "cancel" => run::cancel(rest),
+        "urgent" => run::urgent(rest),
         "fetch" => run::fetch(rest),
         "forget" => run::forget(rest),
         "clean" => run::clean(rest),
+        "notify" => notify_cmd::notify(rest),
         "update" => update(rest),
+        "shell" => {
+            return terminal::shell(rest).unwrap_or_else(|e| {
+                err(&format!("bb: {}\n", e));
+                255
+            });
+        }
         "mcp" => {
             return match Cli::parse(rest, &["--config"], &[], false) {
                 Ok(c) => mcp::serve(&conf::config_dir(c.value("--config"))),
@@ -182,24 +216,42 @@ fn main_cmd() -> i32 {
     match r {
         Ok(rep) => {
             if json {
-                out(&format!("{}\n", j::pretty(&rep.json)));
+                if !print(&rep.json) {
+                    return 1;
+                }
             } else if !rep.text.is_empty() {
                 out(&rep.text);
                 if !rep.text.ends_with('\n') {
                     out("\n");
                 }
             }
+            // (the answer is out: now is the time for the look at old jobs, once a day)
+            if matches!(cmd, "run" | "task" | "sync" | "wait" | "jobs") {
+                records::tidy(&CONFIG.lock());
+            }
             rep.code
         }
         Err(e) => {
             if json {
-                out(&format!("{}\n", j::pretty(&j::obj([("ok", Value::Bool(false)), ("error", j::s(&e))]))));
+                print(&j::obj([("ok", Value::Bool(false)), ("error", j::s(&e))]));
             } else {
                 err(&format!("bb: {}\n", e));
             }
             1
         }
     }
+}
+
+/// A document on standard output -> whether it is there.  Never an empty line that looks like
+/// an answer: what cannot be written is an error.
+fn print(doc: &Value) -> bool {
+    let text = j::pretty(doc);
+    if text.is_empty() {
+        err("bb: the answer cannot be written as JSON; without --json it comes as text\n");
+        return false;
+    }
+    out(&format!("{}\n", text));
+    true
 }
 
 /// a command's options: `valued` take a value, everything else in `flags` is a switch; --json
@@ -215,8 +267,13 @@ pub fn parse(args: &[String], valued: &[&str], flags: &[&str], short: &[(&str, &
     Ok(cli)
 }
 
+/// the config folder this run works with, once ctx() opened it
+static CONFIG: plat::sync::Mutex<String> = plat::sync::Mutex::new(String::new());
+
 pub fn ctx(cli: &Cli) -> Result<Ctx, String> {
-    Ctx::load(&conf::config_dir(cli.value("--config")))
+    let ctx = Ctx::load(&conf::config_dir(cli.value("--config")))?;
+    *CONFIG.lock() = ctx.dir.clone();
+    Ok(ctx)
 }
 
 fn setup(args: &[String]) -> CmdResult {
@@ -324,7 +381,7 @@ fn update(args: &[String]) -> CmdResult {
             text += "No worker is paired.\n";
         }
         if !names.is_empty() {
-            text += &format!("Asked {} to fetch the newest version: each does it when no job runs there, starts again and\nreports back (`bb workers` shows the version; one that is offline does it when it is back).\n", names.join(", "));
+            text += &format!("Asked {} to fetch the newest version: each does it as soon as that cuts no job off, starts again\nand reports back (`bb workers` shows the version; one that is offline does it when it is back).\n", names.join(", "));
         }
         if !old.is_empty() {
             text += &format!("Not asked: {}.  Versions before {} cannot update themselves yet: run the install line on those\nmachines once more ({}#set-it-up-in-three-steps).\n", old.join(", "), bb_update::FIRST, bb_core::REPOSITORY);
@@ -338,7 +395,8 @@ fn update(args: &[String]) -> CmdResult {
 fn workers(args: &[String]) -> CmdResult {
     let cli = parse(args, &[], &[], &[], false)?;
     let ctx = ctx(&cli)?;
-    let views = fleet::fleet(&ctx)?;
+    let mut views = fleet::fleet(&ctx)?;
+    direct::look(&ctx, &mut views, true);
     let json = j::obj([("relay", j::s(&ctx.main.relay)), ("workers", Value::Array(views.iter().map(fleet::view_json).collect()))]);
     let text = if views.is_empty() { String::from("No worker is paired yet.  `bb pair` adds one.\n") } else { fleet::table(&views) };
     Ok(Reply::ok(text, json))
@@ -565,7 +623,7 @@ fn files(args: &[String], json: bool) -> CmdResult {
 }
 
 fn input(args: &[String]) -> CmdResult {
-    let usage = "bb input WORKER STEP [-o FILE.png] -- STEP: click X Y [right|middle] [double], down|up|move X Y, scroll X Y [NOTCHES], key KEY, type TEXT";
+    let usage = "bb input WORKER STEP [-o FILE.png] -- STEP: click X Y [right|middle] [double], down|up|move X Y, scroll X Y [NOTCHES], key KEY, type TEXT, paste TEXT|-, copy";
     // (by hand: a step may hold words like -3 that are no options)
     let (mut pos, mut out_file, mut config): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let mut it = args.iter();
@@ -583,6 +641,9 @@ fn input(args: &[String]) -> CmdResult {
     let ctx = Ctx::load(&conf::config_dir(config.as_deref()))?;
     let name = pos.first().ok_or(usage)?;
     let w = ctx.worker(name)?.clone();
+    if matches!(pos.get(1).map(String::as_str), Some("paste" | "copy")) {
+        return clip(&ctx, &w, &pos[1..], out_file.is_some());
+    }
     let mut step = bb_main::live::parse_input(&pos[1..]).map_err(|e| format!("{}\n{}", e, usage))?;
     let mut live = bb_main::live::Live::open(&ctx, &w, true, false)?;
     let r = input_on(&mut live, &mut step, out_file.as_deref());
@@ -595,6 +656,81 @@ fn input(args: &[String]) -> CmdResult {
         text.push_str(&format!("the screen afterwards ({} x {}): {}\n", frame.width, frame.height, f));
     }
     Ok(Reply::ok(text, doc))
+}
+
+/// `bb input WORKER paste [TEXT|-]` and `copy`: a text into the worker's clipboard, and pasted
+/// there; the text that is in it now
+fn clip(ctx: &Ctx, w: &conf::PairedWorker, words: &[String], out: bool) -> CmdResult {
+    let paste = words[0] == "paste";
+    if out || (!paste && words.len() > 1) || (paste && words.len() < 2) {
+        return Err(String::from("bb input WORKER paste TEXT (or -: from standard input), bb input WORKER copy"));
+    }
+    let text = match words.get(1).map(String::as_str) {
+        Some("-") if words.len() == 2 => {
+            let (mut all, mut buf) = (Vec::new(), alloc::vec![0u8; 64 << 10]);
+            while let Ok(n) = plat::read_stdin(&mut buf)
+                && n > 0
+                && all.len() <= bb_core::proto::CLIP_MAX
+            {
+                all.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(all).map_err(|_| "standard input is no text in UTF-8")?
+        }
+        _ => words[1..].join(" "),
+    }
+    .replace("\r\n", "\n");
+    if paste && text.is_empty() {
+        return Err(String::from("there is no text to paste"));
+    }
+    if !bb_core::proto::clip_fits(&text) {
+        return Err(bb_exec::clip::too_large());
+    }
+    let mut live = bb_main::live::Live::open(ctx, w, true, false)?;
+    let step = bb_core::proto::Input { kind: words[0].clone(), text, id: 1, ..Default::default() };
+    let r = clip_on(&mut live, &step);
+    live.stop();
+    let r = r?;
+    // (what was copied was asked for; what was pasted is not said again)
+    let mut doc = j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("chars", j::n(r.chars))]);
+    if paste {
+        return Ok(Reply::ok(format!("{} characters pasted on \"{}\"\n", r.chars, w.name), doc));
+    }
+    doc.insert("text", j::s(&r.text));
+    let end = if r.text.is_empty() || r.text.ends_with('\n') { "" } else { "\n" };
+    Ok(Reply::ok(format!("{}{}", r.text, end), doc))
+}
+
+/// a paste or a copy in a live view: its first frame, the step, what became of it
+fn clip_on(live: &mut bb_main::live::Live, step: &bb_core::proto::Input) -> Result<bb_core::proto::ClipReply, String> {
+    let name = live.worker.name.clone();
+    if !live.clip {
+        return Err(format!("\"{}\" runs a version that does not paste and copy text yet: `bb update -w {}` first", name, name));
+    }
+    // (before its first frame a worker does not take what it is told to do)
+    let end = bb_core::util::tick_ms() + 60_000;
+    loop {
+        match live.next(5, |_, _, _, _| ())? {
+            Some((f, ())) if f.error.is_empty() => break,
+            Some((f, ())) => return Err(format!("\"{}\" shows no picture of its screen: {}", name, f.error)),
+            None if bb_core::util::tick_ms() > end => return Err(format!("\"{}\" sent no picture of its screen within a minute", name)),
+            None => {}
+        }
+    }
+    live.orders().send(core::slice::from_ref(step))?;
+    let end = bb_core::util::tick_ms() + 30_000;
+    loop {
+        if let Some(r) = live.clips().into_iter().find(|r| r.id == step.id) {
+            return match r {
+                r if !r.error.is_empty() => Err(format!("the clipboard of \"{}\": {}", name, r.error)),
+                r if r.nothing => Err(format!("there is no text in the clipboard of \"{}\"", name)),
+                r => Ok(r),
+            };
+        }
+        if bb_core::util::tick_ms() > end {
+            return Err(format!("\"{}\" did not say what became of the text within half a minute", name));
+        }
+        live.next(1, |_, _, _, _| ())?;
+    }
 }
 
 /// one step in a live view: its first frame, the step, the frame after it (and its picture
@@ -649,6 +785,28 @@ fn unpair(args: &[String]) -> CmdResult {
     let name = cli.pos.first().ok_or("bb unpair WORKER")?;
     let w = ops::unpair(&mut ctx, name)?;
     Ok(Reply::ok(format!("\"{}\" is removed: the relay no longer admits it.  (`bb-worker leave --purge` there removes what it kept.)\n", w.name), j::obj([("ok", Value::Bool(true)), ("removed", j::s(&w.name))])))
+}
+
+/// bb rename WORKER NEW-NAME: the name counts here at once; the worker is told where it can be
+fn rename(args: &[String]) -> CmdResult {
+    use bb_main::rename::Told;
+    let cli = parse(args, &[], &[], &[], false)?;
+    let mut ctx = ctx(&cli)?;
+    let [worker, new] = cli.pos.as_slice() else {
+        return Err(String::from("bb rename WORKER NEW-NAME   (a name with blanks in quotes: bb rename tower \"Office PC\")"));
+    };
+    let r = bb_main::rename::rename(&mut ctx, worker, new)?;
+    let name = &r.worker.name;
+    let mut text = if r.before == *name { format!("\"{}\" is its name already.  ", name) } else { format!("\"{}\" is called \"{}\" now.  ", r.before, name) };
+    text += &match &r.told {
+        Told::Now => String::from("It is told, and shows the same there.\n"),
+        Told::Later => String::from("It is offline and hears it when it is back.\n"),
+        Told::TooOld(v) => format!("That counts on this machine only: it runs version {}, which cannot be told a name yet.\n", v),
+        Told::Locked => String::from("That counts on this machine only: its owner keeps its settings to itself.\n"),
+        Told::Not(e) => format!("That counts on this machine, but the worker could not be told ({}).  Tell it again later:  bb rename \"{}\" \"{}\"\n", e, name, name),
+    };
+    let told = matches!(r.told, Told::Now | Told::Later);
+    Ok(Reply::ok(text, j::obj([("ok", Value::Bool(true)), ("id", j::s(&r.worker.id)), ("name", j::s(name)), ("before", j::s(&r.before)), ("told", Value::Bool(told))])))
 }
 
 fn init(args: &[String]) -> CmdResult {

@@ -16,8 +16,9 @@ use bb_core::proto::WorkerStatus;
 use bb_core::util::size_text;
 
 use crate::conf::{Ctx, PairedWorker};
+use crate::direct::Way;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct WorkerView {
     pub paired: PairedWorker,
     /// the relay still admits it (false: removed there, or of another relay)
@@ -26,6 +27,8 @@ pub struct WorkerView {
     /// seconds since the relay heard from it (-1: never)
     pub idle_secs: i64,
     pub status: Option<WorkerStatus>,
+    /// which way files go there (direct::look; until then: the relay)
+    pub way: Way,
 }
 
 pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
@@ -41,7 +44,7 @@ pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
                 let plain = bb_core::crypt::open(&ctx.pair_key(p)?, &bb_core::crypt::aad(&p.id, "status"), &sealed)?;
                 WorkerStatus::from_json(&j::parse(&plain)?)
             });
-            WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status }
+            WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status, way: Way::default() }
         })
         .collect())
 }
@@ -56,6 +59,10 @@ pub struct Needs {
     pub disk: u64,
     pub tools: Vec<String>,
     pub tags: Vec<String>,
+    /// not of the text: the systems the task has a command for (none: any), and those the
+    /// project sets itself up on, where a tool that is not there yet comes (each::needs)
+    pub commands: Vec<String>,
+    pub setup: Vec<String>,
 }
 
 impl Needs {
@@ -105,6 +112,9 @@ pub fn unmet(v: &WorkerView, n: &Needs, cpu: u32, ram: u64) -> Option<String> {
     if !n.os.is_empty() && !os.is_empty() && os != n.os {
         return Some(format!("runs {}", os));
     }
+    if !n.commands.is_empty() && !os.is_empty() && !n.commands.iter().any(|c| c == os) {
+        return Some(format!("runs {}, and the task has no command for that system", os));
+    }
     if !n.arch.is_empty() && !arch.is_empty() && arch != n.arch {
         return Some(format!("is {}", arch));
     }
@@ -123,7 +133,8 @@ pub fn unmet(v: &WorkerView, n: &Needs, cpu: u32, ram: u64) -> Option<String> {
     if n.disk > s.offer.disk.saturating_sub(s.disk_used) {
         return Some(format!("has {} of its lent disk space left", size_text(s.offer.disk.saturating_sub(s.disk_used))));
     }
-    if let Some(t) = n.tools.iter().find(|t| !s.has_tool(t)) {
+    let brings = s.knows_setup() && n.setup.iter().any(|o| o == os);
+    if let Some(t) = n.tools.iter().find(|t| !s.has_tool(t) && !brings) {
         return Some(format!("has no {}", t));
     }
     if let Some(t) = n.tags.iter().find(|t| !s.tags.contains(t)) {
@@ -139,7 +150,7 @@ pub fn pick<'a>(views: &'a [WorkerView], name: &str, n: &Needs, cpu: u32, ram: u
         return Err(String::from("no worker is paired yet: run `bb pair` and follow what it prints"));
     }
     if !name.is_empty() && name != "auto" {
-        let v = views.iter().find(|v| v.paired.id == name || v.paired.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no worker \"{}\"; paired: {}", name, views.iter().map(|v| v.paired.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+        let v = views.iter().find(|v| v.paired.called(name)).ok_or_else(|| crate::rename::unknown(views.iter().map(|v| &v.paired), name))?;
         return match why_not(v, n, cpu, ram) {
             // a named worker that is offline still gets the job, which starts once the worker is
             // back -- unless what is known of it says it never could run it
@@ -156,7 +167,7 @@ pub fn pick<'a>(views: &'a [WorkerView], name: &str, n: &Needs, cpu: u32, ram: u
     }
     let key = |v: &&WorkerView| {
         let s = v.status.as_ref();
-        let jobs = s.map_or(0, |s| s.running.len() + s.queued.len());
+        let jobs = s.map_or(0, WorkerStatus::work);
         (jobs, core::cmp::Reverse(s.map_or(0, |s| s.cpu_idle())), s.map_or(0, |s| s.cpu_busy))
     };
     views.iter().filter(|v| why_not(v, n, cpu, ram).is_none()).min_by_key(key).ok_or_else(|| {
@@ -223,8 +234,20 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("files", j::s(&s.files));
     // whether `bb input` can use its mouse and keyboard (false: too old, or its owner said no)
     o.insert("control", Value::Bool(s.knows_live() && s.shots && s.control));
+    // whether `bb shell` can open a terminal there (false: too old, or its owner did not allow it)
+    o.insert("terminal", Value::Bool(s.knows_terminal() && s.terminal));
+    // which way files go to it and back: "direct" (the same network, its owner allows it) or "relay"
+    o.insert("way", j::s(if v.way.at.is_empty() { "relay" } else { "direct" }));
+    o.insert("direct", j::obj([("allowed", Value::Bool(s.direct_port != 0)), ("address", j::s(&v.way.at)), ("port", j::n(s.direct_port as u64))]));
+    if let Some(h) = crate::direct::hint(v) {
+        o.insert("direct_hint", j::s(&h));
+    }
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
+    // (more jobs wait there than its status names)
+    if s.queued_more > 0 {
+        o.insert("queued_more", j::n(s.queued_more as u64));
+    }
     o.insert("tools", Value::Object(s.tools.iter().map(|t| (t.name.clone(), j::s(&t.version))).collect()));
     o.insert("tags", j::strs(&s.tags));
     o.insert("workspaces", Value::Array(s.workspaces.iter().map(|w| w.to_json()).collect()));
@@ -298,7 +321,12 @@ pub fn table(views: &[WorkerView]) -> String {
                 format!("{}/{}{} of {}, {}% busy", s.cpu_idle(), s.offer.cpu, if s.auto { " auto" } else { "" }, s.cpu_total, s.cpu_busy),
                 format!("{}/{}", size_text(s.ram_idle()), size_text(s.offer.ram)),
                 format!("{}/{}", size_text(s.disk_used), size_text(s.offer.disk)),
-                format!("{} running, {} queued", s.running.len(), s.queued.len()),
+                // (shared: they wait at other workers as well, and the first free one runs them)
+                format!("{} running, {} queued{}", s.running.len(), s.waiting(), match s.queued.iter().filter(|q| q.shared > 0).count() {
+                    0 => String::new(),
+                    n if n == s.queued.len() => String::from(" (shared)"),
+                    n => format!(" ({} shared)", n),
+                }),
             ],
             None => [v.paired.name.clone(), state, sys, String::from("-"), String::from("-"), String::from("-"), String::from("-")],
         };
@@ -326,6 +354,12 @@ pub fn table(views: &[WorkerView]) -> String {
             out += &format!("\n{}: {}\n  tools: {}\n", v.paired.name, if s.cpu_model.is_empty() { "?" } else { &s.cpu_model }, if tools.is_empty() { String::from("(none found yet)") } else { tools.join(" ") });
             if !s.tags.is_empty() {
                 out += &format!("  tags:  {}\n", s.tags.join(" "));
+            }
+            if v.online && s.knows_direct() {
+                out += &if v.way.at.is_empty() { String::from("  way:   through the relay\n") } else { format!("  way:   direct ({})\n", v.way.at) };
+                if let Some(h) = crate::direct::hint(v) {
+                    out += &format!("         {}\n", h);
+                }
             }
             for b in &s.running {
                 out += &format!("  {} {} ({}): {}\n", b.state, b.id, b.project, b.command);

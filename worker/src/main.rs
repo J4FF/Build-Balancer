@@ -23,7 +23,8 @@
 //   bb-worker service uninstall | start | stop | status
 //   bb-worker --version | --help                                (every command takes --data DIR)
 //
-// A worker opens no port.  It asks the relay for orders (a long poll), runs jobs of the one
+// A worker opens no port, unless its owner lets the main machine connect to it directly
+// (config --direct yes).  It asks the relay for orders (a long poll), runs jobs of the one
 // main machine it paired with, and reports what it offers and does.  Its owner decides how
 // much it lends: processors (jobs are pinned to them), memory (a job that takes the jobs
 // beyond it is ended), disk space for the projects' workspaces (docs/ARCHITECTURE.md).
@@ -46,8 +47,8 @@ use bb_worker::engine::not_paired;
 use bb_worker::settle::{self, SERVICE};
 use bb_worker::{cleanup, config, engine, host, join, load};
 
-const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files", "--direct"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files", "--direct", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
 /// A command that did not work: said to the person who typed it, with its line breaks (the
 /// log has one line for a message).
@@ -71,8 +72,11 @@ fn usage() -> i32 {
          \x20                [--write-anywhere yes|no] may jobs write outside their folders (no: on Linux and macOS they cannot)\n\
          \x20                [--screenshots yes|no] may the main machine take a picture of this screen\n\
          \x20                [--control yes|no] may the main machine use its mouse and keyboard (live view)\n\
+         \x20                [--terminal yes|no] may the main machine open a terminal here (bb shell; no)\n\
          \x20                [--files FOLDER|yes|all|no] the folder the main machine may bring files to and\n\
          \x20                                  take them from (yes: \"Build Balancer\" in the downloads)\n\
+         \x20                [--direct yes|no|PORT] may the main machine connect to this one when both are in one\n\
+         \x20                                  network, so that files do not go through the relay (no)\n\
          bb-worker status\n\
          bb-worker drives                   the drives projects can be kept on, with their free space\n\
          bb-worker top                      this machine as a task manager shows it: how busy it is and\n\
@@ -276,12 +280,12 @@ fn update_cmd(cli: &Cli, dir: &str) -> i32 {
         if !bb_core::util::put_file(&engine::restart_request(dir), word.as_bytes()) {
             return fail("the worker that runs here could not be asked to start again: start it again yourself (the app, the service, or bb-worker run)");
         }
-        out(if c.newer { "The worker that runs here starts again with the new version as soon as no job runs.\n" } else { "A worker that still runs an older version here starts again as soon as no job runs.\n" });
+        out(if c.newer { "The worker that runs here starts again with the new version as soon as that cuts no job off.\n" } else { "A worker that still runs an older version here starts again as soon as that cuts no job off.\n" });
     } else if c.newer && svc::installed(SERVICE) && plat::service::state(SERVICE) == plat::service::ServiceState::Running {
         // The service lends on another data folder (another user's pairing).  It is not
         // stopped -- that would cut its jobs off --, and needs no word: a worker sees that its
         // program was replaced.
-        out(&format!("The service {} sees the new programs by itself and starts again with them as soon as no job runs.\n", SERVICE));
+        out(&format!("The service {} sees the new programs by itself and starts again with them as soon as that cuts no job off.\n", SERVICE));
     }
     0
 }
@@ -313,6 +317,9 @@ fn config_cmd(cli: &Cli, dir: &str) -> i32 {
                 return fail(&e);
             }
             out(&format!("\"{}\" now lends:\n{}(a running worker takes this over within a few seconds)\n", c.name, config::offer_text(&c)));
+            if cli.value("--name").is_some() {
+                out(&format!("The name counts on this machine.  \"{}\" goes on calling it by the name it has there: `bb rename` there changes that one.\n", c.main_name));
+            }
             0
         }
         Ok(false) => {
@@ -453,6 +460,7 @@ fn clean_cmd(cli: &Cli, dir: &str) -> i32 {
                     Err(e) => return fail(&e),
                 }
             }
+            bb_worker::direct::clear_idle(dir);
             out(&format!("{} project(s) removed, {} freed\n", picked.len(), size_text(freed)));
             0
         }

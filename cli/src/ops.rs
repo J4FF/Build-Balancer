@@ -128,7 +128,7 @@ pub fn pair_poll(ctx: &mut Ctx, p: &Pairing, wait: u32) -> Result<Option<PairedW
     if hello.protocol != bb_core::PROTOCOL {
         return Err(refuse(&format!("the worker speaks protocol {}, this program {}: update the older one", hello.protocol, bb_core::PROTOCOL)));
     }
-    if crypt::key32(&hello.public).is_none() || hello.name.trim().is_empty() {
+    if crypt::key32(&hello.public).is_none() {
         return Err(refuse("the worker's hello is incomplete"));
     }
     if hello.relay_fp != ctx.main.relay_fp {
@@ -137,13 +137,13 @@ pub fn pair_poll(ctx: &mut Ctx, p: &Pairing, wait: u32) -> Result<Option<PairedW
     // Onto this machine's list first: a worker that was welcomed but is on no list could be
     // neither used nor removed.  The list is the file's as it is now -- another pairing may
     // have ended meanwhile.
-    let wanted: String = hello.name.trim().chars().take(60).collect();
-    let mut worker = PairedWorker { id: bb_core::util::new_id("w"), name: String::new(), public: hello.public.clone(), os: hello.os.clone(), arch: hello.arch.clone(), host: hello.host.clone(), added: now() };
+    let wanted = bb_core::names::mended(&hello.name);
+    let mut worker = PairedWorker { id: bb_core::util::new_id("w"), name: String::new(), public: hello.public.clone(), os: hello.os.clone(), arch: hello.arch.clone(), host: hello.host.clone(), added: now(), ..PairedWorker::default() };
     ctx.update_workers(&mut |list| {
         // two workers of one name would be told apart by nobody
         let mut name = wanted.clone();
         let mut n = 2;
-        while list.iter().any(|w| w.name.eq_ignore_ascii_case(&name)) {
+        while list.iter().any(|w| bb_core::names::same(&w.name, &name)) {
             name = format!("{}-{}", wanted, n);
             n += 1;
         }
@@ -151,7 +151,12 @@ pub fn pair_poll(ctx: &mut Ctx, p: &Pairing, wait: u32) -> Result<Option<PairedW
         list.push(worker.clone());
     })?;
     let token = crypt::token_new();
-    let device = Device { id: worker.id.clone(), name: worker.name.clone(), role: String::from(ROLE_WORKER), token_hash: crypt::token_hash(&token), ..Device::default() };
+    // (the relay takes 100 bytes, which is fewer letters where they are not ASCII)
+    let mut shown = worker.name.clone();
+    while shown.len() > 100 {
+        shown.pop();
+    }
+    let device = Device { id: worker.id.clone(), name: shown, role: String::from(ROLE_WORKER), token_hash: crypt::token_hash(&token), ..Device::default() };
     let w = Welcome {
         protocol: bb_core::PROTOCOL,
         error: String::new(),
@@ -202,7 +207,7 @@ pub fn init_project(dir: &str, name: Option<&str>) -> Result<(Project, bool), St
 }
 
 /// Ask a worker to bring its programs up to the newest release.  It fetches and checks the
-/// release itself, waits until it has no job, and starts again; a worker that is offline
+/// release itself, waits until that cuts no job off, and starts again; a worker that is offline
 /// does it when it is back.  (Workers older than 0.1.2 do not know the order and ignore it.)
 pub fn ask_update(ctx: &Ctx, worker: &PairedWorker) -> Result<(), String> {
     let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;

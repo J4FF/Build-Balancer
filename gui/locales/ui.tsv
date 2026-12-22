@@ -39,6 +39,13 @@ Nicht gekoppelt	Not paired
 Erledigt	Done
 Auftrag unterwegs	Job on its way
 {} läuft auf {}.	{} runs on {}.
+{} geht an das erste freie von: {}.	{} goes to the first free of: {}.
+wartet auf das erste freie von: {}	waits for the first free of: {}
+kein Gerät	no machine
+vorgezogen	ahead of the others
+vorgezogen: kommt vor allen wartenden Aufträgen, die nicht eilig sind	urgent: goes before every waiting job that is not
+Vorziehen	Move ahead
+{} kommt jetzt vor allen wartenden Aufträgen, die nicht eilig sind.	{} now goes before every waiting job that is not urgent.
 Nicht gestartet	Not started
 noch nie	never
 gerade eben	just now
@@ -141,6 +148,16 @@ Festplatte für Projekte	Disk for projects
 Werkzeuge	Tools
 {} räumt „{}“ weg.	{} is clearing “{}” away.
 Hat sich noch nicht gemeldet: läuft Build Balancer dort, und ist „Leistung verleihen“ eingeschaltet?	It has not reported yet: is Build Balancer running there, with “Lend power” switched on?
+Umbenennen	Rename
+Das Gerät anders nennen – hier und, sobald es erreichbar ist, auch dort.	Call the machine something else – here and, once it can be reached, there too.
+Enter übernimmt, Esc lässt es	Enter takes it, Esc leaves it
+So kann das Gerät nicht heißen	The machine cannot be called that
+„{}“ heißt jetzt „{}“.	“{}” is called “{}” now.
+„{}“ heißt jetzt „{}“ – in buildbalancer.ini so eintragen.	“{}” is called “{}” now – change it in buildbalancer.ini.
+Das Gerät erfährt es, sobald es online ist.	The machine hears it once it is online.
+Gilt nur hier: Version {} kennt das noch nicht.	Counts here only: version {} does not know this.
+Gilt nur hier: Dort bestimmt sein Besitzer.	Counts here only: its owner decides there.
+Gilt nur hier, das Gerät weiß es nicht: {}	Counts here only, the machine was not told: {}
 Entkoppeln …	Unpair …
 Was dieses Hauptgerät an die Geräte geschickt hat.	What this main machine has sent to the machines.
 Noch kein Auftrag	No job yet
@@ -153,6 +170,7 @@ Speicher	Memory
 höchstens {}	at most {}
 keine Datei passte zu den Mustern	no file matched the patterns
 {} Dateien, {} liegen am Relay	{} files, {} wait at the relay
+{} Dateien, {} liegen auf dem Gerät	{} files, {} wait on the machine
 {} Dateien, {} in {}	{} files, {} in {}
 Ergebnisdateien	Result files
 Stand	State
@@ -174,6 +192,28 @@ Einrichten schreibt eine Datei hinein, buildbalancer.ini – sonst nichts. Darin
 Als Projekt einrichten	Set up as a project
 Nicht eingerichtet	Not set up
 Automatisch	Automatic
+Auf allen Systemen	On every system
+Je ein passendes Gerät von jedem System, alle zugleich. Was zurückkommt, liegt danach je System in einem Ordner unter {}.	One fitting machine of every system, all at once. What comes back is then in a folder per system below {}.
+Auf allen Systemen: {}	On every system: {}
+Auf allen Geräten: {}	On every machine: {}
+Es läuft noch.	Still running.
+Überall geschafft.	Succeeded everywhere.
+Nicht überall geschafft.	Did not succeed everywhere.
+Aufträge unterwegs	Jobs on their way
+Auf {} Geräten zugleich; wie es läuft, steht hier auf der Seite.	On {} machines at once; how it goes is shown here on this page.
+passt gerade nicht oder ist nicht da	does not fit right now or is not there
+Kein Gerät mit diesem System ist gerade online und geeignet.	No machine with this system is online and suitable right now.
+Die Aufgabe hat keinen Befehl für dieses System.	The task has no command for this system.
+   ·   {} Dateien in {}	   ·   {} files in {}
+   ·   {} Dateien noch nicht geholt	   ·   {} files not fetched yet
+Ausgabe	Output
+Exit-Code {}	Exit code {}
+nicht gelaufen	not run
+ausgelassen	left out
+{} Dateien geholt, aber nicht alle. {}	{} files fetched, but not all of them. {}
+{} Dateien, je System in einem Ordner unter {}	{} files, in a folder per system below {}
+Was das Projekt braucht, richtet jedes Gerät einmal selbst ein, bevor dort der erste Auftrag läuft ([setup] in buildbalancer.ini, für {}).	Every machine sets up what the project needs by itself, once, before the first job runs there ([setup] in buildbalancer.ini, for {}).
+wird eingerichtet	being set up
 Ausführen auf	Run on
 Aufgaben von „{}“	Tasks of “{}”
 Noch keine. In buildbalancer.ini einen Abschnitt [task.NAME] mit „run = BEFEHL“ anlegen – oder unten einen Befehl direkt ausführen.	None yet. Add a section [task.NAME] with “run = COMMAND” to buildbalancer.ini – or run a command directly below.
@@ -204,7 +244,7 @@ Version und Updates	Version and updates
 Installierte Version	Installed version
 Die neue Version wird geholt, geprüft und eingespielt …	Fetching, checking and installing the new version …
 Build Balancer startet danach von selbst neu und verbindet sich wieder.	Build Balancer then starts again by itself and reconnects.
-Hier laufen gerade Aufträge. Das Update startet, sobald sie fertig sind.	Jobs are running here. The update starts as soon as they are done.
+Das Update wartet, bis es hier nichts unterbricht: einen Auftrag, der gerade Dateien holt oder schickt, oder ein Terminal.	The update waits until it interrupts nothing here: a job that fetches or sends files right now, or a terminal.
 Es wird nach einer neueren Version gesucht …	Looking for a newer version …
 neu	new
 Version {} ist verfügbar.	Version {} is available.
@@ -216,6 +256,83 @@ Jetzt aktualisieren	Update now
 Nach Updates suchen	Check for updates
 Beim Start nach Updates suchen	Check for updates when the app starts
 Neue Versionen kommen von {} und werden vor dem Einspielen gegen ihre Prüfsumme geprüft. Die Programme liegen in {}.	New versions come from {} and are checked against their checksum before they are installed. The programs are in {}.
+Fertige Aufträge	Finished jobs
+Fertige Aufträge entfernen nach Tagen (0 = nie)	Remove finished jobs after days (0 = never)
+Fertige Aufträge bleiben, bis du sie aus der Liste nimmst.	Finished jobs stay until you take them off the list.
+Fertige Aufträge gehen von jetzt an nach {} Tagen.	Finished jobs go after {} days from now on.
+Mit dem Auftrag gehen sein Eintrag und seine Ausgabe auf diesem Gerät. Was noch läuft oder am Relay darauf wartet, geholt zu werden, bleibt.	A job's entry and its output on this machine go with it. What still runs or waits at the relay to be fetched stays.
+Keine Aufträge unterwegs	No jobs on their way
+Aufträge: das Relay antwortet nicht	Jobs: the relay does not answer
+Build Balancer öffnen	Open Build Balancer
+Sofort (1 Auftrag wird abgebrochen)	At once (1 job is cancelled)
+Sofort ({} Aufträge werden abgebrochen)	At once ({} jobs are cancelled)
+Wenn die laufenden Aufträge fertig sind	When the running jobs are done
+Weiter verleihen	Go on lending
+Verleihen anhalten	Pause lending
+Benachrichtigungen	Notifications
+Verleihen angehalten	Lending is paused
+Verleiht: startet …	Lending: starting …
+Verleiht gerade nicht	Not lending right now
+Hört auf, sobald 1 Auftrag fertig ist	Stops as soon as 1 job is done
+Hört auf, sobald {} Aufträge fertig sind	Stops as soon as {} jobs are done
+Verleiht: das Relay antwortet nicht	Lending: the relay does not answer
+Verleiht: gerade kein Auftrag	Lending: no job right now
+Verleiht: {}	Lending: {}
+1 Auftrag läuft	1 job is running
+{} Aufträge laufen	{} jobs are running
+, 1 wartet	, 1 is waiting
+, {} warten	, {} are waiting
+{} ist nicht mehr da	{} is gone
+Seit {} Minuten hat das Relay nichts mehr von dem Gerät gehört.	The relay has heard nothing from the machine for {} minutes.
+{} Geräte sind nicht mehr da	{} machines are gone
+{} ist wieder da	{} is back
+Das Gerät ist wieder verbunden.	The machine is connected again.
+{} Geräte sind wieder da	{} machines are back
+{}: Platz für Projekte fast voll	{}: the room for projects is nearly full
+{} von {} sind belegt. Reicht der Rest nicht, entfernt das Gerät, was am längsten ungenutzt ist.	{} of {} are used. Where the rest is not enough, the machine removes what was unused the longest.
+{}: Laufwerk fast voll	{}: a drive is nearly full
+Nur noch {} von {} sind frei.	Only {} of {} are free.
+Fertig: {}	Done: {}
+Am Limit beendet: {}	Stopped by a limit: {}
+Abgebrochen: {}	Cancelled: {}
+Fehlgeschlagen: {}	Failed: {}
+auf {}, nach {}	on {}, after {}
+bevor ein Gerät ihn nahm	before any machine took it
+, Exit-Code {}	, exit code {}
+{} Aufträge fertig	{} jobs done
+{} Aufträge fehlgeschlagen	{} jobs failed
+1 Auftrag fertig, {} fehlgeschlagen	1 job done, {} failed
+{} Aufträge fertig, {} fehlgeschlagen	{} jobs done, {} failed
+Geschickt	Sent
+Die Nachricht ging an {}.	The message went to {}.
+In der Demo wird nichts geschickt.	The demo sends nothing.
+So sieht eine Nachricht aus.	This is how a message looks.
+Im Hintergrund weiterlaufen und benachrichtigen	Keep running in the background and notify me
+Build Balancer bleibt als Symbol im Infobereich, auch wenn dieses Fenster zu ist, und sagt Bescheid, wenn etwas passiert.	Build Balancer stays as a symbol in the notification area, also when this window is closed, and tells you when something happens.
+Build Balancer bleibt als Symbol im Infobereich, auch wenn dieses Fenster zu ist, startet beim Anmelden ohne Fenster und sagt Bescheid, wenn etwas passiert.	Build Balancer stays as a symbol in the notification area, also when this window is closed, starts without a window when you log in, and tells you when something happens.
+stumm	muted
+Über das Symbol stumm geschaltet.	Muted from the symbol's menu.
+Wieder benachrichtigen	Notify me again
+Wenn ein Auftrag endet	When a job ends
+Nur meine	Only mine
+Auch alle fehlgeschlagenen	All failed ones, too
+Meine: hier in der App gestartet oder mit `bb run --notify` und `bb task --notify` geschickt. Enden viele kurz nacheinander, kommt eine Nachricht für alle.	Mine: started here in the app, or sent with `bb run --notify` and `bb task --notify`. When many end shortly after one another, one message tells of all.
+Wenn ein Gerät länger als 10 Minuten weg ist, und wenn es wiederkommt	When a machine is gone for longer than 10 minutes, and when it is back
+Wenn der Platz auf einem Gerät fast voll ist	When the room on a machine is nearly full
+Auch aufs Handy	On your phone, too
+Adresse	Address
+https://ntfy.sh/THEMA oder die Adresse eines Discord-Webhooks	https://ntfy.sh/TOPIC or the address of a Discord webhook
+Dienst	Service
+An der Adresse erkennen	Tell by the address
+Diese Adresse geht nicht	This address cannot be used
+Adresse speichern	Save the address
+eingerichtet	set up
+Nachrichten gehen an {}.	Messages go to {}.
+Geschickt wird erst, wenn der Schalter oben an ist.	Nothing is sent until the switch above is on.
+Die letzte Nachricht kam nicht an	The last message did not arrive
+Testnachricht schicken	Send a test message
+Adresse vergessen	Forget the address
+Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name der Aufgabe oder die Nummer des Auftrags, der Name des Geräts und wie es ausging – oder dass ein Gerät weg ist oder kaum noch Platz hat. Nie darin: Befehl, Ausgabe, Pfade, Umgebungsvariablen, die Adresse des Relays oder Schlüssel. Die Adresse ist geheim: Wer sie kennt, kann mitlesen oder selbst hineinschreiben.	A message leaves your machines. It holds only: the project, the task's name or the job's number, the machine's name and how it ended – or that a machine is gone or hardly has room left. Never in it: the command, its output, paths, environment variables, the relay's address or keys. The address is a secret: whoever knows it can read along or write there.
 Die anderen Geräte	The other machines
 Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss.	“Machines” shows the version of every machine. “Install update” there has it fetch the new version itself and start again – nobody has to walk over.
 Update einspielen	Install update
@@ -225,7 +342,7 @@ Update eingespielt	Update installed
 Build Balancer konnte sich nicht selbst neu starten: bitte schließen und wieder öffnen.	Build Balancer could not start itself again: please close it and open it again.
 Update fehlgeschlagen	The update failed
 Version {}	version {}
-{} holt die neue Version, sobald dort kein Auftrag läuft, und meldet sich danach wieder.	{} fetches the new version as soon as no job runs there, and reports back afterwards.
+{} holt die neue Version, sobald das dort keinen Auftrag unterbricht, und meldet sich danach wieder.	{} fetches the new version as soon as that cuts no job off there, and reports back afterwards.
 kann sich noch nicht selbst aktualisieren – dort einmal die Installationszeile ausführen	cannot update itself yet – run the install line there once more
 Platz für Projekte	Room for projects
 Datenordner	data folder
@@ -327,6 +444,21 @@ Erst ab Version 0.1.11: vorher dort das Update einspielen.	From version 0.1.11 o
 Den Bildschirm live ansehen. Maus und Tastatur hat, wer dort sitzt, für das Hauptgerät ausgeschaltet.	Watch the screen live. Whoever sits there switched the mouse and keyboard off for the main machine.
 Den Bildschirm live ansehen und mit Maus und Tastatur bedienen – in einem eigenen Fenster. Das Gerät vermerkt es in seinem Protokoll.	Watch the screen live and use it with the mouse and keyboard – in a window of its own. The machine notes it in its log.
 „{}“ darf diesen Bildschirm fernsteuern: Maus und Tastatur benutzen	“{}” may control this screen remotely: use the mouse and keyboard
+Terminal …	Terminal …
+Eine Kommandozeile auf dem Gerät in einem eigenen Fenster öffnen, mit den Rechten des Benutzers dort. Das Gerät vermerkt es in seinem Protokoll.	Open a command line on the machine in a window of its own, with the rights of the user there. The machine notes it in its log.
+Wer an diesem Gerät sitzt, hat kein Terminal für das Hauptgerät erlaubt (dort: „Dieses Gerät“ oder bb-worker config --terminal yes).	Whoever sits at this machine has not allowed the main machine a terminal (there: “This machine” or bb-worker config --terminal yes).
+„{}“ darf hier ein Terminal öffnen: Befehle ausführen, die alles dürfen, was du darfst	“{}” may open a terminal here: run commands that may do all you may
+Terminal: {}	Terminal: {}
+Terminal auf „{}“	Terminal on “{}”
+Verbunden mit „{}“	Connected to “{}”
+Beendet (Code {})	Ended (code {})
+Kopieren	Copy
+Den markierten Text kopieren (Strg+Umschalt+C).	Copy the marked text (Ctrl+Shift+C).
+Einfügen	Paste
+Den Text der Zwischenablage hier eingeben (Strg+Umschalt+V).	Type the clipboard's text here (Ctrl+Shift+V).
+Kein Terminal	No terminal
+Zu viele Terminals	Too many terminals
+Schließe erst eines der offenen Terminals.	Close one of the open terminals first.
 Fernsteuerung: {}	Remote control: {}
 Verbinde mit „{}“ …	Connecting to “{}” …
 Nicht verbunden	Not connected
@@ -366,6 +498,24 @@ Ein Gerät nimmt höchstens {} Zeichen auf einmal: bitte kürzen oder in Teilen 
 Nach dem Text die Eingabetaste drücken – so führt ein Terminal den Befehl aus.	Press Enter after the text – that is how a terminal runs the command.
 Senden	Send
 Strg+C	Ctrl+C
+Text einfügen	Paste text
+Den Text aus der Zwischenablage hier dort einfügen, wie mit Strg+V. In einem Terminal: Strg+Umschalt+V über dem Bild.	Paste the text in the clipboard here over there, as with Ctrl+V. In a terminal: Ctrl+Shift+V over the picture.
+Text holen	Get text
+Den Text, der dort in der Zwischenablage ist, in die Zwischenablage hier holen – zum Beispiel, was dort mit der Maus kopiert wurde.	Get the text in the clipboard over there into the clipboard here – what was copied there with the mouse, for example.
+Erst ab Version 0.1.16: vorher dort das Update einspielen.	From version 0.1.16 on: install the update there first.
+Zwischenablage	Clipboard
+Nicht eingefügt: Der Text hat {}, auf einmal gehen höchstens {}.	Not pasted: the text has {}, and {} at most go at once.
+Nicht eingefügt: In der Zwischenablage hier ist kein Text.	Not pasted: there is no text in the clipboard here.
+Nicht eingefügt: {}	Not pasted: {}
+Nicht geholt: {}	Not fetched: {}
+Nicht geholt: Die Zwischenablage hier ist gerade belegt.	Not fetched: the clipboard here is in use just now.
+Das Gerät hat nicht gesagt, was aus dem Text geworden ist.	The machine did not say what became of the text.
+dort ist kein Text in der Zwischenablage	there is no text in the clipboard over there
+{} – kein Text kopiert	{} – no text copied
+{} Zeichen geholt	{} characters fetched
+{} Zeichen eingefügt	{} characters pasted
+eingefügt, was dort zuletzt kopiert wurde	pasted what was copied there last
+Text vom anderen Bildschirm	Text from the other screen
 # "Dateien": the folder a device shares
 {} Dateien und Ordner	{} files and folders
 Erst ab Version 0.1.14: vorher dort das Update einspielen.	From version 0.1.14 on: install the update there first.
@@ -428,6 +578,13 @@ Nicht übertragen	Do not transfer
 alle Laufwerke	all drives
 Ordner: {}	Folder: {}
 Anderer Ordner …	Another folder …
+„{}“ darf sich im selben Netzwerk direkt verbinden: Dateien gehen dann nicht über das Relay	“{}” may connect directly in the same network: files do not go through the relay then
+Dafür wartet dieses Gerät an seinen privaten Adressen auf Port {} (TCP), nur auf „{}“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen.	For that this machine listens at its private addresses on port {} (TCP), for “{}” only. The system's firewall may ask about it once: allow it for private networks.
+direkt	direct
+über das Relay	through the relay
+Dateien gehen ohne Umweg hin und zurück ({})	files go straight there and back ({})
+erlaubt es direkt, antwortet aber nicht an {}: Lässt die Firewall dort Verbindungen zu?	allows it directly, but does not answer at {}: does the firewall there let connections in?
+im selben Netzwerk: direkt geht es, wenn du es dort unter „Dieses Gerät“ erlaubst	in the same network: it goes directly once you allow it there under “This machine”
 Dieser Ordner geht nicht	This folder cannot be used
 Wieder die Downloads	Back to the downloads
 Dateien unterwegs	Files on their way

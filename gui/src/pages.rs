@@ -8,24 +8,26 @@ use alloc::vec::Vec;
 use bb_core::proto::{self, WorkerStatus};
 use bb_core::util::{ago_text, dur_text, now, size_text};
 use bb_main::conf::{JobRec, MainConfig, PairedWorker, Project, Task};
-use bb_main::fleet::{self, Needs, WorkerView};
+use bb_main::direct::{Help, Way};
+use bb_main::fleet::{self, WorkerView};
 use bb_main::ops::{self, Pairing};
 use bb_worker::cleanup;
 use bb_worker::config::{self, Config, Store};
 use ui::*;
 
+use crate::each;
 use crate::id;
 use crate::state::{self, Gui, Page};
 use crate::tr::{t, tf};
 
-fn card_begin(ui: &mut Ui, title: &str) {
+pub fn card_begin(ui: &mut Ui, title: &str) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
     if !title.is_empty() {
         ui.heading(2, TS_BODY_STRONG, title);
     }
 }
 
-fn card_end(ui: &mut Ui) {
+pub fn card_end(ui: &mut Ui) {
     ui.box_end();
     ui.spacer(12);
 }
@@ -97,7 +99,7 @@ pub fn ago(time: i64) -> String {
     }
 }
 
-fn state_badge(state: &str) -> (u32, &'static str) {
+pub fn state_badge(state: &str) -> (u32, &'static str) {
     match state {
         proto::ST_DONE => (BADGE_OK, t("fertig")),
         proto::ST_FAILED => (BADGE_CRIT, t("fehlgeschlagen")),
@@ -106,6 +108,7 @@ fn state_badge(state: &str) -> (u32, &'static str) {
         proto::ST_CANCELLED => (BADGE_NEUTRAL, t("abgebrochen")),
         proto::ST_RUNNING => (BADGE_ACCENT, t("läuft")),
         proto::ST_SYNCING => (BADGE_INFO, t("Dateien kommen an")),
+        proto::ST_SETUP => (BADGE_INFO, t("wird eingerichtet")),
         proto::ST_COLLECTING => (BADGE_INFO, t("Ergebnisse gehen zurück")),
         proto::ST_QUEUED => (BADGE_NEUTRAL, t("wartet")),
         _ => (BADGE_NEUTRAL, t("abgeschickt")),
@@ -351,6 +354,7 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     if ui.switch(id::WORKER + 6, t("Beim Anmelden im Hintergrund starten (ohne Fenster)"), &mut auto) & EV_ACT != 0 {
         g.set_autostart(ui, auto != 0);
     }
+    ui.spacer(6);
     if unpaired {
         ui.infobar(
             id::WORKER + 4,
@@ -447,6 +451,10 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     if shots == 0 {
         ui.disabled_pop();
     }
+    // whether it may open a shell here ("Terminal", bb shell): off until somebody here wants it
+    let mut terminal = c.terminal as i32;
+    changed |= ui.switch(id::TERM_SWITCH, &tf("„{}“ darf hier ein Terminal öffnen: Befehle ausführen, die alles dürfen, was du darfst", &[&c.main_name]), &mut terminal) << 1;
+    c.terminal = terminal != 0;
     // whether it may bring files to a folder here and take them from it ("Dateien", bb files)
     let files0 = (c.files != "no") as i32;
     let mut files = files0;
@@ -487,6 +495,19 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
                 }
             }
         }
+    }
+    // whether it may connect to this machine where both are in one network (bb-worker config
+    // --direct): this one listens on a port then, so only its owner says so, here
+    let direct0 = c.direct as i32;
+    let mut direct = direct0;
+    changed |= ui.switch(id::DIRECT, &tf("„{}“ darf sich im selben Netzwerk direkt verbinden: Dateien gehen dann nicht über das Relay", &[&c.main_name]), &mut direct) << 1;
+    if direct != direct0 {
+        c.direct = direct != 0;
+    }
+    if direct != 0 {
+        let port = if c.direct_port != 0 { c.direct_port } else { bb_core::near::PORT as u32 };
+        ui.next_size(-1, 0);
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Dafür wartet dieses Gerät an seinen privaten Adressen auf Port {} (TCP), nur auf „{}“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen.", &[&format!("{}", port), &c.main_name]));
     }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
     let (mut jobs, mut keep) = (c.jobs.max(1) as i32, c.keep_days as i32);
@@ -746,6 +767,24 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
         worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v);
     }
     g.fleet = views;
+    g.rename_taken(ui);
+}
+
+/// which way files go to a machine and back, and what could be done about it
+fn way_text(ui: &mut Ui, v: &WorkerView, s: &WorkerStatus) {
+    if !v.online || !s.knows_direct() {
+        return;
+    }
+    let direct = !v.way.at.is_empty();
+    ui.badge(if direct { BADGE_OK } else { BADGE_NEUTRAL }, if direct { t("direkt") } else { t("über das Relay") });
+    let more = match &v.way.help {
+        _ if direct => tf("Dateien gehen ohne Umweg hin und zurück ({})", &[&v.way.at]),
+        Some(Help::Allow) => String::from(t("im selben Netzwerk: direkt geht es, wenn du es dort unter „Dieses Gerät“ erlaubst")),
+        Some(Help::Blocked(at)) => tf("erlaubt es direkt, antwortet aber nicht an {}: Lässt die Firewall dort Verbindungen zu?", &[at]),
+        None => return,
+    };
+    ui.next_size(-1, 0);
+    ui.text(TS_CAPTION | TX_SECONDARY | TX_ELLIPSIS, &more);
 }
 
 fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
@@ -762,7 +801,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
         (BADGE_NEUTRAL, tf("offline seit {}", &[&dur_text(v.idle_secs as u64 * 1000)]))
     };
     ui.status_dot(kind);
-    ui.text(TS_SUBTITLE, &v.paired.name);
+    crate::rename::name(g, ui, (base - id::FLEET_ROW) / 64, &v.paired);
     ui.badge(kind, &label);
     ui.spacer(-1);
     let model = v.status.as_ref().map(|s| s.cpu_model.as_str()).filter(|m| !m.is_empty()).unwrap_or("");
@@ -773,6 +812,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     if let Some(s) = v.status.as_ref().filter(|s| !s.version.is_empty()) {
         ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
         ui.text(TS_CAPTION | TX_SECONDARY, &tf("Version {}", &[&s.version]));
+        way_text(ui, v, s);
         if bb_update::newer(bb_core::VERSION, &s.version) && !bb_update::can_update_itself(&s.version) {
             // it would take the word and do nothing: only from 0.1.2 on a program knows it
             ui.text(TS_CAPTION | TX_SECONDARY, t("kann sich noch nicht selbst aktualisieren – dort einmal die Installationszeile ausführen"));
@@ -783,7 +823,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
                 let worker = v.paired.clone();
                 g.act(ui, move |ctx| {
                     ops::ask_update(ctx, &worker)?;
-                    Ok(tf("{} holt die neue Version, sobald dort kein Auftrag läuft, und meldet sich danach wieder.", &[&worker.name]))
+                    Ok(tf("{} holt die neue Version, sobald das dort keinen Auftrag unterbricht, und meldet sich danach wieder.", &[&worker.name]))
                 });
             }
         }
@@ -928,6 +968,16 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
             g.open_files(ui, &v.paired);
         }
         ui.tooltip(can.err().unwrap_or(t("Den Ordner öffnen, den das Gerät freigibt: Dateien hinschicken und holen. Auch auf diese Karte gezogene Dateien landen dort.")));
+    }
+    // a shell there in a window of its own
+    if told.is_some() {
+        let can = crate::term::takes(v);
+        ui.next_flags(ST_COMPACT | if can.is_ok() { 0 } else { ST_DISABLED });
+        ui.next_icon(IC_DEV_TOOLS);
+        if ui.button(id::TERM + (base - id::FLEET_ROW) / 64, t("Terminal …")) & EV_ACT != 0 && can.is_ok() {
+            g.open_terminal(ui, &v.paired);
+        }
+        ui.tooltip(can.err().unwrap_or(t("Eine Kommandozeile auf dem Gerät in einem eigenen Fenster öffnen, mit den Rechten des Benutzers dort. Das Gerät vermerkt es in seinem Protokoll.")));
     }
     if g.offer_waits(&v.paired.id) {
         busy_row(ui, base + 60, t("Wird übernommen …"));
@@ -1131,8 +1181,8 @@ pub fn jobs(g: &mut Gui, ui: &mut Ui) {
     for (i, r) in g.jobs.iter().enumerate().take(40) {
         let (kind, label) = state_badge(&r.state);
         let what = if r.label.is_empty() { r.command.clone() } else { format!("{} · {}", r.label, r.command) };
-        let aside = if proto::is_final(&r.state) { dur_text(r.duration_ms) } else { r.detail.chars().take(30).collect() };
-        let d = CardDesc { title: &what, text: &tf("{} · {} · {}", &[&r.worker, &r.project, &ago(r.created)]), one_line: true, badge: Some((kind, label)), aside: &aside, ..Default::default() };
+        let aside = if proto::is_final(&r.state) { dur_text(r.duration_ms) } else if r.urgent && r.waits() { String::from(t("vorgezogen")) } else if r.open() { String::new() } else { r.detail.chars().take(30).collect() };
+        let d = CardDesc { title: &what, text: &tf("{} · {} · {}", &[&job_place(r), &r.project, &ago(r.created)]), one_line: true, badge: Some((kind, label)), aside: &aside, ..Default::default() };
         ui.next_flags(ST_SUBTLE | if r.id == g.job_sel { ST_CHECKED } else { 0 });
         ui.next_size(-1, 0);
         if ui.action_card(id::JOB_ROW + i as u32, &r.id, &d) & EV_ACT != 0 {
@@ -1148,13 +1198,24 @@ pub fn jobs(g: &mut Gui, ui: &mut Ui) {
     job_detail(g, ui, &r);
 }
 
+/// where a job runs, or which devices it waits for
+fn job_place(r: &JobRec) -> String {
+    if r.open() {
+        tf("wartet auf das erste freie von: {}", &[&r.offered_names.join(", ")])
+    } else if r.worker.is_empty() {
+        String::from(t("kein Gerät"))
+    } else {
+        r.worker.clone()
+    }
+}
+
 fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
     card_begin(ui, &format!("{} · {}", r.id, r.command));
     let fin = proto::is_final(&r.state);
     if !r.error.is_empty() {
         ui.infobar(id::JOBS + 1, if r.state == proto::ST_KILLED { IB_WARNING } else { IB_ERROR }, state_badge(&r.state).1, &r.error);
     }
-    ui.key_value(t("Gerät"), &r.worker, 130);
+    ui.key_value(t("Gerät"), &job_place(r), 130);
     ui.key_value(t("Projekt"), &format!("{} ({})", r.project, r.slot), 130);
     if fin {
         ui.key_value(t("Ergebnis"), &tf("Exit-Code {} nach {}", &[&format!("{}", r.exit), &dur_text(r.duration_ms)]), 130);
@@ -1165,13 +1226,16 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
             let out = if r.artifacts.files == 0 {
                 String::from(t("keine Datei passte zu den Mustern"))
             } else if r.fetched_to.is_empty() {
-                tf("{} Dateien, {} liegen am Relay", &[&format!("{}", r.artifacts.files), &size_text(r.artifacts.bytes)])
+                let (n, bytes) = (format!("{}", r.artifacts.files), size_text(r.artifacts.bytes));
+                if r.near { tf("{} Dateien, {} liegen auf dem Gerät", &[&n, &bytes]) } else { tf("{} Dateien, {} liegen am Relay", &[&n, &bytes]) }
             } else {
                 tf("{} Dateien, {} in {}", &[&format!("{}", r.artifacts.files), &size_text(r.artifacts.bytes), &r.fetched_to])
             };
             ui.key_value(t("Ergebnisdateien"), &out, 130);
         }
-    } else if !r.detail.is_empty() {
+    } else if r.urgent && r.waits() {
+        ui.key_value(t("Stand"), t("vorgezogen: kommt vor allen wartenden Aufträgen, die nicht eilig sind"), 130);
+    } else if !r.detail.is_empty() && !r.open() {
         ui.key_value(t("Stand"), &r.detail, 130);
     }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
@@ -1184,6 +1248,18 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
                 bb_main::jobs::cancel(ctx, &rec)?;
                 Ok(tf("{} wird abgebrochen.", &[&rec.id]))
             });
+        }
+        // (one that waits; agents fill the queue, and a person should not have to wait behind them)
+        if r.waits() && !r.urgent {
+            let id2 = r.id.clone();
+            ui.next_flags(ST_SUBTLE);
+            if ui.button(id::JOB_URGENT, t("Vorziehen")) & EV_ACT != 0 {
+                g.act(ui, move |ctx| {
+                    let rec = ctx.find_job(&id2)?;
+                    bb_main::shared::hurry(ctx, &rec)?;
+                    Ok(tf("{} kommt jetzt vor allen wartenden Aufträgen, die nicht eilig sind.", &[&rec.id]))
+                });
+            }
         }
     } else {
         if !r.artifacts.is_empty() && r.fetched_to.is_empty() {
@@ -1201,9 +1277,7 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
         if ui.button(id::JOBS + 4, t("Aus der Liste nehmen")) & EV_ACT != 0 {
             g.job_sel.clear();
             g.act(ui, move |ctx| {
-                for ext in ["json", "log", "lock"] {
-                    plat::delete(&ctx.job_path(&id_s, ext));
-                }
+                ctx.forget_job(&id_s);
                 Ok(String::from(t("Der Auftrag ist aus der Liste.")))
             });
         }
@@ -1266,7 +1340,7 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     };
 
     // where it runs
-    let mut names: Vec<String> = alloc::vec![String::from(t("Automatisch"))];
+    let mut names: Vec<String> = alloc::vec![String::from(t("Automatisch")), String::from(t("Auf allen Systemen"))];
     names.extend(g.fleet.iter().map(|v| v.paired.name.clone()));
     let items: Vec<&str> = names.iter().map(String::as_str).collect();
     ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
@@ -1276,8 +1350,16 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     }
     ui.segmented(id::PROJECT + 10, &mut g.run_on, &items);
     ui.box_end();
+    if g.run_on == each::ALL {
+        ui.spacer(6);
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Je ein passendes Gerät von jedem System, alle zugleich. Was zurückkommt, liegt danach je System in einem Ordner unter {}.", &[bb_main::each::OUT_DIR]));
+    }
     ui.spacer(12);
-    let busy = g.run_task.is_some();
+    let busy = g.run_task.is_some() || g.each.busy();
+    let fresh = each::fresh(g);
+    if fresh {
+        each::card(g, ui);
+    }
 
     card_begin(ui, &tf("Aufgaben von „{}“", &[&p.name]));
     if p.tasks.is_empty() {
@@ -1285,7 +1367,10 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     }
     let mut start: Option<String> = None;
     for (i, task) in p.tasks.iter().enumerate() {
-        task_row(ui, id::TASK_ROW + i as u32 * 2, task, task_warning(task, &g.fleet), busy, &mut start);
+        task_row(ui, id::TASK_ROW + i as u32 * 2, task, task_warning(&p, task, &g.fleet), busy, &mut start);
+    }
+    if let Some(systems) = each::setup_systems(&p) {
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Was das Projekt braucht, richtet jedes Gerät einmal selbst ein, bevor dort der erste Auftrag läuft ([setup] in buildbalancer.ini, für {}).", &[&systems]));
     }
     if busy {
         busy_row(ui, id::PROJECT + 11, t("Dateien werden verglichen und geschickt …"));
@@ -1293,6 +1378,9 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     card_end(ui);
     if let Some(name) = start {
         g.run(ui, Some(name));
+    }
+    if !fresh {
+        each::card(g, ui);
     }
 
     card_begin(ui, t("Einen Befehl ausführen"));
@@ -1317,15 +1405,19 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
 /// What stands in a task's way before it is started: no machine can take it right now (None:
 /// one can, or the machines are not known yet).  The usual reason gets its own words -- a tool
 /// the task needs is on none of the machines.
-fn task_warning(task: &Task, fleet: &[WorkerView]) -> Option<String> {
-    let needs = Needs::parse(&task.needs).ok()?;
-    let named = |v: &&WorkerView| task.worker.is_empty() || task.worker == "auto" || v.paired.id == task.worker || v.paired.name.eq_ignore_ascii_case(&task.worker);
+fn task_warning(p: &Project, task: &Task, fleet: &[WorkerView]) -> Option<String> {
+    let needs = bb_main::each::needs(Some(p), &task.needs, !task.argv.is_empty() || !task.script.is_empty(), &task.systems).ok()?;
+    let named = |v: &&WorkerView| task.worker.is_empty() || task.worker == "auto" || v.paired.called(&task.worker);
     let asked: Vec<&WorkerView> = fleet.iter().filter(named).collect();
+    if let (true, Some(v)) = (asked.is_empty(), fleet.iter().find(|v| v.paired.before.iter().any(|b| bb_core::names::same(b, &task.worker)))) {
+        return Some(tf("„{}“ heißt jetzt „{}“ – in buildbalancer.ini so eintragen.", &[&task.worker, &v.paired.name]));
+    }
     if asked.is_empty() || asked.iter().any(|v| fleet::why_not(v, &needs, task.cpu, task.ram).is_none()) {
         return None;
     }
     let known: Vec<&WorkerStatus> = asked.iter().filter_map(|v| v.status.as_ref()).collect();
-    if let Some(tool) = needs.tools.iter().find(|tool| !known.is_empty() && !known.iter().any(|s| s.has_tool(tool))) {
+    if needs.setup.is_empty()
+        && let Some(tool) = needs.tools.iter().find(|tool| !known.is_empty() && !known.iter().any(|s| s.has_tool(tool))) {
         return Some(tf("Kein Gerät hat „{}“. Dort installieren – die Geräte finden es danach von selbst.", &[tool]));
     }
     Some(String::from(t("Gerade kann kein Gerät diese Aufgabe übernehmen – unter „Geräte“ steht, was fehlt.")))
@@ -1336,8 +1428,12 @@ fn task_row(ui: &mut Ui, base: u32, task: &Task, warning: Option<String>, busy: 
     ui.next_size(-1, 0);
     ui.box_begin(0, BOX_V, 2);
     ui.text(TS_BODY_STRONG, &task.name);
-    let cmd = if task.script.is_empty() { task.argv.join(" ") } else { task.script.clone() };
-    let mut line = cmd;
+    let text = |argv: &[String], script: &str| if script.is_empty() { argv.join(" ") } else { String::from(script) };
+    let mut line = text(&task.argv, &task.script);
+    for c in &task.systems {
+        // (what a system runs instead of it)
+        line += &format!("{}{}: {}", if line.is_empty() { "" } else { "   ·   " }, each::system_name(&c.os), text(&c.argv, &c.script));
+    }
     if !task.needs.is_empty() {
         line += &tf("   ·   braucht {}", &[&task.needs]);
     }
@@ -1378,7 +1474,7 @@ pub fn settings(g: &mut Gui, ui: &mut Ui) {
         busy_row(ui, id::SETTINGS + 1, t("Die neue Version wird geholt, geprüft und eingespielt …"));
         ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Build Balancer startet danach von selbst neu und verbindet sich wieder."));
     } else if g.upd_waiting {
-        busy_row(ui, id::SETTINGS + 1, t("Hier laufen gerade Aufträge. Das Update startet, sobald sie fertig sind."));
+        busy_row(ui, id::SETTINGS + 1, t("Das Update wartet, bis es hier nichts unterbricht: einen Auftrag, der gerade Dateien holt oder schickt, oder ein Terminal."));
     } else if g.upd_check.is_some() {
         busy_row(ui, id::SETTINGS + 1, t("Es wird nach einer neueren Version gesucht …"));
     } else if let Some(v) = &newer {
@@ -1432,6 +1528,8 @@ pub fn settings(g: &mut Gui, ui: &mut Ui) {
     card_end(ui);
 
     if g.is_main() {
+        crate::keep::card(g, ui);
+        crate::notify::card(g, ui);
         card_begin(ui, t("Die anderen Geräte"));
         ui.text(TS_BODY | TX_SECONDARY | TX_WRAP, t("Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss."));
         card_end(ui);
@@ -1513,6 +1611,7 @@ fn demo_status(name: &str, os: &str, cpu: (u32, u32, u32), ram_gib: (u64, u64), 
         // (the data folder only; a drive of its own is added where it has one)
         drives: alloc::vec![proto::DriveOffer { path: String::new(), lent: disk_gib.1 << 30, used: disk_gib.0 << 30, free: 182 << 30, total: 476 << 30, there: true }],
         shots: true,
+        terminal: os == "linux",
         files: String::from("/home/me/Downloads/Build Balancer"),
         ..WorkerStatus::default()
     };
@@ -1586,9 +1685,9 @@ pub fn demo(g: &mut Gui) {
     tower.drives.push(proto::DriveOffer { path: String::from("E:/"), lent: 100 << 30, used: 0, free: 812 << 30, total: 931 << 30, there: true });
     tower.offer.disk += 100 << 30;
     g.fleet = alloc::vec![
-        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me) },
-        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower) },
-        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None },
+        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me), way: Way { help: Some(Help::Allow), ..Way::default() } },
+        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower), way: Way { at: String::from("192.168.1.20:7701"), help: None } },
+        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None, way: Way::default() },
     ];
     g.fleet_loaded = true;
     let job = |id: &str, worker: &str, state: &str, label: &str, cmd: &str, age: i64, ms: u64, exit: i64| JobRec {
@@ -1604,13 +1703,25 @@ pub fn demo(g: &mut Gui) {
         exit,
         ..JobRec::default()
     };
+    // the tests on every system at once: Linux went well, Windows did not, and no Mac is there
+    let of_run = |mut r: JobRec, system: &str| {
+        (r.system, r.each, r.batch, r.project_id) = (String::from(system), String::from(bb_main::each::OS), String::from("b-demo000001"), String::from("p-kritzel0001"));
+        r.absent = alloc::vec![bb_main::conf::Absent { system: String::from("macos"), worker: String::new(), why: String::from("no machine for it: mac offline for 3h"), missing: true }];
+        r
+    };
+    g.each = each::Runs::with_tail("j-7wn4c8x2ks", "test canvas::undo_after_resize ... FAILED\n\nfailures:\n    canvas::undo_after_resize\n\ntest result: FAILED. 212 passed; 1 failed; 0 ignored");
     g.jobs = alloc::vec![
         job("j-k7m2x9pq4d", "laptop", proto::ST_RUNNING, "linux-release", "cargo build --release", 95, 0, -1),
         job("j-4tq8hw2mzc", "tower", proto::ST_DONE, "windows-release", "cargo build --release", 900, 221_000, 0),
         job("j-9dfx3k7vbn", "laptop", proto::ST_FAILED, "tests", "cargo test --workspace", 4200, 512_000, 101),
+        of_run(job("j-7wn4c8x2ks", "tower", proto::ST_FAILED, "tests", "cargo test --workspace", 7500, 187_000, 101), "windows"),
+        of_run(job("j-3fz9p6t5rb", "laptop", proto::ST_DONE, "tests", "cargo test --workspace", 7500, 96_000, 0), "linux"),
         job("j-2c5m8r6jpa", "tower", proto::ST_KILLED, "", "python tools/big_bake.py", 90_000, 61_000, 1),
     ];
-    g.jobs[3].error = String::from("memory limit: the jobs held 17.2 GiB of the 16.0 GiB this worker lends");
+    g.jobs[5].error = String::from("memory limit: the jobs held 17.2 GiB of the 16.0 GiB this worker lends");
+    // one nobody has yet: the first of two devices with room for it will run it
+    let names = alloc::vec![String::from("laptop"), String::from("tower")];
+    g.jobs.insert(0, JobRec { offered: names.clone(), offered_names: names, ..job("j-7hn3v5xq2t", "", proto::ST_QUEUED, "tests", "cargo test --workspace", 20, 0, -1) });
     g.job_sel = String::from("j-4tq8hw2mzc");
     g.job_log = String::from(DEMO_LOG);
     g.project_dir = String::from("C:/Projekte/kritzel");
@@ -1624,6 +1735,7 @@ pub fn demo(g: &mut Gui) {
             task("windows-release", "cargo build --release", "os=windows tool=cargo", "target/release/kritzel.exe"),
             task("tests", "cargo test --workspace", "cpu>=4", "")
         ],
+        setup: ["windows", "linux"].map(|os| (String::from(os), proto::Setup { script: String::from("sh tools/setup.sh"), ..Default::default() })).to_vec(),
         ..Project::default()
     });
     let _ = ago_text;

@@ -14,6 +14,7 @@
 // A drive that is not there (unplugged) is no place for the time being; what lies on it is
 // neither counted nor missed -- a project is a copy, and the next job brings it again.
 //   jobs/<id>/             a job's script, its output (out.log) and its record
+//   direct/                what goes straight between this machine and the main machine (store.rs)
 //   logs/worker.log
 //
 // worker.json holds this machine's secret key and its access token: only its owner can read it.
@@ -93,11 +94,21 @@ record! {
         /// its screen (the app's "Fernsteuern").  Only its owner here says so (bb-worker config
         /// --control no); pictures of the screen switched off end the live view as well.
         pub no_control: bool,
+        /// The main machine may open a terminal here (`bb shell`, the app's "Terminal"): a shell
+        /// as this machine's user, held to no folder and no limit.  Off by default, and only its
+        /// owner here switches it on (bb-worker config --terminal yes).
+        pub terminal: bool,
         /// The folder the main machine may bring files to and take them from (its "Dateien",
         /// `bb files`): "" the one made for it in the downloads (files.rs), "no" none, "all"
         /// every drive as far as this machine's user may, or a path.  Only its owner here says
         /// so (bb-worker config --files).
         pub files: String,
+        /// The main machine may connect to this one where both are in the same network
+        /// (direct.rs): this worker listens on its private addresses then, on the port named
+        /// here (0: the first free one from 7701 on).  Only its owner here says so (bb-worker
+        /// config --direct yes); off, it opens no port.
+        pub direct: bool,
+        pub direct_port: u32,
     }
 }
 
@@ -109,12 +120,43 @@ pub const TOOL_CACHE_NAME: &str = "tool caches (cargo, npm, pip ...)";
 record! {
     pub struct State {
         pub inbox_after: u64,
-        /// the newest job ids taken, so an order that arrives twice runs once
+        /// the newest ids of the main machine's orders (jobs, changes, names, terminals), so one
+        /// that arrives twice is done once
         pub seen: Vec<String>,
+        /// shared jobs another worker said it has, before they arrived here.  Apart from `seen`:
+        /// whatever a worker of the fleet says pushes none of the main machine's out of there
+        pub taken: Vec<String>,
         /// the worker id of the pairing this is about ("": written before 0.1.15).  A worker
         /// that still runs while the machine is paired anew may write its position once more,
         /// and in the new inbox that would hide the first orders.
         pub worker: String,
+    }
+}
+
+/// how many are kept of State::seen and State::taken
+const SEEN_MAX: usize = 2000;
+const TAKEN_MAX: usize = 500;
+
+fn note(list: &mut Vec<String>, max: usize, id: &str) -> bool {
+    if list.iter().any(|x| x == id) {
+        return false;
+    }
+    list.push(String::from(id));
+    let extra = list.len().saturating_sub(max);
+    list.drain(..extra);
+    true
+}
+
+impl State {
+    /// Whether an order of the main machine's comes for the first time: one read again after a
+    /// restart, or brought once more by the relay, is not done again.
+    pub fn first_time(&mut self, id: &str) -> bool {
+        note(&mut self.seen, SEEN_MAX, id)
+    }
+
+    /// another worker has this shared job, which is not here yet
+    pub fn took(&mut self, id: &str) {
+        note(&mut self.taken, TAKEN_MAX, id);
     }
 }
 
@@ -288,6 +330,9 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
     if let Some(v) = cli.value("--control") {
         c.no_control = !yes_no(v).ok_or("--control takes yes or no")?;
     }
+    if let Some(v) = cli.value("--terminal") {
+        c.terminal = yes_no(v).ok_or("--terminal takes yes or no")?;
+    }
     if let Some(v) = cli.value("--files") {
         c.files = match v.trim() {
             "yes" | "default" => String::new(),
@@ -296,6 +341,14 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
             // (as it was given: a space can be part of a name)
             path if !path.is_empty() => files_folder(v)?,
             _ => return Err(String::from("--files takes a folder, yes (the one in the downloads), all (every drive) or no")),
+        };
+    }
+    if let Some(v) = cli.value("--direct") {
+        (c.direct, c.direct_port) = match (yes_no(v), v.trim().parse::<u16>()) {
+            // (a port: "0" and "1" are a no and a yes)
+            (None, Ok(port)) if port >= 1024 => (true, port as u32),
+            (Some(on), _) => (on, 0),
+            _ => return Err(String::from("--direct takes yes, no, or the port to listen on (1024 to 65535)")),
         };
     }
     if let Some(v) = cli.value("--write-anywhere") {
@@ -321,10 +374,7 @@ pub fn apply_options(c: &mut Config, cli: &Cli, dir: &str) -> Result<bool, Strin
         c.tools = v.split([',', ' ']).map(|s| String::from(s.trim())).filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).collect();
     }
     if let Some(v) = cli.value("--name") {
-        if v.trim().is_empty() || v.len() > 60 {
-            return Err(String::from("--name takes 1 to 60 characters"));
-        }
-        c.name = String::from(v.trim());
+        c.name = bb_core::names::check(v).map_err(|e| format!("--name: {}", e))?;
     }
     Ok(*c != before)
 }
@@ -381,7 +431,7 @@ pub fn offer_text(c: &Config) -> String {
     let lends = if c.auto { "by itself what other programs leave free, at low priority (--auto no: what is set)" } else { "what is set (--auto yes: by itself what the machine has free, without getting in its user's way)" };
     let set = |text: String| if c.auto { format!("{}   (not used while it lends by itself)", text) } else { text };
     format!(
-        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  files        {}\n  set by       {}\n",
+        "  lends        {}\n  processors   {}\n  memory       {}\n  disk         {}\n  jobs at once {}\n  priority     {}\n  tidy up      {}\n  tags         {}\n  left running {}\n  writes       {}\n  screenshots  {}\n  control      {}\n  terminal     {}\n  files        {}\n  direct       {}\n  set by       {}\n",
         lends,
         set(format!("{} of {}", c.cpu, plat::cpu_count())),
         set(format!("{} of {}", bb_core::util::size_text(c.ram), bb_core::util::size_text(plat::mem_total()))),
@@ -402,11 +452,16 @@ pub fn offer_text(c: &Config) -> String {
             (false, true) => "no: the main machine may watch this screen live, but not use its mouse and keyboard (--control yes allows it)",
             (false, false) => "the main machine may use this screen's mouse and keyboard in its live view (bb input; --control no)",
         },
+        if c.terminal { "the main machine may open a terminal here: a shell that may do all this worker's user may (bb shell; --terminal no)" } else { "no: the main machine gets no terminal here (--terminal yes allows it)" },
         match c.files.as_str() {
             "" => String::from("the main machine may bring files to \"Build Balancer\" in the downloads here, and take them from there (--files no|all|FOLDER)"),
             "no" => String::from("no: the main machine brings no files here and takes none (--files yes allows it)"),
             "all" => String::from("the main machine may bring and take files anywhere this user may (--files yes: only in the downloads)"),
             path => format!("the main machine may bring files to {} and take them from there (--files no|yes|all)", path),
+        },
+        match (c.direct, c.direct_port) {
+            (false, _) => String::from("no: this worker opens no port, everything goes through the relay (--direct yes: files straight from the main machine when both are in one network)"),
+            (true, port) => format!("the main machine may connect to this one in the same network, on {}: files do not go through the relay then (--direct no)", if port == 0 { format!("port {}/tcp or the next free one", bb_core::near::PORT) } else { format!("port {}/tcp", port) }),
         },
         if c.offer_locked { "this machine only (--main-may-set yes lets the main machine, too)" } else { "this machine and the main machine (bb limits there; --main-may-set no stops it)" }
     )

@@ -3,9 +3,13 @@
 //   j        JSON: the records' mapping (agent_core::jmap), text / parse with the limits used here
 //   util     sizes ("8G"), durations ("30m"), ids, relative paths, the command line
 //   crypt    device keys, pair keys, sealed messages, the pairing code, encrypted blobs
+//   names    what a machine of the fleet may be called, and whose name for it counts
 //   proto    the records that travel: pairing, device lists, a worker's status, jobs, events
+//   shell    the main machine's terminal on a worker: its orders and what comes back
 //   client   the relay's HTTP interface from a program's side (TLS pinned to the relay's
 //            certificate, bearer token, long polls, blob packs)
+//   taken    who has a job that was offered to several workers
+//   near     what goes straight between two machines of one network instead
 //
 // The relay never sees a key: everything it stores and passes on is sealed between the
 // machines that paired (docs/ARCHITECTURE.md).
@@ -17,7 +21,11 @@ extern crate alloc;
 pub mod client;
 pub mod crypt;
 pub mod j;
+pub mod names;
+pub mod near;
 pub mod proto;
+pub mod taken;
+pub mod shell;
 pub mod util;
 
 pub use j::{Field, Json, Value};

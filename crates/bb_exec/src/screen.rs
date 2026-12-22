@@ -35,6 +35,11 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Take a picture of the screen and write it to `path` (PNG) -> its width and height.
 pub fn capture(path: &str) -> Result<(u32, u32), String> {
     plat::delete(path);
+    #[cfg(bb_fake_desk)]
+    if let Some(d) = crate::fake::dir() {
+        let g = crate::fake::screen(&d).grab;
+        return if bb_core::util::put_file(path, &png(g.width, g.height, &g.px)) { Ok((g.width, g.height)) } else { Err(format!("{} cannot be written", path)) };
+    }
     #[cfg(target_os = "linux")]
     {
         // (a session of a live view stays; one made for this picture only goes again)
@@ -249,6 +254,10 @@ pub struct Shown {
 
 /// The live view's picture: of all screens (`screen` 0), or of the n-th of them.
 pub fn grab_screen(scratch: &str, screen: u32) -> Result<Shown, String> {
+    #[cfg(bb_fake_desk)]
+    if let Some(d) = crate::fake::dir() {
+        return Ok(crate::fake::screen(&d));
+    }
     #[cfg(target_os = "macos")]
     {
         let displays = crate::sys::displays();

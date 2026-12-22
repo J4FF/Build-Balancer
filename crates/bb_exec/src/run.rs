@@ -40,7 +40,7 @@ pub struct Spec {
 
 /// starting a child changes this process's processors for a moment, and the child is told
 /// apart from the others by being new: one start at a time
-static SPAWN: Mutex<()> = Mutex::new(());
+pub(crate) static SPAWN: Mutex<()> = Mutex::new(());
 
 /// A process and everything it started, as far as they were seen alive: what a job's
 /// processes are, measured from anywhere (the worker measures a job a host started).

@@ -9,9 +9,11 @@
 //   WorkerStatus    what a worker offers and does right now, to the main machine
 //   JobSpec         a job, main machine -> worker (the worker's inbox channel)
 //   OfferChange     what a worker is to lend from now on, main machine -> worker (its inbox)
+//   ORDER_NAME      what the main machine calls a worker from now on (its inbox)
 //   Shot            a picture of a worker's screen, asked for by the main machine (its status)
 //   Input           the mouse and keyboard on a worker's screen, main machine -> worker
 //   LiveFrame       the live view of a worker's screen, worker -> main machine
+//   ClipReply       what became of a text pasted or copied in it, worker -> main machine
 //   FilesReply      the folder a worker shares: what is in it, files brought and taken
 //   Event           what happens to a job, worker -> main machine (the job's channel)
 //
@@ -129,6 +131,10 @@ record! {
         pub ram: u64,
         pub started: i64,
         pub command: String,
+        /// it waits at so many workers, and the first with room for it runs it (0: here only)
+        pub shared: u32,
+        /// it goes before the jobs that are not
+        pub urgent: bool,
     }
 }
 
@@ -289,15 +295,26 @@ record! {
         /// the main machine may use its mouse and keyboard in the live view (ORDER_LIVE; false:
         /// its owner switched that off, or a worker before 0.1.11)
         pub control: bool,
+        /// the main machine may open a terminal there (ORDER_SHELL; false: its owner did not
+        /// switch that on, or a worker before 0.1.16)
+        pub terminal: bool,
         /// the folder it shares with the main machine (ORDER_FILES): its path, "all" (every
         /// drive), or "" (none: its owner switched it off, or a worker before 0.1.14)
         pub files: String,
+        /// Its addresses in private networks (near.rs) -- and, where its owner lets the main
+        /// machine connect to it there, the port its own server listens on at them and the
+        /// SHA-256 of that server's certificate (0 and "": it listens nowhere).
+        pub lan: Vec<String>,
+        pub direct_port: u32,
+        pub direct_fp: String,
         /// how each limit is held: "affinity", "job-object", "watchdog", "quota", "none"
         pub enforce_cpu: String,
         pub enforce_ram: String,
         pub enforce_disk: String,
         pub running: Vec<JobBrief>,
+        /// the jobs that wait, STATUS_QUEUED of them at the most, and how many more there are
         pub queued: Vec<JobBrief>,
+        pub queued_more: u32,
         pub workspaces: Vec<Workspace>,
         pub tools: Vec<Tool>,
         pub tags: Vec<String>,
@@ -351,6 +368,54 @@ impl WorkerStatus {
     /// whether it shares a folder with the main machine (ORDER_FILES): a worker from 0.1.14 on
     pub fn knows_files(&self) -> bool {
         self.since(0, 1, 14)
+    }
+
+    /// whether it can be told what the main machine calls it (ORDER_NAME): a worker from
+    /// 0.1.16 on
+    pub fn knows_name(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
+    /// whether it knows jobs shared with other workers, urgent ones, and the projects' turns: a
+    /// worker from 0.1.16 on
+    pub fn knows_shared(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
+    /// how many jobs wait there (its status names the first of them only)
+    pub fn waiting(&self) -> usize {
+        self.queued.len() + self.queued_more as usize
+    }
+
+    /// The jobs it has to do, in thousandths: a job that waits at three workers is a third of
+    /// one at each.
+    pub fn work(&self) -> u64 {
+        let queued: u64 = self.queued.iter().map(|q| 1000 / q.shared.max(1) as u64).sum();
+        // (those it does not name: like the ones it does)
+        let more = if self.queued.is_empty() { 0 } else { self.queued_more as u64 * queued / self.queued.len() as u64 };
+        self.running.len() as u64 * 1000 + queued + more
+    }
+
+    /// whether it can give the main machine a terminal (ORDER_SHELL): a worker from 0.1.16 on
+    pub fn knows_terminal(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
+    /// whether text is pasted and copied in its live view (Input "paste", "copy"): a worker
+    /// from 0.1.16 on
+    pub fn knows_clip(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
+    /// whether it sets a project up before its first job (JobSpec::setup): a worker from 0.1.16 on
+    pub fn knows_setup(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
+    /// whether the main machine can connect to it in the same network where its owner allows
+    /// that (near.rs), and it knows ORDER_BLOBS: a worker from 0.1.16 on
+    pub fn knows_direct(&self) -> bool {
+        self.since(0, 1, 16)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -452,7 +517,8 @@ record! {
     /// place is a pixel of the picture the main machine got (LiveFrame), `w` x `h` its size
     /// (0: the screen's own pixels, as in a full picture); the worker maps it onto its screen.
     pub struct Input {
-        /// "move", "down", "up", "click" (down and up), "wheel", "key", "text"
+        /// "move", "down", "up", "click" (down and up), "wheel", "key", "text" -- and "paste",
+        /// "copy" (ClipReply; to a worker that knows them only: WorkerStatus::knows_clip)
         pub kind: String,
         pub x: i32,
         pub y: i32,
@@ -469,8 +535,14 @@ record! {
         pub key: String,
         /// "ctrl", "shift", "alt", "super" (the Windows key, Command on a Mac)
         pub mods: Vec<String>,
-        /// "text": what to type
+        /// "text": what to type; "paste": what to paste
         pub text: String,
+        /// "paste", "copy": counted by the main machine, named again in the ClipReply
+        pub id: u64,
+        /// "paste": the text may be this old (ms: so long nobody can have copied anything at the
+        /// main machine).  What was copied on the worker's screen since is newer and is pasted
+        /// instead.  0: the text in any case
+        pub age: u64,
         /// the screen whose picture the place is in (LiveFrame::screen; 0: all of them, as a
         /// main machine before 0.1.13 has it): the worker maps it with that picture
         pub screen: u32,
@@ -495,6 +567,57 @@ pub fn key_known(key: &str) -> bool {
 pub const MODS: &[&str] = &["ctrl", "shift", "alt", "super"];
 /// the most characters one Input may type
 pub const INPUT_TEXT_MAX: usize = 4096;
+
+record! {
+    /// What became of a text that was to go from one clipboard into the other (Input "paste",
+    /// "copy"), as a message of its own among those of the live view (clip_message).  Nothing
+    /// tells of a clipboard that was not asked for this way.
+    ///   "paste"  `text` goes into the worker's clipboard, then the keys (`key`, `mods`; none:
+    ///            those its system pastes with) are pressed -- they are not when it could not
+    ///   "copy"   the keys are pressed, and what they put into the worker's clipboard comes
+    ///            back; without keys what is in it now
+    pub struct ClipReply {
+        pub session: String,
+        /// Input::id and Input::kind of what it answers
+        pub id: u64,
+        pub kind: String,
+        /// how many characters went over
+        pub chars: u64,
+        /// "copy": the text, its lines ended by \n
+        pub text: String,
+        /// "paste": the worker's clipboard had something newer (Input::age), which was pasted
+        pub kept: bool,
+        /// "copy": the keys copied nothing (or there is nothing in the clipboard), or nothing
+        /// that is text; "paste": there was no text to paste
+        pub nothing: bool,
+        /// why it was not done ("": it was)
+        pub error: String,
+    }
+}
+
+/// the most text that goes from one clipboard to the other at once (bytes of UTF-8)
+pub const CLIP_MAX: usize = 256 << 10;
+
+/// Whether `text` is small enough to go over: CLIP_MAX, and room in a message for what JSON
+/// makes of it (a control character is six there; the relay takes 1 MiB).
+pub fn clip_fits(text: &str) -> bool {
+    text.len() <= CLIP_MAX && text.bytes().map(|b| if b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t') { 6 } else { 2 }).sum::<usize>() <= 3 * CLIP_MAX
+}
+
+/// what a ClipReply's message begins with (a LiveFrame's begins with "{")
+const CLIP_MARK: u8 = b'c';
+
+pub fn clip_message(r: &ClipReply) -> Vec<u8> {
+    let mut m = alloc::vec![CLIP_MARK];
+    m.extend_from_slice(j::text(&r.to_json()).as_bytes());
+    m
+}
+
+/// a message of the live view (opened) as a ClipReply (None: it is a frame, or damaged)
+pub fn clip_message_read(m: &[u8]) -> Option<ClipReply> {
+    let (&CLIP_MARK, text) = m.split_first()? else { return None };
+    j::parse(text).and_then(|v| ClipReply::from_json(&v))
+}
 
 record! {
     /// One of a worker's screens (monitors) in the live view: where it lies in the picture of
@@ -648,8 +771,9 @@ record! {
         pub count: u64,
         pub what: String,
         /// "get": the files as a tree at the relay, and how many links and odd names are not
-        /// among them
+        /// among them; `near`: they lie at the worker (as Done::near)
         pub tree: TreeRef,
+        pub near: bool,
         pub skipped: u64,
         /// how far it is (bytes)
         pub moved: u64,
@@ -727,13 +851,58 @@ record! {
         /// the worker neither holds, watches nor ends the program.  Only where the worker's
         /// owner allows it (WorkerStatus::leave_running).  Always light.
         pub leave_running: bool,
+        /// What the project needs on the worker's system, set up there before its first job
+        /// (the worker's setup.rs).  A worker before 0.1.16 does not know it and runs the job.
+        pub setup: Setup,
         /// files to send back: glob patterns inside the workspace
         pub outputs: Vec<String>,
+        /// The main machine reaches the worker directly (near.rs): the outputs may stay there
+        /// until it fetched them (Done::near).  A worker before 0.1.16 passes it over.
+        pub near: bool,
         pub created: i64,
         /// a name for people (a task's name)
         pub label: String,
+        /// it goes before every waiting job that is not urgent (ORDER_URGENT; it stops none)
+        pub urgent: bool,
+        /// A shared job (ORDER_SHARED): the ids of the workers it was offered to.  The first
+        /// that has room for it takes it (taken.rs) and runs it.  Empty: this worker's alone.
+        pub shared: Vec<String>,
+        /// How long this worker leaves a shared job to the others once it has room for it (ms):
+        /// always, and where it does not hold the project's files yet, but another one does.
+        pub head: u64,
+        pub head_cold: u64,
+        /// (the worker's own note: the order in which its jobs came)
+        pub arrived: u64,
     }
 }
+
+/// The waiting jobs a status names.  The relay takes a status of 256 KiB at the most, and with
+/// hundreds of jobs that wait at every worker a list of all of them would be more than that.
+pub const STATUS_QUEUED: usize = 200;
+/// A shared job nobody had room for in so many days ends with an error instead of waiting on:
+/// a worker that finds one that old in its inbox (it was switched off) does not start it.
+pub const SHARED_DAYS: i64 = 7;
+/// the project id of commands that run outside a project: they share a folder, but none of them
+/// counts on what another one left there
+pub const ADHOC: &str = "p-adhoc";
+record! {
+    /// A project's [setup] for one system: a script that brings what its jobs need there --
+    /// into the worker's folders, as everything a job writes.
+    pub struct Setup {
+        /// as JobSpec::shell and JobSpec::script ("" as the script: there is nothing to set up)
+        pub shell: String,
+        pub script: String,
+        /// a quick script in the same shell that ends with 0 when all of it is there already
+        pub check: String,
+        /// seconds until the script is stopped (0: SETUP_SECS)
+        pub timeout: u64,
+    }
+}
+
+/// how long a project's setup may take when it names no limit, and its check at most (seconds;
+/// jobs run below the normal priority: on a machine in full use even a quick one can take long)
+pub const SETUP_SECS: u64 = 1800;
+pub const SETUP_CHECK_SECS: u64 = 300;
 
 /// light jobs that run at once on a worker, beside the others
 pub const LIGHT_AT_ONCE: usize = 2;
@@ -772,12 +941,24 @@ pub fn order(kind: &str, fields: Value) -> Value {
 }
 
 pub const ORDER_START: &str = "job.start";
+/// A job for the first of several workers that has room for it: {"job": JobSpec with `shared`}.
+/// Known from 0.1.16 on; a worker before drops it, so it can never run one nobody gave it.
+pub const ORDER_SHARED: &str = "job.shared";
+/// Another worker has a shared job: {"id", "by": its device id}.  From worker to worker, sealed
+/// with taken::seal.
+pub const ORDER_TAKEN: &str = "job.taken";
+/// A job that waits goes before those that are not urgent: {"id"}.  Known from 0.1.16 on.
+pub const ORDER_URGENT: &str = "job.urgent";
 pub const ORDER_CANCEL: &str = "job.cancel";
 pub const ORDER_WS_REMOVE: &str = "ws.remove";
-/// bring the worker's programs up to the newest release and start again (when nothing runs)
+/// bring the worker's programs up to the newest release and start again (when that cuts no job off)
 pub const ORDER_UPDATE: &str = "update";
 /// lend something else: {"change": OfferChange} (where the worker's owner lets the main machine)
 pub const ORDER_OFFER: &str = "offer.set";
+/// The main machine calls this worker by another name now: {"id": names the order, "name"}.
+/// The worker takes it as its own (Config::name), unless its owner keeps its settings to
+/// itself (WorkerStatus::offer_locked).  Known from 0.1.16 on.
+pub const ORDER_NAME: &str = "name.set";
 /// Someone looks at the worker's load: measure and report every two seconds for the next
 /// WATCH_SECS (asked again while the look lasts), instead of every ten.
 pub const ORDER_WATCH: &str = "watch";
@@ -805,16 +986,27 @@ pub const ORDER_LIVE: &str = "screen.live";
 ///   "put"    "tree", "replace" write the tree's files there; one that is there already stops
 ///                              all of it unless "replace" is true
 ///   "get"    "names", "most"   the files and folders of these names in it, as a tree of so many
-///                              bytes at the most (0: any)
+///                              bytes at the most (0: any); "near": true -- it may stay at the
+///                              worker (FilesReply::near), the main machine reaches it directly
 ///   "mkdir"  "names"           make the folders
 ///   "stop"                     the order `id` is given up
 /// Known from 0.1.14 on.
 pub const ORDER_FILES: &str = "files";
+/// The main machine's terminal on the worker, where its owner switched that on
+/// (WorkerStatus::terminal): a shell::ShellOrder.  Known from 0.1.16 on.
+pub const ORDER_SHELL: &str = "shell";
+/// What lies at the worker for the main machine to fetch directly (Done::near): {"op", "tree":
+/// TreeRef, "job": whose outputs they are ("": none's)} and
+///   "push"    bring it to the relay: the direct way is gone
+///   "taken"   it arrived, nobody needs it here any more
+/// Known from 0.1.16 on.
+pub const ORDER_BLOBS: &str = "blobs";
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet
 pub const ST_QUEUED: &str = "queued"; // the worker has it and waits for room
 pub const ST_SYNCING: &str = "syncing"; // the worker fetches the project's files
+pub const ST_SETUP: &str = "setup"; // the worker sets the project up, before its first job there
 pub const ST_RUNNING: &str = "running";
 pub const ST_COLLECTING: &str = "collecting"; // the worker uploads the outputs
 /// the ends
@@ -829,6 +1021,9 @@ pub fn is_final(state: &str) -> bool {
     matches!(state, ST_DONE | ST_FAILED | ST_CANCELLED | ST_KILLED | ST_ERROR)
 }
 
+/// every state a job can have (bb jobs --state takes them)
+pub const STATES: &[&str] = &[ST_SUBMITTED, ST_QUEUED, ST_SYNCING, ST_SETUP, ST_RUNNING, ST_COLLECTING, ST_DONE, ST_FAILED, ST_CANCELLED, ST_KILLED, ST_ERROR];
+
 record! {
     /// how a job ended
     pub struct Done {
@@ -842,6 +1037,10 @@ record! {
         pub peak_ram: u64,
         /// the outputs it sent back
         pub artifacts: TreeRef,
+        /// ... which lie at the worker, not (all of them) at the relay: the main machine fetches
+        /// them there, or has them brought to the relay (ORDER_BLOBS).  Nobody does either for a
+        /// while: the worker brings them there by itself.
+        pub near: bool,
         /// what the sync before it had to fetch
         pub sync_files: u64,
         pub sync_bytes: u64,

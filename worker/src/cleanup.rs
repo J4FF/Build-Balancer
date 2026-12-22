@@ -100,7 +100,9 @@ pub fn remove_in(root: &str, project_id: &str, slot: &str) -> Result<u64, String
 /// remove a project's files where no worker runs on the data folder (Err when one does)
 pub fn remove_idle(dir: &str, project_id: &str, slot: &str) -> Result<u64, String> {
     let _lock = plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).ok_or("a worker runs on this data folder (bb-worker or its service): it has to remove the project -- bb-worker clean asks it to")?;
-    remove_project(dir, project_id, slot)
+    let r = remove_project(dir, project_id, slot);
+    crate::direct::clear_idle(dir);
+    r
 }
 
 /// Remove a project's files (`slot` "": every slot).  The caller makes sure no job runs in it.
@@ -125,12 +127,13 @@ pub fn remove_project(dir: &str, project_id: &str, slot: &str) -> Result<u64, St
             plat::delete(&below(&root, &format!("ws/{}", project_id)));
         }
     }
-    // the folders of its jobs that ended: scripts, logs, records
+    // the folders of its jobs that ended: scripts, logs, records (one whose outputs are still to
+    // go to the main machine stays, and goes with its week: job::prune)
     let jobs = plat::fs::join(dir, "jobs");
     for e in plat::fs::read_dir(&jobs).unwrap_or_default() {
         let jd = plat::fs::join(&jobs, &e.name);
         let Some(spec) = j::load::<JobSpec>(&plat::fs::join(&jd, "spec.json")) else { continue };
-        if spec.project_id == project_id && (slot.is_empty() || spec.slot == slot) && plat::file_exists(&plat::fs::join(&jd, "done.json")) == 1 {
+        if spec.project_id == project_id && (slot.is_empty() || spec.slot == slot) && plat::file_exists(&plat::fs::join(&jd, "done.json")) == 1 && !crate::direct::lies_here(&jd) {
             remove_tree(&jd);
         }
     }
@@ -269,7 +272,7 @@ pub fn purge(dir: &str) -> Result<(), String> {
             }
         }
     }
-    for part in ["ws", "jobs", "requests", "logs", "shots"] {
+    for part in ["ws", "jobs", "requests", "logs", "shots", "direct"] {
         let p = plat::fs::join(dir, part);
         if !remove_tree(&p) {
             left.push(p);

@@ -16,6 +16,7 @@ use bb_main::conf::{Ctx, JobRec, MainConfig, PairedWorker, Project};
 use bb_main::fleet::WorkerView;
 use bb_main::jobs::Request;
 use bb_main::ops::{self, Pairing};
+use bb_main::records;
 use bb_worker::cleanup;
 use bb_worker::config::{self, Config};
 use bb_worker::{Engine, Worker};
@@ -245,6 +246,8 @@ pub struct Gui {
     pub act_task: Outcome<String>,
     pub ask_unpair: Shared<i32>,
     pub unpair_name: String,
+    /// another name for a device, being typed in its card (rename.rs)
+    pub rename: Option<crate::rename::Edit>,
     /// what another machine lends, being changed in its card
     pub offer_edit: Option<OfferEdit>,
     offer_task: Outcome<OfferSent>,
@@ -274,11 +277,18 @@ pub struct Gui {
     /// views that were opening when the window went to another machine
     pub remote_displaced: Vec<Task<Result<bb_main::live::Live, String>>>,
 
+    /// "Terminal": the shells on devices, each in its window (term.rs)
+    pub terms: Vec<crate::term::Terminal>,
+
     /// "Dateien": the folder of a device in its window, and what is on its way (files.rs)
     pub files: crate::files::State,
     /// "Dieses Gerät": another folder for the main machine's files is chosen
     pub share_pick: Shared<i32>,
+    /// what is told, and the process in the background that does (notify.rs)
+    pub notify: crate::notify::State,
 
+    /// how long finished jobs are kept (keep.rs)
+    pub keep: crate::keep::State,
     pub jobs: Vec<JobRec>,
     jobs_task: Outcome<(Vec<JobRec>, String)>,
     pub job_sel: String,
@@ -290,9 +300,10 @@ pub struct Gui {
     pub fd_open: Shared<i32>,
     pub f_cmd: String,
     pub f_out: String,
-    /// 0 = the least busy worker that fits, 1.. = fleet[i - 1]
+    /// 0 = the least busy worker that fits, 1 = one of every system, 2.. = fleet[i - 2]
     pub run_on: i32,
     pub run_task: Outcome<JobRec>,
+    pub each: crate::each::Runs,
 }
 
 impl Gui {
@@ -354,6 +365,7 @@ impl Gui {
             act_task: None,
             ask_unpair: Shared::new(0),
             unpair_name: String::new(),
+            rename: None,
             offer_edit: None,
             offer_task: None,
             offer_sent: Vec::new(),
@@ -374,8 +386,11 @@ impl Gui {
             remote_send: None,
             remote_stops: Vec::new(),
             remote_displaced: Vec::new(),
+            terms: Vec::new(),
             files: Default::default(),
             share_pick: Shared::new(0),
+            keep: Default::default(),
+            notify: Default::default(),
             jobs: Vec::new(),
             jobs_task: None,
             job_sel: String::new(),
@@ -388,6 +403,7 @@ impl Gui {
             f_out: String::new(),
             run_on: 0,
             run_task: None,
+            each: Default::default(),
         }
     }
 
@@ -406,8 +422,13 @@ impl Gui {
         };
         let prefs = base::Ini::load(&plat::fs::join(&self.main_dir, "app.ini"));
         if self.wcfg.is_some() {
-            // (as the owner left it: a switch that was turned off stays off)
-            self.set_lending(prefs.get("worker", "lend") != Some("0"));
+            // (as the owner left it: a switch that was turned off stays off, and a pause of the
+            // symbol's menu stays one -- the menu offers to go on)
+            let lend = prefs.get("worker", "lend") != Some("0");
+            self.set_lending(lend);
+            if !lend && prefs.get("worker", "paused") == Some("1") {
+                self.save_pref("worker", "paused", "1");
+            }
             self.ensure_autostart(ui);
         }
         if let Some(d) = prefs.get("project", "dir").filter(|d| plat::file_exists(d) == 2) {
@@ -420,6 +441,7 @@ impl Gui {
             self.check_updates(ui);
         }
         self.refresh(ui);
+        self.notify_start(ui);
     }
 
     // ---------------------------------------------------------------- a newer version
@@ -506,6 +528,9 @@ impl Gui {
     pub fn go(&mut self, page: Page) {
         self.page = page;
         self.ticks = 0;
+        if page == Page::Settings && !self.demo {
+            self.keep.read(&self.main_dir);
+        }
     }
 
     /// what the page says where this machine has no role yet
@@ -521,7 +546,7 @@ impl Gui {
 
     /// Start this program without a window, lending on this machine's data folder
     /// (main.rs, --background) -> whether it started.  (It takes the data folder a moment later.)
-    fn launch_background(&mut self) -> bool {
+    pub fn launch_background(&mut self) -> bool {
         let Some(exe) = plat::current_exe() else { return false };
         let args = self.background_args();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -539,6 +564,10 @@ impl Gui {
             if let Some(v) = value {
                 args.extend([String::from(name), v.clone()]);
             }
+        }
+        // (a script shows nothing real: neither does what it starts)
+        if self.notify.dry {
+            args.push(String::from("--tray-dry-run"));
         }
         args
     }
@@ -573,7 +602,7 @@ impl Gui {
         }
     }
 
-    fn save_pref(&self, section: &str, key: &str, value: &str) {
+    pub fn save_pref(&self, section: &str, key: &str, value: &str) {
         if self.demo {
             return;
         }
@@ -605,16 +634,17 @@ impl Gui {
         }
     }
 
-    /// A machine that lends starts lending at login, unless its owner switched that off: the
-    /// entry is made once, and again where it points to a program that moved.
-    fn ensure_autostart(&mut self, ui: &mut Ui) {
+    /// A machine that lends starts lending at login, unless its owner switched that off, and
+    /// one that goes on in the background to tell what happens does that: the entry is made
+    /// once, and again where it points to a program that moved.
+    pub fn ensure_autostart(&mut self, ui: &mut Ui) {
         // (the demo shows what a machine that lends has; other folders than the machine's own
         // never start at login)
         if self.demo || self.arg_config.is_some() || self.arg_data.is_some() {
             self.autostart = self.demo as i32;
             return;
         }
-        if self.wcfg.is_none() {
+        if self.wcfg.is_none() && !self.keeps_running() {
             self.autostart = plat::autostart::autostart_get() as i32;
             return;
         }
@@ -640,6 +670,8 @@ impl Gui {
         }
         // (remembered: a worker that starts in the background at login asks for it)
         self.save_pref("worker", "lend", if on { "1" } else { "0" });
+        // (switched here, it is no pause of the symbol's menu any more)
+        self.save_pref("worker", "paused", "0");
         if !on {
             // a worker that lends in the background: asked to stop (it ends its jobs)
             if self.engine.is_none() && bb_worker::engine::lends(&self.worker_dir) {
@@ -668,7 +700,15 @@ impl Gui {
             return;
         }
         // In the background: it goes on lending when this window closes, and starts at login
-        // without a window (autostart).  Only where that cannot start, in this window.
+        // without a window (autostart).  Only where that cannot start, in this window.  One
+        // that is there already, to tell what happens, sees the switch by itself.
+        if crate::background::there(&self.main_dir) {
+            self.bg_launched = bb_core::util::tick_ms();
+            self.engine_busy = true;
+            self.engine_error.clear();
+            self.lend = 1;
+            return;
+        }
         if self.launch_background() {
             self.engine_busy = true;
             self.engine_error.clear();
@@ -710,6 +750,21 @@ impl Gui {
         }
     }
 
+    /// Lending stopped or went on from the menu of the app's symbol: the switch here follows.
+    pub fn follow_lending(&mut self) {
+        if self.demo || self.wcfg.is_none() || self.engine.is_some() {
+            return;
+        }
+        let on = base::Ini::load(&plat::fs::join(&self.main_dir, "app.ini")).get("worker", "lend") != Some("0");
+        if !on && self.lend != 0 {
+            (self.lend, self.engine_busy) = (0, false);
+            (self.bg, self.wstatus) = (None, None);
+        } else if on && self.lend == 0 && bb_worker::engine::lends(&self.worker_dir) {
+            (self.lend, self.engine_busy) = (1, true);
+            self.engine_error.clear();
+        }
+    }
+
     /// write what the sliders say; a running engine follows within seconds
     pub fn save_offer(&mut self, ui: &mut Ui) {
         if self.demo {
@@ -719,7 +774,14 @@ impl Gui {
         // a drive that was switched off and holds nothing any more is forgotten
         cleanup::forget_given_up(c);
         // (never in the middle of the running worker's own change: config::lock)
-        if let Err(e) = config::lock(&self.worker_dir).and_then(|_held| config::save(&self.worker_dir, c)) {
+        let written = config::lock(&self.worker_dir).and_then(|_held| {
+            // (this page does not set the name: one the main machine gave meanwhile stays)
+            if let Some(there) = config::load(&self.worker_dir) {
+                c.name = there.name;
+            }
+            config::save(&self.worker_dir, c)
+        });
+        if let Err(e) = written {
             ui.toast(IB_ERROR, t("Nicht gespeichert"), &e, 0);
             return;
         }
@@ -864,7 +926,12 @@ impl Gui {
             return;
         }
         let dir = self.main_dir.clone();
-        self.fleet_task = Some(ui.spawn(spawn_blocking(move || bb_main::fleet::fleet(&Ctx::load(&dir)?))));
+        self.fleet_task = Some(ui.spawn(spawn_blocking(move || {
+            let ctx = Ctx::load(&dir)?;
+            let mut views = bb_main::fleet::fleet(&ctx)?;
+            bb_main::direct::look(&ctx, &mut views, false);
+            Ok(views)
+        })));
     }
 
     fn refresh_jobs(&mut self, ui: &mut Ui) {
@@ -872,14 +939,12 @@ impl Gui {
             return;
         }
         let (dir, sel) = (self.main_dir.clone(), self.job_sel.clone());
+        let project = self.project.as_ref().map_or(String::new(), |p| p.id.clone());
         self.jobs_task = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
-            let mut all = ctx.jobs();
-            all.truncate(60);
-            for r in all.iter_mut().filter(|r| !proto::is_final(&r.state)) {
-                let _ = bb_main::jobs::pump(&ctx, r, 0);
-            }
+            let all = records::pick_shown(&ctx, 60, &sel, &project);
             let log = all.iter().find(|r| r.id == sel).map(|r| bb_main::jobs::log_tail(&ctx, r, 400)).unwrap_or_default();
+            records::tidy(&dir);
             Ok((all, log))
         })));
     }
@@ -1091,6 +1156,12 @@ impl Gui {
         self.refresh_jobs(ui);
     }
 
+    /// read the records of the jobs now, whatever look at them is on its way
+    pub fn look_at_jobs(&mut self, ui: &mut Ui) {
+        self.jobs_task = None;
+        self.refresh_jobs(ui);
+    }
+
     pub fn open_project(&mut self, dir: String) {
         self.project_error.clear();
         self.project = if plat::file_exists(&plat::fs::join(&dir, bb_main::conf::PROJECT_FILE)) == 1 {
@@ -1123,7 +1194,8 @@ impl Gui {
             return;
         }
         let Some(project) = self.project.clone() else { return };
-        let worker = if self.run_on > 0 { self.fleet.get(self.run_on as usize - 1).map(|v| v.paired.name.clone()).unwrap_or_default() } else { String::new() };
+        let worker = if self.run_on >= crate::each::FIRST_MACHINE { self.fleet.get((self.run_on - crate::each::FIRST_MACHINE) as usize).map(|v| v.paired.name.clone()).unwrap_or_default() } else { String::new() };
+        // (urgent: whoever clicks here waits for it, and agents fill the queue with their jobs)
         let req = match &task {
             Some(name) => {
                 let Ok(t) = project.task(name) else { return };
@@ -1136,12 +1208,15 @@ impl Gui {
                     argv: t.argv.clone(),
                     script: t.script.clone(),
                     shell: if t.script.is_empty() { String::new() } else if t.shell.is_empty() { String::from("default") } else { t.shell.clone() },
+                    systems: t.systems.clone(),
                     cwd: t.cwd.clone(),
                     env: t.env.clone(),
                     outputs: t.outputs.clone(),
                     slot: t.slot.clone(),
                     label: t.name.clone(),
                     sync: true,
+                    urgent: true,
+                    notify: true,
                     ..Request::default()
                 }
             }
@@ -1151,9 +1226,14 @@ impl Gui {
                     ui.toast(IB_WARNING, t("Kein Befehl"), t("Einen Befehl eintragen, zum Beispiel: cargo build --release"), 0);
                     return;
                 }
-                Request { worker, argv, outputs: bb_main::conf::split_list(&self.f_out), sync: true, ..Request::default() }
+                Request { worker, argv, outputs: bb_main::conf::split_list(&self.f_out), sync: true, urgent: true, notify: true, ..Request::default() }
             }
         };
+        let mode = crate::each::mode(self.run_on, task.and_then(|n| project.task(&n).ok()).map_or("", |t| t.each));
+        if !mode.is_empty() {
+            crate::each::start(self, ui, project, req, mode);
+            return;
+        }
         let dir = self.main_dir.clone();
         self.run_task = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
@@ -1170,6 +1250,7 @@ impl Gui {
         if self.demo {
             return;
         }
+        self.notify_tick(ui, self.ticks);
         // an update that waited for the jobs here, or one that was asked for from outside: the
         // main machine's word, or `bb-worker update` that replaced the programs already
         if self.upd_waiting {
@@ -1178,7 +1259,7 @@ impl Gui {
         let wanted = self.engine.as_ref().map_or(0, |e| e.w.restart.load(core::sync::atomic::Ordering::Relaxed));
         if wanted == bb_worker::engine::RESTART_ONLY {
             // the programs were replaced already -- by `bb-worker update`, `bb update`, an
-            // installer --: start again as soon as no job runs (an update of this window's
+            // installer --: start again as soon as that cuts no job off (an update of this window's
             // own ends in a restart by itself)
             if self.upd_install.is_none() && !self.restart_failed && self.engine.as_ref().is_some_and(|e| e.hold()) {
                 self.restart_app(ui);
@@ -1260,7 +1341,7 @@ impl Gui {
             Page::Jobs if self.ticks % 2 == 1 => self.refresh_jobs(ui),
             _ => {}
         }
-        if self.ticks % 6 == 0 {
+        if self.ticks % 6 == 0 || self.page == Page::Project && self.ticks % 2 == 1 && crate::each::open(self) {
             self.refresh_jobs(ui);
         }
         ui.invalidate();
@@ -1311,6 +1392,8 @@ impl Gui {
     pub fn poll_tasks(&mut self, ui: &mut Ui) {
         self.poll_remote(ui);
         self.poll_files(ui);
+        self.poll_terms(ui);
+        self.notify_poll(ui);
         if let Some(r) = done(&mut self.upd_check) {
             match r {
                 Ok(c) => self.upd_found = Some(c),
@@ -1453,6 +1536,9 @@ impl Gui {
                 Ok(msg) => ui.toast(IB_SUCCESS, t("Erledigt"), &msg, 0),
                 Err(e) => ui.toast(IB_ERROR, t("Das hat nicht geklappt"), &e, 12_000),
             };
+            self.keep.tried(&self.main_dir);
+            // (a list that was asked for before does not know of it yet)
+            self.fleet_task = None;
             self.refresh_fleet(ui);
             self.jobs_task = None;
             self.refresh_jobs(ui);
@@ -1465,14 +1551,16 @@ impl Gui {
                 }
             }
         }
+        crate::each::poll(self, ui);
         if let Some(r) = done(&mut self.run_task) {
             match r {
                 Ok(rec) => {
-                    ui.toast(IB_SUCCESS, t("Auftrag unterwegs"), &tf("{} läuft auf {}.", &[&rec.id, &rec.worker]), 0);
+                    ui.toast(IB_SUCCESS, t("Auftrag unterwegs"), &if rec.open() { tf("{} geht an das erste freie von: {}.", &[&rec.id, &rec.offered_names.join(", ")]) } else { tf("{} läuft auf {}.", &[&rec.id, &rec.worker]) }, 0);
                     self.job_sel = rec.id.clone();
                     self.job_log.clear();
                     self.go(Page::Jobs);
-                    self.refresh_jobs(ui);
+                    // (a look already on its way would bring the log of the one before)
+                    self.look_at_jobs(ui);
                 }
                 Err(e) => {
                     ui.toast(IB_ERROR, t("Nicht gestartet"), &e, 15_000);
@@ -1499,6 +1587,8 @@ impl Gui {
     }
 
     pub fn shutdown(&mut self) {
+        self.end_terms();
+        self.notify_end();
         if let Some(e) = self.engine.take() {
             e.stop();
         }
@@ -1573,7 +1663,7 @@ pub fn offer(cpu: u32, ram_gib: u64, disk_gib: u64) -> Offer {
 }
 
 pub fn brief(id: &str, project: &str, state: &str, cpu: u32, command: &str) -> JobBrief {
-    JobBrief { id: String::from(id), project: String::from(project), slot: String::from("main"), state: String::from(state), cpu, ram: 0, started: now() - 95, command: String::from(command) }
+    JobBrief { id: String::from(id), project: String::from(project), slot: String::from("main"), state: String::from(state), cpu, ram: 0, started: now() - 95, command: String::from(command), ..JobBrief::default() }
 }
 
 /// a program of the demo's task lists: processes, tenths of a percent of the processors, MiB, percent of the graphics processor

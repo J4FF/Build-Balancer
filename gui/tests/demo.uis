@@ -5,7 +5,7 @@
 #
 #   mkdir -p target/shots
 #   target/debug/BuildBalancer --demo --script gui/tests/demo.uis
-size 1040 960
+size 1040 1100
 theme light
 
 # this machine: what it lends, what runs, the projects kept here
@@ -171,6 +171,33 @@ expect #9006 disabled
 click #9007
 expect #9006 enabled
 expect_nowarn
+# text pasted there with the keys, and what is copied there comes into the clipboard here (the
+# script's own: a run without a display leaves the machine's alone)
+clip text "Grüße"
+click #9011
+key ctrl+v
+expect text:"Zuletzt: 5 Zeichen eingefügt" exists
+key ctrl+c
+expect text:"Zuletzt: 27 Zeichen geholt" exists
+click #9030
+key ctrl+a
+key ctrl+v
+expect #9030 text "Text vom anderen Bildschirm"
+key ctrl+a
+key delete
+# ... and with the two buttons beside the keys
+click #221187
+expect text:"Zuletzt: 27 Zeichen geholt" exists
+clip text "Knopf"
+click #221186
+expect text:"Zuletzt: 5 Zeichen eingefügt" exists
+clip clear
+expect #221184 missing
+click #221186
+expect #221184 exists
+click #221185
+expect #221184 missing
+expect_nowarn
 # files dropped on the picture go to that machine
 drop 400 400 C:/x/on-the-screen.txt
 close window 9000
@@ -226,6 +253,35 @@ close window 9200
 window main
 expect window 9200 closed
 wait 7000
+# a terminal there in a window of its own (0x33000 on, one per card; its window: 0x33800): the
+# keys go there, a word is marked and copied, pasted again; "tower" allows none
+expect #208897 disabled
+click #208896
+expect window 210944 open
+window 210944
+expect text:"me@laptop: ~" exists
+expect text:"/dev/sda1       234G   58G  165G  27% /" exists
+expect #210945 disabled
+type "echo hello"
+expect text:"me@laptop:~$ echo hello" exists
+key enter
+expect_nowarn
+shot target/shots/machine-terminal.png window 210944
+expect text:"/dev/sda1" missing
+dblclick 40,154
+expect #210945 enabled
+click #210945
+click #210946
+expect text:"/dev/sda1" exists
+expect #210945 disabled
+wheel 400,300 120 ctrl
+drag 6,86 400,120
+expect #210945 enabled
+key ctrl+shift+v
+expect_nowarn
+close window 210944
+window main
+expect window 210944 closed
 size 1040 760
 
 # jobs and one job's result
@@ -258,3 +314,122 @@ theme dark
 scale 150
 click #20
 shot target/shots/this-machine-dark-150.png
+
+# another name for a machine (0x37000 + its row: the pencil, 0x800 on: the field): Enter takes
+# it, Esc leaves it, and one that another machine has is refused
+theme light
+scale 100
+size 1040 960
+click #21
+click #225281
+expect #227329 focused
+shot target/shots/machine-rename.png
+type "Werkstatt PC"
+key enter
+expect text:"Werkstatt PC" exists
+expect text:"tower" missing
+expect #227329 missing
+click #225280
+type "anders"
+key esc
+expect #227328 missing
+expect text:"laptop" exists
+expect text:"anders" missing
+click #225282
+type "WERKSTATT pc"
+key enter
+expect #227330 exists
+key ctrl+a
+type " "
+key enter
+expect text:"a name needs more than blanks" exists
+expect #227330 exists
+click "Aktualisieren"
+expect #227330 missing
+expect text:"mini" exists
+expect_nowarn
+
+# the settings: after how many days finished jobs go -- said with a button, not while it is typed
+theme light
+scale 100
+click #25
+expect text:"Fertige Aufträge entfernen nach Tagen (0 = nie)" exists
+expect #196609 disabled
+click #196608
+key ctrl+a
+type "14"
+key enter
+expect #196609 enabled
+click #196609
+expect text:"In der Demo wird nichts verändert." exists
+
+# a job that waits for the first free of two devices, and the button that moves it ahead
+theme light
+scale 100
+click #22
+click #4100
+expect text:"wartet auf das erste freie von: laptop, tower" exists
+expect "Vorziehen" exists
+
+# one command on every system: the choice, how the last such run went, the output of one of them
+theme light
+scale 100
+click #23
+click "Auf allen Systemen"
+expect "Auf allen Systemen: tests" exists
+expect text:"nicht gelaufen" exists
+expect text:"Nicht überall geschafft. · vor 2 Stunden" exists
+shot target/shots/project-each.png
+click #217089
+expect text:"Ausgabe (das Ende)" exists
+
+# what is told while nobody looks, and the phone (notify.rs, ids from 0x34000 on); in the demo
+# nothing is written, started or sent
+theme light
+scale 100
+size 1040 1400
+click #25
+expect text:"Auch aufs Handy" exists
+expect #213008 missing
+click #212992
+expect #213008 exists
+expect "Auch alle fehlgeschlagenen" exists
+click #213008
+expect "Auch alle fehlgeschlagenen" missing
+click #213008
+wait 500
+shot target/shots/notify.png
+expect #213028 disabled
+expect #213036 missing
+click #213025
+type "https://ntfy.sh"
+click #213028
+expect #213036 exists
+click #213025
+type "/my-topic"
+click #213028
+expect text:"Nachrichten gehen an ntfy (ntfy.sh)." exists
+expect text:"my-topic" missing
+click "Testnachricht schicken"
+expect text:"In der Demo wird nichts geschickt." exists
+shot target/shots/notify-phone.png
+click "Adresse vergessen"
+expect #213025 exists
+click #212992
+expect #213008 missing
+
+# the direct way (0x38000): off until somebody wants it, and what it means is said once it is
+# on
+theme light
+scale 100
+click #20
+expect text:"Dafür wartet dieses Gerät an seinen privaten Adressen auf Port 7701 (TCP), nur auf „werkbank“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen." missing
+click #229376
+expect text:"Dafür wartet dieses Gerät an seinen privaten Adressen auf Port 7701 (TCP), nur auf „werkbank“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen." exists
+shot target/shots/direct-switch.png
+click #229376
+# ... and on each machine's card which way files go there
+click #21
+expect text:"direkt" exists
+expect text:"über das Relay" exists
+shot target/shots/direct-way.png

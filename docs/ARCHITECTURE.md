@@ -29,9 +29,46 @@ the worker reads before every job, removing a project through a request file
 `--config` or `--data` (a test, a second pairing) starts its worker with the same folders and
 makes no login entry.
 
-Every program only makes outgoing HTTPS connections to the relay. Nothing listens on a
-worker or on the main machine, so NAT, laptops on the road and firewalls are no obstacle.
-In one network the relay can simply run on the main machine.
+**The symbol and what is told.** `BuildBalancer --background` (`gui/src/background.rs`) is the
+one process of a person that goes on without a window. It lends where `app.ini` and
+`worker.json` say so (the engine has a thread of its own there), and on a main machine whose
+`notify.json` says `background` it watches (`gui/src/watch.rs`, another thread). The symbol in
+the notification area belongs to it, never to the window's process, so there is one: whoever
+holds `background.lock` in the config folder shows it, and a second start ends. The window
+starts the process where it is wanted and not there; it follows the files every two seconds
+and ends when neither is wanted any more. Its menu writes what the window's switches write:
+`[worker] lend=0` with `paused=1` (the symbol stays, to go on with it), `muted` in
+`notify.json`. "When the running jobs are done" is `engine::drain`: the engine starts nothing
+new and ends with its last job. "Quit" leaves `quit.request` for a window that is open. A
+click on a message starts the program again with `--open PAGE`, and a window that is open gets
+these words.
+
+- *Jobs.* The watcher looks at the time of the jobs' folder and at the records of jobs that
+  have not ended, not at all records. A `bb` that follows a job writes the end into its
+  record; only when the job's worker does not list it any more at two looks at the fleet, and
+  the record still says nothing, does the watcher read the job's events itself (`jobs::pump`).
+  `JobRec::notify` marks the jobs somebody asked for (the app's own, `--notify`, `notify` of the
+  MCP tools). It stays on the main machine: nothing here needs a newer worker or relay. What
+  ended more than ten minutes before the start is not told.
+- *The fleet* is asked for every 10 seconds while such a job is open, else once a minute. A
+  machine is gone after ten minutes without a word (the relay counts it as online for the first
+  minute, so about eleven after its last one); when the watcher itself was cut off (sleep, the
+  relay away) the time starts anew. A place is full at 95 % of what is lent there, or when its
+  drive has less than a tenth free, 10 GiB at most.
+- *The phone.* A thread of its own sends one message after the other: 5 seconds to connect, 8
+  for the answer, three tries within 20 seconds, then the message is dropped and the settings
+  show why. ntfy gets the text with a `Title` header, Discord `{"content": ...}` with
+  `allowed_mentions` empty, so a project's name calls nobody. An address outside one's own
+  network has to be https, and no error or log line holds it.
+- *For tests:* `jfgui_TRAY_DRYRUN=1` or `--tray-dry-run` prints the symbol and the messages
+  instead of showing them, and lines in `tray.click` (`menu 5`, `note 1`, `symbol`) are clicks;
+  `BB_NOTIFY_STEP_SECS` and `BB_NOTIFY_GONE_SECS` shorten the times.
+
+Every program makes outgoing HTTPS connections to the relay, and by default nothing listens on
+a worker or on the main machine, so NAT, laptops on the road and firewalls are no obstacle. The
+one exception is a worker whose owner allows [the direct way](#the-direct-way): it listens in
+its own network then, and everything still works through the relay when nobody gets there. In
+one network the relay can also simply run on the main machine.
 
 ```
 bb ──┐                                     ┌── bb-worker  (long poll: "<worker>/in")
@@ -43,15 +80,56 @@ bb ──┘            bb-relay                 └── bb-worker
                   └ blobs       encrypted chunks by id, least recently used go first
 ```
 
+### What the main machine keeps
+
+In the config folder (`%APPDATA%\buildbalancer`, `~/.config/buildbalancer`; `--config`,
+`BB_CONFIG`), for `bb` and the app alike:
+
+| File | |
+| --- | --- |
+| `main.json` | the identity: relay, token, secret key, the fleet's data key (its owner's to read only) |
+| `workers.json` | the paired workers: public keys, what each is called here, its last names |
+| `jobs/<id>.json`, `.log`, `.lock` | a job's record and output; the lock is held by whoever reads the job's channel or fetches its outputs, and its file goes with the job's end |
+| `jobs.cache` | what the records said when they were read last (below) |
+| `jobs.json`, `jobs.lock` | after how many days finished jobs go, and when all were looked at last; the lock is held by whoever removes them |
+| `projects/<id>/known` | what the last scan of a project hashed, so files with the same size and time are not read again |
+| `projects/<id>/last-<slot>` | the last job sent for that project and slot; `--no-sync` goes where it is |
+| `direct.json` | which addresses of the workers answered directly, and which are not asked for now |
+| `shells/<worker>-<n>.lock` | held by each open terminal on a worker |
+| `notify.json` | what is told, and the phone's address (its owner's to read only) |
+| `notify-state.json` | what was told: open jobs, the newest 400 ended ones, machines gone, places full |
+| `window.json` | which job the window shows while it has the keyboard; older than half a minute it says nothing |
+| `app.ini` | the app's switches (`[worker] lend`, `paused`, `autostart`) |
+| `background.lock`, `quit.request` | held by the background process; asks an open window to close |
+
+**The job list.** `jobs.cache` holds one line per job behind the size and time of its record. A
+list reads the folder once (on Windows the listing itself has size and time, `bb_exec::dir`)
+and opens only records that are not in the cache as they are now. The records stay the truth:
+who writes one knows nothing of the cache, so older versions and any number of programs can
+write at once. A record younger than 3 seconds is not cached: written again within a tick of
+the clock it could keep size and time. The first line holds the format's number and a sum over
+the rest; what does not match is made anew.
+
+`records::tidy` runs after the answer of `bb run`, `task`, `sync`, `wait` and `jobs`, in `bb mcp`
+and in the app: once a day it goes through all jobs, a tenth of a second at a time, and leaves
+the rest to the next command. A finished job goes after `keep_days` (30) without a write to its
+record on this machine -- not one that has not ended, or whose outputs still wait to be
+fetched. It takes the job's lock and reads the record once more before anything is removed; the
+record goes last.
+
+What is read has limits (`j::big`), what is written has none; a record that will be read again
+is written with `j::file_text`, which refuses what `j::load` would not take.
+
 ## Keys
 
 | Key | Made by | Held by | Used for |
 | --- | --- | --- | --- |
 | device key (X25519) | each device, once | that device (`main.json` / `worker.json`) | the pair key |
-| pair key | X25519 of two device keys, through HKDF-SHA256 over both public keys | main machine and one worker | sealing jobs, events and status between the two |
-| data key (32 random bytes) | the main machine, at setup | the main machine and every worker (handed over in the pairing) | blob ids and blob encryption, so content one device uploaded serves all |
+| pair key | X25519 of two device keys, through HKDF-SHA256 over both public keys | main machine and one worker | sealing jobs, events and status between the two; the key the main machine shows on the direct way |
+| data key (32 random bytes) | the main machine, at setup | the main machine and every worker (handed over in the pairing) | blob ids and blob encryption, so content one device uploaded serves all; a key derived from it seals the notes about who has a shared job, and `job.taken` |
 | access token | the relay (main machine) / the main machine (workers) | the device; the relay keeps its BLAKE3 hash | being admitted at the relay |
 | relay certificate (Ed25519, self-signed) | the relay, at its first start | the relay; devices pin its SHA-256 | TLS |
+| direct certificate (Ed25519, self-signed) | a worker that allows the direct way, at every start of listening | that worker; its status names the SHA-256 | TLS on the direct way |
 
 The relay holds no pair key and no data key.
 
@@ -192,7 +270,9 @@ sends a worker:
 A worker starts again while jobs run, as long as each of them runs in its host process
 (A job, below) and those outlive the worker (always, but under a Linux service unit from
 before 0.1.9): `Engine::hold` decides that under the scheduler's lock, and from that moment
-no job starts. A job that is still fetching its files or sending its outputs is waited for.
+no job starts. A job that is fetching its files, setting its project up or sending its outputs
+is waited for, and so is a terminal somebody used in the last ten minutes (`Shells::in_use`):
+it would end with the worker.
 The engine hands over (`Engine::hand_over`): each job's thread saves where it stands
 (`running.json`) and leaves the job running, and the next worker takes it over. Jobs that
 arrive meanwhile are taken and wait -- on disk, too -- and run after the restart, or at once
@@ -224,7 +304,7 @@ main machine                        relay                          new worker
 bb pair
   code = 12 random characters (60 bits)
   slot, key = Argon2id(code, salt = relay id)      32 MiB, 2 passes
-  POST /v1/pair/<slot>/open ───────▶ slot open for 10 min
+  POST /v1/pair/<slot>/open ───────▶ slot open for 30 min
   shows:  bb-worker join RELAY CODE
                                                                    bb-worker join RELAY CODE
                                                     ◀── GET /v1/info   (notes the certificate it sees)
@@ -265,6 +345,7 @@ bb run -w laptop --out "build/**" -- make
  5. worker: syncing         fetch the Tree; compare with what the last sync wrote ("known");
                             fetch changed files, remove files the last Tree had and this one
                             has not; everything else in the workspace (build output) stays
+    worker: setup           (once for a project with a [setup]: Workspaces, below)
  6. worker: running         start the command pinned to the job's processors; output goes
                             as sealed events into "<main>/job/<job id>" and into out.log
  7. worker: collecting      expand the output patterns, upload those files, TreeRef of them
@@ -277,7 +358,13 @@ bb run -w laptop --out "build/**" -- make
 reads on from the number of the last event it saw (kept in the job's record). The job's lock
 file lets several `bb` processes follow one job without reading events twice.
 
-A worker need not be online when a job is sent: the order waits in its inbox.
+A worker named with `-w` need not be online when a job is sent: the order waits in its inbox.
+Without `-w` the job goes to every fitting worker that is online (A shared job, below).
+
+A run on several machines (`cli/src/each.rs`, `--each`) is one ordinary job per machine, each
+naming its worker. The records on the main machine carry the run's id (`batch`), its kind
+(`each`) and the systems and machines without a job (`absent`), so `bb wait` and the app show it
+as a whole. `each::suit` makes a JobSpec the one for a given worker's system.
 
 A light job (`JobSpec::light`, `bb run --light`) holds no processors and is not one of the
 jobs at once: it starts as soon as it arrives, on all the lent processors at the jobs' priority,
@@ -319,16 +406,20 @@ A job's folder on the worker (`<worker data>/jobs/<job id>/`) says where the job
 
 | File | Written | Means |
 | --- | --- | --- |
+| `offer.json` | when a copy of a shared job arrives | nobody's yet; `spec.json` takes its place when this worker has it |
 | `spec.json` | when the worker accepts the job, before it is queued | the job is this worker's; an order delivered twice is recognised by it |
 | `started` | when the job gets its processors | from here on it cannot simply be run again |
+| `setup/` | while the project is set up | the host files of the setup, as those of the job, in a folder for each step (`1` the check, `2` the script, `3` the check again); `going` marks one in progress |
 | `out.log` | while it runs | all of its output (the relay gets it in pieces, 32 MiB at most) |
 | `host.json`, `host.pid`, `child.pid`, `stream.bin`, `exit` | by the worker and the job's host | the command in its host (above) |
 | `running.json` | while the command runs, every few seconds | where the worker stands with it: processors, memory, time limit, how far the output was read and sent, a stop it asked for (`job::RunInfo`) |
 | `done.json` | at its end | the result |
 | `sent` | when the relay took the result | the main machine can read it |
+| `near` | when the outputs stay at the worker (The direct way) | the relay gets them if the main machine does not fetch them |
 
-When a worker starts, jobs with only `spec.json` are queued again in their old order; a job
-with `started` and no `done.json` is taken over when its host still runs or wrote its
+When a worker starts, jobs with only `spec.json` (or `offer.json`) are queued again in their
+old order, and so is one whose setup was cut off, after what is left of that setup was ended.
+A job with `started` and no `done.json` is taken over when its host still runs or wrote its
 `exit` (`job::adopt`: its processors are claimed again, the output is read on from where
 `running.json` says, a stop asked for is still made); otherwise it was interrupted and ends
 as `error`. A result without `sent` is sent again, then and every half minute, until the
@@ -351,13 +442,112 @@ the relay is deleted after the final record was written. The list of paired work
 changed under a lock file on the list as the file holds it, and a new worker is on it before
 it gets its welcome.
 
+**Names.** Everything that is kept or sent goes by a worker's id; its name is for people and
+command lines. The name that counts on the main machine is the one in its `workers.json`
+(`PairedWorker::name`). The pairing starts it with what the worker calls itself (its host name
+or `--name`); `bb rename` and the app change it there, under the list's lock, and then send the
+order `name.set`. The worker writes the name into `worker.json`, so its window, its status and
+`BB_WORKER` in its jobs say the same, and notes it in its log. It keeps its own name where its
+owner keeps the settings to itself (`offer_locked`), and a worker before 0.1.16 is not told: the
+name then counts on the main machine only. `bb-worker config --name` changes what the machine
+calls itself and nothing on the main machine, until the next rename there. The last ten names
+stay in `PairedWorker::before`, only to say what a machine is called now. A job's record keeps
+the name of its day; what is shown comes from the list, by the id. The rules for a name are in
+`bb_core::names`.
+
+### A shared job
+
+A job without a named worker is offered to every fitting worker that is online, when there are
+at least two of 0.1.16 or newer (`cli/src/shared.rs`): the same `JobSpec`, with the candidates'
+ids in `shared`, sealed into the inbox of each as the order `job.shared`. (Its files are sealed
+with the fleet's data key, so any of them can fetch them.) A copy waits in the queue of each. A
+light job, `bb sync`, and a job in a fleet with one fitting worker go to that one worker.
+
+**Exactly one runs it.** A worker that has room for a shared job takes it at the relay first
+(`bb_core::taken`): it stores a small note, "the worker X has job J", as a blob whose id follows
+from the job's id, and reads that blob back. The relay keeps the content of a blob that is there,
+looking and writing under one lock, and has done so since 0.1.0 -- so the first note stays, and
+everyone who asks reads the same name:
+
+| The note says | The worker |
+| --- | --- |
+| itself | runs the job, and tells the other candidates (`job.taken`, sealed with the key derived from the data key: workers share no pair key) |
+| another one | drops its copy: no event, no error |
+| nothing (the relay did not answer) | waits on and asks again: whether its note was written shows then |
+
+A numbered message in a channel of the main machine would be atomic as well, but a worker may
+not read that channel: after a lost answer it could not tell whether number 1 was its own. And a
+channel that was removed counts from 1 again.
+
+| What happens | Then |
+| --- | --- |
+| a worker ends before, while or right after it takes a job | the copy is on its disk; started again it asks, and runs the job or drops it |
+| a worker ends for good after it took a job | the job is its own, like one sent with `-w`: `bb` shows its name, and `bb cancel` or a new job is up to the user |
+| a worker comes back after days | it reads its inbox to the end before it starts a shared job, so it hears `job.taken` and `job.cancel` first; a job older than `SHARED_DAYS` (7) is not started at all, but ended with an error |
+| `bb cancel` while nobody has it | the main machine takes the job itself: then no worker can. It writes the end into the job's channel under a key of its own, so everyone who follows the job sees it |
+| the relay is away | nobody can take a job; what runs runs on |
+| `bb` does not run | nothing depends on it |
+| nobody ever has room | after 7 days one worker (or the main machine, when it looks) ends the job with an error |
+
+The relay drops blobs only above its `--store-limit`, unused the longest first. Every worker
+asks for the notes of the copies it still has twice a minute, which counts as use, and
+`job.taken` lies in an inbox, which is never dropped: a worker that was away needs no note. A
+relay that drops a note on purpose could make a shared job run twice.
+
+**Who comes first** is a head start each worker keeps to by itself (`JobSpec::head`,
+`head_cold`): 4 seconds for one that does not hold the project and slot while another one does --
+counted anew whenever it gets room --, up to 3 seconds for one that lends less of the processors
+the job asks for, 0.2 seconds for each better one.
+
+**`--no-sync`** goes to one worker. The main machine notes the last job of every project and slot
+(`projects/<id>/last-<slot>`); where that one is still nobody's, it writes the note in the name
+of the least busy candidate, and both go there, in their order.
+
+### Whose turn it is
+
+`worker/src/turns.rs`: urgent jobs, then the project whose last job started the longest ago
+(counted from the worker's start), then the order of arrival. Jobs of a slot never pass each
+other (an urgent one with files of its own passes those that are not urgent; an urgent one
+without takes the jobs before it along). A job that lacks room is passed by others for `PASS_MS`
+(2 minutes) from the first one on, an urgent one not at all; then nothing behind it starts until
+it has. A job whose workspace is in use, or that would not fit if everything else ended, keeps
+nothing free. Light jobs hold nothing and start past all of them.
+
+A status names 200 waiting jobs at most (`queued_more`: how many there are besides): the relay
+takes 256 KiB, and shared copies wait at every worker.
+
 ### States
 
-`submitted → queued → syncing → running → collecting → done | failed | cancelled | killed | error`
+`submitted → queued → syncing → setup → running → collecting → done | failed | cancelled | killed | error`
 
+`setup` is there only when the project's `[setup]` has to run on this worker. A shared job that
+nobody has yet is `queued` without a worker (`"worker": ""` and `waits_for` in `bb`'s JSON).
 `failed` is a command that ended with a non-zero exit code; `killed` a limit (time, memory,
-disk); `error` a job that never ran or whose result is incomplete (no such program, sync
-failed, its host process ended from outside).
+disk), also one that stopped the setup; `error` a job that never ran or whose result is
+incomplete (no such program, sync or setup failed, its host process ended from outside).
+
+### Orders
+
+What goes into a worker's inbox, sealed with the pair key (`proto.rs`, `ORDER_*`):
+
+| Order | Does | From |
+| --- | --- | --- |
+| `job.start` | runs a job | |
+| `job.shared` | offers a job to several workers (A shared job) | 0.1.16 |
+| `job.taken` | another worker has that job; from worker to worker | 0.1.16 |
+| `job.urgent` | a job that waits goes before those that are not urgent | 0.1.16 |
+| `job.cancel` | ends a job, or takes it out of the queue | |
+| `ws.remove` | removes a project's workspace | |
+| `update` | fetches the newest release and starts again | 0.1.2 |
+| `offer.set` | changes what is lent (Set from the main machine, below) | 0.1.7 |
+| `name.set` | another name (Names, above) | 0.1.16 |
+| `watch` | measures the load every two seconds for a while | 0.1.8 |
+| `screenshot`, `screen.live` | a picture of the screen; the live view, remote control, clipboard | 0.1.10, 0.1.11 |
+| `files` | lists, brings and takes files | 0.1.14 |
+| `shell` | a terminal | 0.1.16 |
+| `blobs` | outputs that stayed at the worker: to the relay, or done with | 0.1.16 |
+
+An order a worker is too old for is not sent to it.
 
 ### Workspaces
 
@@ -373,6 +563,28 @@ cache (`CARGO_HOME`, pip's, npm's, Go's ... caches point there, and `~/.cargo`'s
 copied in), and a job's temporary folder is `ws/<project>/<slot>/tmp/<job id>`, gone when the
 job ends. Both count in what is lent; the tools' cache is listed like a project ("tool
 caches") and is never busy while no job runs.
+
+**A project's `[setup]`** travels with every job (`JobSpec::setup`: shell, script, check,
+timeout -- the one for the worker's system). The worker (`worker/src/setup.rs`) runs it before
+the job's command, on the job's processors, through a host process like a job's, with the same
+limits and 30 minutes of its own unless it names a limit (`SETUP_SECS`; the check 5). It may write
+where a job may but for the job's folder, of which each step has a part of its own: what one
+leaves running cannot change what the next host is told to start.
+The check goes first: where it ends with 0, nothing runs. After the script it runs again, and a
+setup that did not bring what it looks for ends the job as `error`. That a setup ran is written
+in two places, `<slot>/setup.json` and `c-tools/shared/setup/<project id>.json`, with a hash of
+shell, script and check: both must be there and match, so removing the project's copy or the
+tools' cache makes it run again. One runs at a time per place, as all write into its one cache;
+another slot of the project takes the first one's word, or asks the check. Where an earlier
+setup of the project had to run, a changed one does as well, whatever the check says. A light
+job starts none.
+
+A job's `PATH` is the worker's own with `<cache>/bin` before it only for a project whose setup
+ran on this machine, and `<cache>/cargo/bin` before it only when that setup brought a Rust (it
+changed `<cache>/rustup`); else both stand after it. `RUSTUP_HOME` is left alone where the worker
+has one set, is `~/.rustup` where that exists, and `<cache>/rustup` otherwise. `needs = tool=X`
+does not rule out a worker that would set the project up; a worker before 0.1.16 ignores the
+field, and `bb` says so when it sends the job.
 
 A workspace is a cache, so it may go at any time except while a job runs in it. Every way
 of removing one -- the app's button, `bb-worker clean` (a request file in `requests/` when a
@@ -408,6 +620,59 @@ indexes in memory, so a restart loses nothing. Blobs beyond `--store-limit` go, 
 recently used first; channels nobody touched for `--keep-days` go (the last access is kept
 in the channel's file, so a restart does not forget it). A job whose blobs were
 dropped fails with a message that says so, and sending the project again repairs it.
+
+## The direct way
+
+`Relay` (`crates/bb_core/src/client.rs`) asks something nearer first when it was given one
+(`Relay::with_near`, the trait `near::Near`): for blobs, and for the messages of channels. What
+that does not take or does not have goes to the relay, so everything above a `Relay` -- the
+transfer of trees, the live view, whatever uses a channel next -- is the same for both ways.
+
+**The worker's server** (`worker/src/direct.rs`), when `Config::direct` says so: one listener for
+each private address (`near::usable`: RFC 1918, 169.254/16, fc00::/7, and 100.64/10, where
+Tailscale and its like live), looked at again every 15 seconds, on the port that was named or the
+first free one from 7701 to 7709. `WorkerStatus` tells `lan`, `direct_port` and `direct_fp` (the
+certificate's SHA-256). A client has to show the key `HKDF(pair key, "build-balancer/direct/v1")`
+in the TLS 1.3 handshake; a wrong one is counted for its address, and after five the address is
+shut out for ten minutes; the right one clears the count. Twelve connections for each address,
+eight of them in their handshake for one client address, 5 seconds for all of a handshake, 17 MiB
+for a request. It answers `/v1/info`, `/v1/blobs/has|put|get`, `POST /v1/ch/<its inbox>` and
+`GET`/`DELETE` of its channels, in the relay's words, and nothing else.
+
+**The store** (`worker/src/store.rs`, `<data>/direct`): a file for each pack that came, with a
+table at its end. It holds half of the lent disk, at least 256 MiB and 20 GiB at most. What was
+used in the last day never makes room for something new; then the new goes to the relay. Unused
+files go after 14 days (after one when the way is switched off), all of them with the last
+project. A worker looks for blobs there first and at the relay next, whichever way each of them
+came: half a project here and half of it there is a whole one.
+
+**The main machine** (`cli/src/direct.rs`) tries all addresses it was told at once, for 0.6
+seconds at most (3 where one took the connection) and while it reads the project; only the
+pinned certificate and the worker's own id count. One that does not answer is not asked again for
+three minutes, unless the worker says something new or this machine's own addresses changed.
+
+| What | Which way |
+| --- | --- |
+| A project's files | direct, when the job is for one worker (`-w`, or only one fits). A job several workers may take has them at the relay. |
+| Outputs | they stay in the worker's store when the job says `near` and it listens (`Done::near`), and are fetched there |
+| `bb files` | direct, both ways (`FilesReply::near`) |
+| The live view | its orders and frames, while the main machine reads them there |
+| Orders for jobs, job events, status | the relay: it keeps them while a side is away |
+
+**What the relay needs after all.** Outputs that lie at a worker are brought to the relay by it
+when the main machine did not say that it has them (`blobs` "taken"): a minute after it was last
+heard, an hour after the job in any case, and after a restart (the file `near` in the job's
+folder). A main machine that finds the way gone asks for it at once ("push") and fetches them
+from the relay as they come.
+
+**A channel** goes directly while its reader comes back within four seconds. Else the worker
+sends what was not fetched to the relay, in its order, and everything after it; so it does when
+4 MiB wait and nothing of it is taken for ten seconds. The reader goes
+on there; messages it had already are known by their nonce. An order that came directly and
+through the relay is done once, by its nonce, too.
+
+`BB_DIRECT_LOOPBACK=1` (for tests on one machine) makes 127.0.0.1 a private address and the only
+one that is listened at.
 
 ## Limits on a worker
 
@@ -511,9 +776,10 @@ dropped fails with a message that says so, and sending the project again repairs
   `bb-worker config` and the app's page do from reading to writing, so that no change of the
   owner's is lost in between (`config::lock`) --, runs the change through the same
   `config::apply_options` as its command line (`config::change_options`: processors,
-  memory, disk, drives, jobs at once, priority -- not `leave_running`, the name, or the
-  switch itself), writes the file, takes it over at once and puts the change's id and, when
-  it refused it, the reason into its status (`offer_change`, `offer_error`). `bb limits`
+  memory, disk, drives, jobs at once, priority -- not `leave_running`, `terminal`, `direct`,
+  the name, or the switch itself), writes the file, takes it over at once and puts the
+  change's id and, when it refused it, the reason into its status (`offer_change`,
+  `offer_error`). `bb limits`
   and the app wait for that. The change's id goes into `State::seen` like a job's: an order
   read again after a restart does not undo what was set on the machine since. Its status
   lists every place (`drives`: what is lent, used and free there) and `priority`, which the
@@ -604,6 +870,65 @@ dropped fails with a message that says so, and sending the project again repairs
   reads and unpacks, another answers, and the window takes the newest frame with the picture
   of that very frame. Main machines and workers before 0.1.14 do
   not know `fluid` and go on with the tiles above.
+- **Text through the clipboards** (`worker/src/clip.rs`, `bb_exec::clip`,
+  `bb_exec::desk::clip`; main machine: `bb_main::live`, the app's `clip.rs`, `bb input W
+  paste|copy`). Two more kinds of `Input` in the order `screen.live`: `paste` carries the text
+  with the keys, `copy` the keys alone. The worker answers each with a `ClipReply` on the view's
+  channel (a message that begins with `CLIP_MARK`, sealed as a frame is); `Input::id` and
+  `ClipReply::id` belong together, and the app drops an answer it did not ask for. Nothing else
+  carries a clipboard, and nothing is kept in step. A paste puts the text into the clipboard
+  first and presses the keys then; where that fails they are not pressed, and the steps after it
+  in the same order are dropped, as they were meant for what it would have pasted. A copy notes
+  the clipboard's number, presses the keys and waits on a thread of its own up to 2 s for
+  another number: only then is the text read. Without keys (the button **Get text**, `bb input W
+  copy`) the text in it now was asked for. Every paste says for how long the picture had the
+  keyboard (`Input::age`): what was copied on the worker's screen since is newer than anything
+  the main machine can have copied, so it is pasted as it is (`ClipReply::kept`), and a picture
+  or a formatted text copied and pasted there keeps working. A pasted text goes out of the
+  clipboard with the view (2.5 s after the paste at the earliest) and is marked for the lists of
+  what was copied to leave it out (Windows' history and cloud clipboard, Klipper, the macOS
+  convention). It is remote control: `Config::no_control` refuses both. The log has the number of
+  characters only. The limit is `proto::CLIP_MAX` (256 KiB); an order ends after a paste, so
+  that several fit under the relay's 1 MiB for a message. An older worker gets the keys as
+  before, an older main machine sends neither kind.
+- **The clipboard's ways.** Windows: the clipboard with a message-only window of the worker's
+  while it writes. macOS: the Pasteboard Manager of Carbon, as the worker has no Objective-C.
+  Linux (`desk/clip.rs`): a thread that owns the selection on a connection of its own as long as
+  the view lasts -- X11's CLIPBOARD with INCR both ways, the data-control protocols on Wayland,
+  on GNOME a second RemoteDesktop session of Mutter's without a picture. It opens with the first
+  use in a view, not with looking at it. For tests on a machine someone works on, development
+  builds (`build.rs` sets `bb_fake_desk`; a release has no trace of it) put the screen, the keys
+  and the clipboard of a worker into files with `BB_FAKE_DESK=FOLDER` (`bb_exec::fake`).
+- **A terminal** (`worker/src/shell.rs`, `bb_exec::pty`; main machine: `bb_main::shell`,
+  `bb_exec::console`, `cli/src/terminal.rs`, the app's `term.rs` and `vt.rs`; what travels:
+  `bb_core::shell`). The order `shell` (`ShellOrder`) names a session, one of eight numbers of
+  the main machine's terminals on that worker (it holds the lock of a file for each), and with
+  `open` -- its first order only -- starts the user's login shell (Windows: PowerShell, else
+  cmd): on a pseudo terminal (ConPTY; `/dev/ptmx`; `posix_openpt`), or on pipes for a list of
+  commands. The answers (`ShellOut` and the bytes behind it) go into the main machine's channel
+  `<main>/shell/<worker>/<n>/in`; "/in" because the relay drops from such channels what was
+  read. Typed and written bytes are two streams, each message says at which place of its stream
+  it begins: one that comes twice changes nothing, a gap ends the session instead of leaving a
+  hole. What is typed counts only with the `run` the worker drew for that shell, so an order
+  read again after a restart types nothing, and starts no shell either (`State::seen`). The
+  worker has 256 KiB on their way at most beyond what the main machine has taken (`seen`) and
+  holds as much again; then the shell waits, as for a slow screen. Typed bytes go the other way with 64 KiB. After a Ctrl+C the worker reads on for
+  three seconds whatever comes: a Windows console whose output is stuck hears no key. Four
+  threads a session: send, read, write, so neither a shell that reads nothing nor a slow relay
+  holds up the worker's inbox, and one that ends it and sends nothing, so a relay that never
+  answers keeps no shell alive. It ends with the shell, with `stop`, 45 s after the last order
+  (each side says something every 8 s), when `Config::terminal` is switched off and with the
+  worker. On Windows a job object ends what was started in it; on Linux and macOS the shell
+  leads a session of its own, whose processes get SIGHUP and, half a second later, SIGKILL --
+  Linux also those that left the session, known by a variable all of them inherit
+  (`BUILD_BALANCER_TERMINAL`). `Config::terminal` is off by default, told in the status
+  (`terminal`), and no order changes it.
+- **The app's screen of a terminal** (`gui/src/vt.rs`) is a model of its own, fed with bytes and
+  asked for lines: JFLib's `ui.terminal` knows no cursor addressing. It leaves out on purpose
+  what would give a program there a hold on this machine: setting the clipboard (OSC 52),
+  reading back the title. A pasted text loses its control characters, so it cannot end the
+  bracketed paste itself. `bb shell` gives the terminal it runs in what comes as it is, but for
+  such strings: of `ESC ]` only titles, colours and links pass, `ESC P`, `X`, `^` and `_` never.
 - **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the app's
   `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`, `get`,
   `mkdir`, `stop`) and a folder below the one the worker shares. Each is served on a thread of
@@ -670,7 +995,8 @@ dropped fails with a message that says so, and sending the project again repairs
   session (retried after 5 s; not after a "Stop"), the reason said beside the tools'.
   `tools/desk-test.sh` tries all three in the CI against desktops that run without a screen
   (Xvfb, Mutter, KWin), with the worker's PATH empty, and a window (`xev`, `wev`) that tells
-  what reached it.
+  what reached it; text goes through their clipboards both ways, a second worker on the same
+  desktop being the other program.
 
 ## Built on JFLib
 
@@ -684,12 +1010,13 @@ desktop app adds `jflib-ui` (an immediate-mode UI that draws itself; no toolkit 
 system is linked) and the style `jflib-style-netlab`. Its texts are German in the source
 and English through `gui/locales/ui.tsv`, the way JFLib's own apps do it.
 
-The places with `unsafe` are `crates/bb_exec/src/sys.rs`: the handful of system calls for
-processor affinity, priority, free memory and the process list that `plat` has no use for,
-and for the screen and its mouse and keyboard (Windows: kernel32, ntdll, user32 and gdi32;
-Linux: system calls and `/proc`; macOS: libSystem, CoreGraphics, CoreFoundation and
-ApplicationServices) -- and `crates/bb_exec/src/desk/unix.rs`, the Linux system calls of the
-desktop's own ways (Unix sockets with descriptors passed along, `poll`, `mmap` of shared
-memory, eventfd) -- and `crates/bb_sync/src/place.rs`, which holds a folder and gives a new
-file its name in one step, over another file only where that is asked for (Windows: kernel32
-and ntdll; Linux: system calls; macOS: libSystem).
+The files with `unsafe`, and no others:
+
+| File | For |
+| --- | --- |
+| `crates/bb_exec/src/sys.rs` | the handful of system calls for processor affinity, priority, free memory and the process list that `plat` has no use for, and for the screen and its mouse and keyboard (Windows: kernel32, ntdll, user32 and gdi32; Linux: system calls and `/proc`; macOS: libSystem, CoreGraphics, CoreFoundation and ApplicationServices) |
+| `crates/bb_exec/src/clip.rs` | the clipboard (Windows: user32 and kernel32; macOS: ApplicationServices) |
+| `crates/bb_exec/src/pty.rs`, `console.rs` | the terminal: a pseudo terminal on the worker, and the console `bb shell` runs in |
+| `crates/bb_exec/src/dir.rs` | a folder's listing with size and time in one go |
+| `crates/bb_exec/src/desk/unix.rs` | the Linux system calls of the desktop's own ways (Unix sockets with descriptors passed along, `poll`, `mmap` of shared memory, eventfd) |
+| `crates/bb_sync/src/place.rs` | holds a folder and gives a new file its name in one step, over another file only where that is asked for (Windows: kernel32 and ntdll; Linux: system calls; macOS: libSystem) |

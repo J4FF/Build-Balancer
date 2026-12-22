@@ -18,7 +18,8 @@
 //   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: desk/,
 //                                     or input.rs runs ydotool)
 //
-// With desk/unix.rs and bb_sync's place.rs the only file of Build Balancer with `unsafe`:
+// With dir.rs, pty.rs, console.rs, desk/unix.rs and bb_sync's place.rs the only file of Build
+// Balancer with `unsafe`:
 // Windows calls through raw-dylib imports (no import libraries), Linux through the system calls
 // of rt::os and the files of /proc, macOS through libSystem.
 #![allow(unsafe_code)]
@@ -239,7 +240,7 @@ mod imp {
     }
 
     /// whether this process runs in session 0, the system services' (it has no screen)
-    fn in_service_session() -> bool {
+    pub fn in_service_session() -> bool {
         let mut session = 0u32;
         // SAFETY: values and a live u32.
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) != 0 && session == 0 }
@@ -1223,6 +1224,30 @@ mod imp {
         fn signal(sig: c_int, handler: usize) -> usize;
         fn mach_timebase_info(info: *mut [u32; 2]) -> c_int;
         fn kill(pid: c_int, sig: c_int) -> c_int;
+        // (the Objective-C runtime: JFLib's plat links it for its windows)
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    /// NSApplicationActivationPolicyAccessory: no Dock icon, no menu bar of its own
+    const ACCESSORY: isize = 1;
+
+    pub fn no_dock_icon() {
+        // SAFETY: the main thread's NSApplication, which exists already; objc_msgSend is called
+        // with the types of the two methods: +sharedApplication, -setActivationPolicy:(NSInteger).
+        unsafe {
+            let class = objc_getClass(c"NSApplication".as_ptr());
+            if class.is_null() {
+                return;
+            }
+            let get: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = core::mem::transmute(objc_msgSend as *const c_void);
+            let app = get(class, sel_registerName(c"sharedApplication".as_ptr()));
+            if !app.is_null() {
+                let set: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> bool = core::mem::transmute(objc_msgSend as *const c_void);
+                set(app, sel_registerName(c"setActivationPolicy:".as_ptr()), ACCESSORY);
+            }
+        }
     }
 
     /// struct sigaction of <sys/signal.h> as the kernel takes it (handler, mask, flags)
@@ -2122,6 +2147,13 @@ pub fn urgent() {
     imp::urgent()
 }
 
+/// Take this process's icon out of the Dock again (macOS: showing a symbol in the menu bar makes
+/// a process an application, which gets one).  On the main thread, after the symbol is there.
+pub fn no_dock_icon() {
+    #[cfg(target_os = "macos")]
+    imp::no_dock_icon();
+}
+
 /// memory programs can still get without swapping (0: unknown -- or none: mem_free() tells
 /// the two apart)
 pub fn mem_available() -> u64 {
@@ -2183,6 +2215,12 @@ pub fn landlock_version() -> u32 {
     0
 }
 
+/// Linux: a file of /proc, or another small one whose size need not be known (1 MiB at most)
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc_file(path: &str) -> Option<Vec<u8>> {
+    imp::read_proc(path)
+}
+
 /// Linux: give up writing anywhere but below `folders`, for this thread and all it starts
 /// from now on (Landlock) -> the version it was done with
 #[cfg(target_os = "linux")]
@@ -2195,6 +2233,12 @@ pub fn landlock(folders: &[String]) -> Result<u32, String> {
 #[cfg(windows)]
 pub fn screen(part: Option<[i32; 4]>) -> Result<(u32, u32, Vec<u8>), String> {
     imp::screen(part)
+}
+
+/// Windows: whether this process runs in session 0, the system services'
+#[cfg(windows)]
+pub fn in_service_session() -> bool {
+    imp::in_service_session()
 }
 
 /// Windows: the live view is over, what was kept for its pictures goes

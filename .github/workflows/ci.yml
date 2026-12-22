@@ -49,7 +49,13 @@ jobs:
       # (the time limits: a test that waits for what never comes ends, with its output)
       - name: A whole fleet on this machine
         timeout-minutes: 10
+        env:
+          BB_SMOKE_SKIP: all
         run: sh tools/smoke.sh target/${{ matrix.target }}/debug
+      # ... and what is in tools/smoke.d, a feature each, on a fleet of their own
+      - name: The features, one after the other
+        timeout-minutes: 20
+        run: BB_SMOKE_ONLY="$(cd tools/smoke.d && ls *.sh | sed 's/\.sh$//' | tr '\n' ' ')" sh tools/smoke.sh target/${{ matrix.target }}/debug
       # a release made on the spot, fetched, checked and installed by install.sh / install.ps1
       - name: The install script
         timeout-minutes: 10
