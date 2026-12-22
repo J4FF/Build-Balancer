@@ -134,6 +134,8 @@ pub struct Worker {
     pub unpaired: AtomicBool,
     /// why the last talk with the relay failed ("" while it works)
     pub relay_error: Mutex<String>,
+    /// worker.json's time when its settings were taken over last (reload_config)
+    settings_time: Mutex<i64>,
     /// the last change of the main machine's to what is lent: its id, and why it was not
     /// taken ("": it was) -- told back in the status
     pub offer_reply: Mutex<(String, String)>,
@@ -405,6 +407,9 @@ impl Engine {
             online: AtomicBool::new(false),
             unpaired: AtomicBool::new(false),
             relay_error: Mutex::new(String::new()),
+            // (the first look reads the file in any case: it may have changed since this worker
+            // read it, a moment ago when it started)
+            settings_time: Mutex::new(0),
             offer_reply: Mutex::new((String::new(), String::new())),
             shot: Mutex::new(Shot::default()),
             live: Mutex::new(crate::live::View::default()),
@@ -809,9 +814,6 @@ fn remove_asked(w: &Worker) {
 /// start jobs, hold the limits, report, follow the settings, tidy up -- until the engine stops
 fn scheduler(w: &Arc<Worker>) {
     w.meter.lock().percent();
-    // (0: the first look reads the file in any case -- it may have changed since this worker read
-    // it, a moment ago when it started)
-    let mut cfg_time = 0;
     let (mut next_status, mut next_cfg, mut next_tidy, mut next_resend) = (0u64, tick_ms() + 3000, tick_ms() + 5000, 0u64);
     // an end is told again once the job's own attempt (five minutes at most) is surely over
     let mut resend_age = 0i64;
@@ -824,7 +826,7 @@ fn scheduler(w: &Arc<Worker>) {
         let t = tick_ms();
         if t >= next_cfg {
             next_cfg = t + 3000;
-            reload_config(w, &mut cfg_time);
+            reload_config(w);
             remove_asked(w);
             // a drive that was given up: what lies there goes as soon as no job runs in it
             let c = w.cfg.lock().clone();
@@ -898,8 +900,12 @@ fn scheduler(w: &Arc<Worker>) {
     w.online.store(false, Relaxed);
 }
 
-/// take over a changed worker.json (bb-worker config, the app's sliders)
-fn reload_config(w: &Worker, seen: &mut i64) {
+/// Take over a changed worker.json (bb-worker config, the app's sliders).  The scheduler does
+/// every few seconds, and an open terminal by itself (shell.rs): the scheduler may wait for the
+/// relay just then.
+pub fn reload_config(w: &Worker) {
+    // (held to the end: of two that look at once none takes over what is older)
+    let mut seen = w.settings_time.lock();
     let path = plat::fs::join(&w.dir, "worker.json");
     let t = plat::fs::stat(&path).map_or(0, |m| m.mtime_ns);
     if t == *seen {
@@ -911,8 +917,9 @@ fn reload_config(w: &Worker, seen: &mut i64) {
         }
         return;
     }
-    *seen = t;
+    // (one that cannot be read right now is looked at again)
     let Some(new) = config::load(&w.dir) else { return };
+    *seen = t;
     let mut cur = w.cfg.lock();
     if new.id != cur.id || new.secret != cur.secret {
         plat::log_warn("worker", "worker.json now holds another pairing: restart the worker to use it");

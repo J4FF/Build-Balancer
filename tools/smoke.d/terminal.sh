@@ -91,7 +91,8 @@ if [ -n "$terminal_py" ]; then
     flood_winpid=$(winpid "$flood_pid")
     sleep 4
     hold_relay stop
-    sleep 1
+    # (until the worker waits for it with what it says of itself every few seconds, too)
+    sleep 12
     "$bin/bb-worker$ext" config --data "$work/worker" --terminal no >/dev/null
     ended_off() { grep "terminal here ended after" "$wlog" | grep "switched off here"; }
     check "switched off, a terminal ends though the relay takes nothing" yes "$([ -n "$(wait_for 20 ended_off)" ] && echo yes)"

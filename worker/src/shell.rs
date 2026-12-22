@@ -42,6 +42,8 @@ const HELD_BREAK: usize = 8 << 20;
 const BREAK_MS: u64 = 3000;
 /// how often a session looks whether its shell ended, or it should (ms)
 const LOOK_MS: u32 = 100;
+/// how often it looks whether the owner switched terminals off (ms)
+const SETTINGS_MS: u64 = 500;
 /// how long the output gets to come to its end after the shell did (ms)
 const LAST_MS: u64 = 3000;
 /// an update of the worker waits for a terminal that was used within this time (ms)
@@ -413,7 +415,13 @@ fn over(s: &Session, pty: &Pty, started: u64, why: &'static str, end: &str) {
 
 /// the thread that ends a session when it has to end, whatever the others are at
 fn guard(w: &Worker, s: &Session, pty: &Pty, started: u64) {
+    let mut look = tick_ms() + SETTINGS_MS;
     let why = loop {
+        // (by itself: whoever else looks at the settings may wait for the relay right now)
+        if tick_ms() >= look {
+            crate::engine::reload_config(w);
+            look = tick_ms() + SETTINGS_MS;
+        }
         let allowed = w.cfg.lock().terminal;
         let st = s.st.lock();
         if st.over {
