@@ -446,6 +446,8 @@ check "... and the next one runs" "$account" "$(cd "$work/proj" && says 'id -un'
 check "... with nothing to complain about" "" "$(not_updated)"
 
 # what goes wrong there reaches the main machine
+starts() { rlog "worker: version .* started"; }
+started=$(starts)
 cp "$archive" "$work/good"
 echo x >>"$archive"
 : >"$work/before"
@@ -455,11 +457,14 @@ check "why the system could not do it is said on the main machine" 1 "$(wait_for
 check "... and the programs stay as they were" "" "$(new_programs)"
 cp "$work/good" "$archive"
 check "... until the next try, a minute later, can" yes "$(wait_for 120 new_programs)"
-settled() { [ -z "$(not_updated)" ] && online >/dev/null && echo yes; }
+# (over is an update only when the worker runs the new programs: one asked for before that is
+# forgotten by the worker that starts)
+settled() { [ "$(starts)" -gt "$started" ] && [ -z "$(not_updated)" ] && online >/dev/null && echo yes; }
 check "... and nothing is said any more" yes "$(wait_for 60 settled)"
 
 # others can write on the way to the programs by now, and nobody has told the system: it looks
 # itself before it starts what lies there
+started=$(starts)
 sudo chmod 777 "$roots"
 : >"$work/before"
 sleep 1.1
