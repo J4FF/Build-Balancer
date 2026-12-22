@@ -307,7 +307,7 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
     let mut why = if threads { "" } else { "the system gives no thread for it" };
     while why.is_empty() {
         // what is to be sent now, if anything
-        let (out, at, got, done) = {
+        let (out, at, got, ended, done) = {
             let mut done;
             let mut st = s.st.lock();
             loop {
@@ -337,7 +337,7 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
                 pty.resize(size.0, size.1);
             }
             let n = st.out.len().min(OUT_MAX).min(OUT_AHEAD.saturating_sub(st.sent - st.seen) as usize);
-            (st.out[..n].to_vec(), st.sent, st.given, done)
+            (st.out[..n].to_vec(), st.sent, st.given, st.out_end, done)
         };
         if tick_ms().saturating_sub(looked) >= LOOK_MS as u64 {
             looked = tick_ms();
@@ -364,8 +364,10 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
         }
         let keep = tick_ms().saturating_sub(line.at) >= KEEP_MS || got - line.got >= KEYS_AHEAD / 4;
         if out.is_empty() && !keep && told {
-            // (its output ended before it did: a moment, and it is looked at again)
-            plat::sleep_ms(20);
+            if ended {
+                // (its output ended before it did: a moment, and it is looked at again)
+                plat::sleep_ms(20);
+            }
             continue;
         }
         let head = ShellOut { at, got, ..line.head() };

@@ -893,7 +893,8 @@ mod imp {
         fn grantpt(fd: c_int) -> c_int;
         fn unlockpt(fd: c_int) -> c_int;
         fn ptsname(fd: c_int) -> *const c_char;
-        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        #[link_name = "open"]
+        fn c_open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn pipe(fds: *mut c_int) -> c_int;
         fn read(fd: c_int, buf: *mut u8, n: usize) -> isize;
@@ -1029,7 +1030,7 @@ mod imp {
         [rows, cols, 0, 0]
     }
 
-    pub fn open_session(s: &Start) -> Result<Pty, String> {
+    pub fn open(s: &Start) -> Result<Pty, String> {
         let mut tty_path = String::new();
         let (mine, input, theirs): (Fd, Option<Fd>, [Option<Fd>; 2]) = if s.tty {
             // SAFETY: the calls take the descriptor they made; the name is copied at once.
@@ -1039,7 +1040,7 @@ mod imp {
             }
             tty_path = text(unsafe { ptsname(master.0) });
             let p = unix::z(&tty_path);
-            let slave = above(unsafe { open(p.as_ptr().cast(), O_RDWR | O_NOCTTY) }, "the pseudo terminal does not open")?;
+            let slave = above(unsafe { c_open(p.as_ptr().cast(), O_RDWR | O_NOCTTY) }, "the pseudo terminal does not open")?;
             let size = winsize(s.cols, s.rows);
             unsafe { ioctl(master.0, TIOCSWINSZ, size.as_ptr()) };
             (master, None, [Some(slave), None])
@@ -1090,10 +1091,6 @@ mod imp {
             unsafe { fcntl(fd.0, F_SETFL, O_NONBLOCK) };
         }
         Ok(Pty { shell, output: mine, input: Mutex::new(input), tty: s.tty, pid, ended: AtomicBool::new(false), status: Mutex::new((None, false)) })
-    }
-
-    pub fn open(s: &Start) -> Result<Pty, String> {
-        open_session(s)
     }
 
     /// Wait until a descriptor can be read (or written), `ms` at most.  With select: poll and
