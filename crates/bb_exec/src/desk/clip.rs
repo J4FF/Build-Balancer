@@ -377,6 +377,13 @@ impl Gnome {
 
 impl Drop for Gnome {
     fn drop(&mut self) {
+        // GNOME keeps the text of a program that lets go of the clipboard, and offers it itself
+        // from then on (Mutter's clipboard manager).  So ours is replaced first, by something
+        // that manager has no use for -- unless another program copied meanwhile.
+        if self.call_through().is_ok() && self.pump().is_ok() && self.own.take().is_some() {
+            let kinds = V::A(String::from("s"), alloc::vec![V::S(String::from(OURS))]);
+            let _ = self.call("SetSelection", &[dict(&[("mime-types", kinds)])]);
+        }
         // (the sign in the top bar goes with it)
         if !self.closed {
             let _ = self.call("Stop", &[]);

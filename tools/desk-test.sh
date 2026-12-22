@@ -220,7 +220,9 @@ clips() { # label, worker, the other one
         skip "$1: copying in the remote control window (the app is not there)"
         return
     }
-    row=$((1100 + 64 * ($("$bb" workers --json | grep '"name"' | grep -n "\"$2\"" | cut -d: -f1) - 1)))
+    # (the worker's place in the list; only a worker's name has such an id below it)
+    place=$("$bb" workers --json | grep -B1 '"id": "w-' | grep '"name"' | grep -n "\"$2\"" | cut -d: -f1)
+    row=$((1100 + 64 * (place - 1)))
     {
         echo "size 1040 2400"
         echo "wait real 2500"
