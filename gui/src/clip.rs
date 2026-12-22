@@ -96,10 +96,13 @@ impl Remote {
         let text = ui.clip_get(CLIP_TEXT).map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n")).unwrap_or_default();
         if !proto::clip_fits(&text) {
             let (have, most) = (bb_core::util::size_text(text.len() as u64), bb_core::util::size_text(proto::CLIP_MAX as u64));
-            return self.clip_failed(tf("Nicht eingefügt: Der Text hat {}, auf einmal gehen höchstens {}.", &[&have, &most]));
+            self.clip_failed(tf("Nicht eingefügt: Der Text hat {}, auf einmal gehen höchstens {}.", &[&have, &most]));
+            // (its bar stands above the buttons: this frame is past it)
+            return ui.repass();
         }
         if text.is_empty() && e.age == 0 {
-            return self.clip_failed(String::from(t("Nicht eingefügt: In der Zwischenablage hier ist kein Text.")));
+            self.clip_failed(String::from(t("Nicht eingefügt: In der Zwischenablage hier ist kein Text.")));
+            return ui.repass();
         }
         // (the keys held down on a slow line: what waits already is enough)
         if self.waiting_text() + text.len() > 4 * proto::CLIP_MAX {
