@@ -64,7 +64,8 @@ other builds, so both columns are the shortest of several runs, one after the ot
 - Old jobs: of 2,889 finished ones the old went, the 982 young and 40 open ones stayed. A job whose lock
   another program held stayed, so did one whose log could not be deleted, one with outputs not
   fetched, and one whose worker's clock said it ended today. Who was reading a log read it to its end.
-- The app: the setting in the demo script, and against a real main machine's folder.
+- The app: the setting in the demo script, and without --demo on a main machine made for the test.
+- `tools/smoke.sh`: all 128 checks, those of `tools/smoke.d/jobs.sh` among them.
 - Linux and macOS: compiled, not run here. Their listing asks for size and time per file.
 
 ## Known limits
