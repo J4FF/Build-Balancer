@@ -436,7 +436,10 @@ impl Watch {
         }
         let at_work = |v: &&WorkerView| v.online;
         self.out.running.store(views.iter().filter(at_work).filter_map(|v| v.status.as_ref()).map(|s| s.running.len() as u32).sum(), Relaxed);
-        self.out.waiting.store(views.iter().filter(at_work).filter_map(|v| v.status.as_ref()).map(|s| s.queued.len() as u32).sum(), Relaxed);
+        // (one that several machines may take waits at each of them; a status names the first only)
+        let queued: BTreeSet<&str> = views.iter().filter(at_work).filter_map(|v| v.status.as_ref()).flat_map(|s| s.queued.iter().map(|q| q.id.as_str())).collect();
+        let more = views.iter().filter(at_work).filter_map(|v| v.status.as_ref()).map(|s| s.queued_more).max().unwrap_or(0);
+        self.out.waiting.store(queued.len() as u32 + more, Relaxed);
         self.out.known.store(true, Relaxed);
         self.ask_for_ends(&ctx, &views);
         self.machines(&views, tick_ms());
