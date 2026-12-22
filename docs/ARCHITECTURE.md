@@ -409,7 +409,7 @@ A job's folder on the worker (`<worker data>/jobs/<job id>/`) says where the job
 | `offer.json` | when a copy of a shared job arrives | nobody's yet; `spec.json` takes its place when this worker has it |
 | `spec.json` | when the worker accepts the job, before it is queued | the job is this worker's; an order delivered twice is recognised by it |
 | `started` | when the job gets its processors | from here on it cannot simply be run again |
-| `setup/` | while the project is set up | the host files of the setup, as those of the job; `going` marks one in progress |
+| `setup/` | while the project is set up | the host files of the setup, as those of the job, in a folder for each step (`1` the check, `2` the script, `3` the check again); `going` marks one in progress |
 | `out.log` | while it runs | all of its output (the relay gets it in pieces, 32 MiB at most) |
 | `host.json`, `host.pid`, `child.pid`, `stream.bin`, `exit` | by the worker and the job's host | the command in its host (above) |
 | `running.json` | while the command runs, every few seconds | where the worker stands with it: processors, memory, time limit, how far the output was read and sent, a stop it asked for (`job::RunInfo`) |
@@ -567,7 +567,9 @@ caches") and is never busy while no job runs.
 **A project's `[setup]`** travels with every job (`JobSpec::setup`: shell, script, check,
 timeout -- the one for the worker's system). The worker (`worker/src/setup.rs`) runs it before
 the job's command, on the job's processors, through a host process like a job's, with the same
-limits and folders and 30 minutes of its own unless it names a limit (`SETUP_SECS`; the check 5).
+limits and 30 minutes of its own unless it names a limit (`SETUP_SECS`; the check 5). It may write
+where a job may but for the job's folder, of which each step has a part of its own: what one
+leaves running cannot change what the next host is told to start.
 The check goes first: where it ends with 0, nothing runs. After the script it runs again, and a
 setup that did not bring what it looks for ends the job as `error`. That a setup ran is written
 in two places, `<slot>/setup.json` and `c-tools/shared/setup/<project id>.json`, with a hash of
@@ -632,7 +634,8 @@ Tailscale and its like live), looked at again every 15 seconds, on the port that
 first free one from 7701 to 7709. `WorkerStatus` tells `lan`, `direct_port` and `direct_fp` (the
 certificate's SHA-256). A client has to show the key `HKDF(pair key, "build-balancer/direct/v1")`
 in the TLS 1.3 handshake; a wrong one is counted for its address, and after five the address is
-shut out for ten minutes. Twelve connections for each address, 5 seconds for a handshake, 17 MiB
+shut out for ten minutes; the right one clears the count. Twelve connections for each address,
+eight of them in their handshake for one client address, 5 seconds for all of a handshake, 17 MiB
 for a request. It answers `/v1/info`, `/v1/blobs/has|put|get`, `POST /v1/ch/<its inbox>` and
 `GET`/`DELETE` of its channels, in the relay's words, and nothing else.
 
@@ -663,7 +666,8 @@ folder). A main machine that finds the way gone asks for it at once ("push") and
 from the relay as they come.
 
 **A channel** goes directly while its reader comes back within four seconds. Else the worker
-sends what was not fetched to the relay, in its order, and everything after it. The reader goes
+sends what was not fetched to the relay, in its order, and everything after it; so it does when
+4 MiB wait and nothing of it is taken for ten seconds. The reader goes
 on there; messages it had already are known by their nonce. An order that came directly and
 through the relay is done once, by its nonce, too.
 
@@ -906,12 +910,13 @@ one that is listened at.
   read. Typed and written bytes are two streams, each message says at which place of its stream
   it begins: one that comes twice changes nothing, a gap ends the session instead of leaving a
   hole. What is typed counts only with the `run` the worker drew for that shell, so an order
-  read again after a restart types nothing. The worker has 256 KiB on their way at most beyond
-  what the main machine has taken (`seen`) and holds as much again; then the shell waits, as for
-  a slow screen. Typed bytes go the other way with 64 KiB. After a Ctrl+C the worker reads on for
-  three seconds whatever comes: a Windows console whose output is stuck hears no key. Three
-  threads a session (send, read, write), so neither a shell that reads nothing nor a slow relay
-  holds up the worker's inbox. It ends with the shell, with `stop`, 45 s after the last order
+  read again after a restart types nothing, and starts no shell either (`State::seen`). The
+  worker has 256 KiB on their way at most beyond what the main machine has taken (`seen`) and
+  holds as much again; then the shell waits, as for a slow screen. Typed bytes go the other way with 64 KiB. After a Ctrl+C the worker reads on for
+  three seconds whatever comes: a Windows console whose output is stuck hears no key. Four
+  threads a session: send, read, write, so neither a shell that reads nothing nor a slow relay
+  holds up the worker's inbox, and one that ends it and sends nothing, so a relay that never
+  answers keeps no shell alive. It ends with the shell, with `stop`, 45 s after the last order
   (each side says something every 8 s), when `Config::terminal` is switched off and with the
   worker. On Windows a job object ends what was started in it; on Linux and macOS the shell
   leads a session of its own, whose processes get SIGHUP and, half a second later, SIGKILL --
@@ -922,7 +927,8 @@ one that is listened at.
   asked for lines: JFLib's `ui.terminal` knows no cursor addressing. It leaves out on purpose
   what would give a program there a hold on this machine: setting the clipboard (OSC 52),
   reading back the title. A pasted text loses its control characters, so it cannot end the
-  bracketed paste itself.
+  bracketed paste itself. `bb shell` gives the terminal it runs in what comes as it is, but for
+  such strings: of `ESC ]` only titles, colours and links pass, `ESC P`, `X`, `^` and `_` never.
 - **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the app's
   `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`, `get`,
   `mkdir`, `stop`) and a folder below the one the worker shares. Each is served on a thread of

@@ -1487,15 +1487,9 @@ pub(crate) fn order(w: &Arc<Worker>, v: &Value) {
 /// The main machine's change to what this machine lends: checked as `bb-worker config` checks
 /// its options, written to worker.json, taken over at once, and told back in the status.
 fn set_offer(w: &Worker, change: &OfferChange) {
-    if !change.id.is_empty() {
-        // an order read again after a restart must not undo what was set here since
-        let mut st = w.state.lock();
-        if st.seen.contains(&change.id) {
-            return;
-        }
-        st.seen.push(change.id.clone());
-        let extra = st.seen.len().saturating_sub(2000);
-        st.seen.drain(..extra);
+    // (an order read again after a restart must not undo what was set here since)
+    if !change.id.is_empty() && !w.state.lock().first_time(&change.id) {
+        return;
     }
     let result = (|| -> Result<Config, String> {
         // the settings as they are on disk: changed here a moment ago (the app, bb-worker
@@ -1540,12 +1534,10 @@ fn take_job(w: &Arc<Worker>, mut spec: JobSpec) {
     }
     {
         let mut st = w.state.lock();
-        if st.seen.contains(&spec.id) {
-            return; // delivered twice
+        // delivered twice, or a shared one that runs elsewhere already
+        if !st.first_time(&spec.id) || !spec.shared.is_empty() && st.taken.contains(&spec.id) {
+            return;
         }
-        st.seen.push(spec.id.clone());
-        let extra = st.seen.len().saturating_sub(2000);
-        st.seen.drain(..extra);
     }
     // a job whose folder exists was taken before (the worker stopped before it could note the
     // inbox position): it waits, runs or ended already

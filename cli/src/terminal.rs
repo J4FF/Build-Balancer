@@ -1,7 +1,8 @@
 // terminal -- bb shell WORKER: this terminal becomes the worker's
 //
 // At a terminal every key goes to the machine there (also Ctrl+C) and what comes back to the
-// screen as it is; "Enter ~ ." leaves, as with ssh, "~~" after Enter types one "~".  When
+// screen as it is, but for what would reach beyond it (this machine's clipboard: Screen);
+// "Enter ~ ." leaves, as with ssh, "~~" after Enter types one "~".  When
 // standard input or output is no terminal (`echo uptime | bb shell NAME`), its lines are the
 // commands and nothing but their output comes back: no prompt, no colours.  Either way the exit
 // code is the shell's.
@@ -206,6 +207,26 @@ struct Screen {
     region: bool,
     /// the start of a sequence or a character whose rest has not come yet
     rest: Vec<u8>,
+    /// in the middle of a string that is left out
+    leaving_out: bool,
+}
+
+/// What a program may tell the terminal in a string of its own (ESC ] N ; ..): the title, the
+/// colours, a link.  Nothing else -- 52 and others write this machine's clipboard, some terminals
+/// take whole files that way -- and no other kind of string (ESC P, X, ^, _), as in the app.
+const SAID: &[u32] = &[0, 1, 2, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 104, 105, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119];
+
+/// How long such a string's head is (`b`: from its ESC on), and whether the string may pass.
+/// None: its number has not come whole yet.
+fn said(b: &[u8]) -> Option<(usize, bool)> {
+    let digits = b[2..].iter().take_while(|c| c.is_ascii_digit()).count();
+    // (whatever else stands there is no number for some terminals and passed over by others)
+    let ends = match &b[2 + digits..] {
+        [] | [0x1b] if digits <= 3 => return None,
+        after => matches!(after, [b';' | 0x07, ..] | [0x1b, b'\\', ..]),
+    };
+    let n = core::str::from_utf8(&b[2..2 + digits]).ok().and_then(|n| n.parse().ok());
+    Some((2 + digits, ends && n.is_some_and(|n| SAID.contains(&n))))
 }
 
 /// modes that are on in a terminal nobody touched: lines wrap, the cursor blinks
@@ -223,12 +244,67 @@ impl Screen {
         let mut i = 0;
         while i < all.len() {
             let b = all[i];
+            if self.leaving_out {
+                // (it ends with BEL or ESC \, and where anything else begins with an ESC)
+                match (b, all.get(i + 1)) {
+                    (0x1b, None) => {
+                        self.rest = all.split_off(i);
+                        break;
+                    }
+                    (0x1b, Some(b'\\')) => (i, self.leaving_out) = (i + 2, false),
+                    (0x1b, _) => self.leaving_out = false,
+                    _ => (i, self.leaving_out) = (i + 1, !matches!(b, 0x07 | 0x18 | 0x1a)),
+                }
+                continue;
+            }
             let len = match b {
                 0x1b => match all.get(i + 1) {
                     None => 0,
-                    Some(b'[') => all[i + 2..].iter().position(|c| (0x40..=0x7e).contains(c)).map_or(0, |n| n + 3),
-                    Some(_) => 2,
+                    // (an ESC or a control character of 8 bits in it begins another one)
+                    Some(b'[') => {
+                        let n = 2 + all[i + 2..].iter().take_while(|c| matches!(c, 0..=0x1a | 0x1c..=0x3f | 0x7f)).count();
+                        match all.get(i + n) {
+                            None => 0,
+                            Some(0x1b | 0x80..) => n,
+                            Some(_) => n + 1,
+                        }
+                    }
+                    Some(b']') => match said(&all[i..]) {
+                        None => 0,
+                        Some((n, true)) => n,
+                        Some((n, false)) => {
+                            (i, self.leaving_out) = (i + n, true);
+                            continue;
+                        }
+                    },
+                    Some(b'P' | b'X' | b'^' | b'_') => {
+                        (i, self.leaving_out) = (i + 2, true);
+                        continue;
+                    }
+                    // (another character set, where parts of a letter are control characters)
+                    Some(b'%') if all.len() > i + 2 => {
+                        i += 3;
+                        continue;
+                    }
+                    Some(b'%') => 0,
+                    Some(0x20..=0x7e) => 2,
+                    // (a terminal passes over what stands between an ESC and its letter: without
+                    // the ESC nothing comes of it)
+                    Some(_) => {
+                        i += 1;
+                        continue;
+                    }
                 },
+                // the same strings with a control character of 8 bits instead of the ESC: nobody
+                // writes those any more, so none of them passes
+                0x80..=0x9f => {
+                    i += 1;
+                    continue;
+                }
+                0xc2 if all.get(i + 1).is_some_and(|c| (0x80..=0x9f).contains(c)) => {
+                    i += 2;
+                    continue;
+                }
                 0xc2..=0xf4 => {
                     let want = 2 + (b >= 0xe0) as usize + (b >= 0xf0) as usize;
                     let have = all[i + 1..].iter().take(want - 1).take_while(|c| **c & 0xc0 == 0x80).count();

@@ -20,7 +20,7 @@
 //   bb jobs | status JOB | logs JOB [-f] | wait JOB.. | cancel JOB | fetch JOB | forget JOB
 //   bb urgent JOB                 a job that waits goes before those that are not urgent
 //   bb clean [-w WORKER | --all]  remove what a worker (every worker) keeps of the project
-//   bb notify [--url URL] [--test] [--off]   what the app tells the person here, and their phone's address
+//   bb notify [--url URL|-] [--test] [--off] what the app tells the person here, and their phone's address
 //   bb update [--check] [-w WORKER | --workers | --all]   the newest release: for this machine,
 //                                 for workers (they fetch it themselves and start again), or both
 //   bb relay                      what the relay holds
@@ -141,7 +141,8 @@ fn usage() -> String {
          bb update -w NAME | --workers | --all have a worker, all workers, or them and this machine update\n\
          bb notify                             what the app tells you (jobs that ended, machines that are gone)\n\
          \x20   --url URL            ... on your phone, too: an ntfy topic, or a Discord webhook\n\
-         \x20                        (--kind ntfy|discord where the address does not show which)\n\
+         \x20                        (--kind ntfy|discord where the address does not show which;\n\
+         \x20                        --url -: from standard input, not in the shell's history)\n\
          \x20   --test               send a message there      --off   forget the address\n\
          \n\
          bb relay                              what the relay holds\n\

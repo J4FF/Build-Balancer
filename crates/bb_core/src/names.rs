@@ -1,6 +1,7 @@
 // names -- what a machine of the fleet may be called
 //
 //   check(name)   the name as it is kept (no blanks around it), or why it cannot be one
+//   mended(name)  one that can be one, for a machine that calls itself something else
 //   same(a, b)    whether two names mean the same machine: case does not count
 //
 // The rule, for every program: the name the main machine has for a worker (its workers.json) is
@@ -34,6 +35,14 @@ pub fn check(name: &str) -> Result<String, String> {
         return Err(format!("\"{}\" means every machine or any of them, so none can be called that", name));
     }
     Ok(String::from(name))
+}
+
+/// What a machine is called that is just being paired, and calls itself `name`: a bad name is no
+/// reason not to pair it.
+pub fn mended(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    let clean: String = clean.trim_start_matches(|c: char| c == '-' || c.is_whitespace()).chars().take(MAX).collect();
+    check(&clean).unwrap_or_else(|_| String::from("worker"))
 }
 
 pub fn same(a: &str, b: &str) -> bool {

@@ -52,6 +52,17 @@ check "a setup that fails ends the job with an error" 1 $?
 check "the error names the setup and its exit code" 1 "$(grep -c '"error": "the project.s setup failed on this machine (exit code 3)' "$work/setup.json")"
 check "its output is in the job's log, the job's own is not there" "1 0" "$(grep -c 'no-such-luck *["\\]' "$work/setup.json") $(grep '"log_tail"' "$work/setup.json" | grep -c the-job-ran)"
 
+# where jobs are held to their folders: a setup does not reach the files the job's own process is
+# started from; the job may write into that folder as before
+place=$("$bb" workers --json | grep -A3 '"limits_held_by"' | grep '"disk"' | sed 's/.*: "\(.*\)".*/\1/')
+if [ "$win" != 1 ] && [ -n "$place" ] && [ "$place" != quota ]; then
+    cp "$work/project.ini" "$ini"
+    into="$work/worker/jobs/\$BB_JOB_ID"
+    printf '\n[setup]\nsh = echo x >"%s/by-setup" || echo held-one; echo x >"%s/setup/going" || echo held-two; echo setup-%s\n' "$into" "$into" "went-on" >>"$ini"
+    "$bb" run -q --sh "[ ! -e \"$into/by-setup\" ] && echo x >\"$into/by-job\" && echo the-job-may" >/dev/null 2>&1
+    check "a setup writes nothing into the job's own folder ($place), the job does" "1 1 1 1" "$(says last '^held-one') $(says last '^held-two') $(says last '^setup-went-on') $(says last '^the-job-may')"
+fi
+
 # a check that still finds nothing afterwards is an error
 setup_ini 4 0 "check = exit 1"
 "$bb" run -q --sh "exit 0" >"$work/check.out" 2>&1

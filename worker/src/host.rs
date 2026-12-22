@@ -167,7 +167,7 @@ pub fn running(data_dir: &str) -> Vec<u32> {
     for e in plat::fs::read_dir(&root).unwrap_or_default() {
         let jd = plat::fs::join(&root, &e.name);
         // (its command's, or its project's setup before that)
-        for dir in [path(&jd, "setup"), jd] {
+        for dir in crate::setup::steps(&jd).into_iter().chain([jd]) {
             if plat::file_exists(&path(&dir, "exit")) != 1
                 && let Some((pid, start)) = read_id(&dir, "host.pid")
                 && bb_exec::sys::alive(pid, start)

@@ -120,12 +120,43 @@ pub const TOOL_CACHE_NAME: &str = "tool caches (cargo, npm, pip ...)";
 record! {
     pub struct State {
         pub inbox_after: u64,
-        /// the newest job ids taken, so an order that arrives twice runs once
+        /// the newest ids of the main machine's orders (jobs, changes, names, terminals), so one
+        /// that arrives twice is done once
         pub seen: Vec<String>,
+        /// shared jobs another worker said it has, before they arrived here.  Apart from `seen`:
+        /// whatever a worker of the fleet says pushes none of the main machine's out of there
+        pub taken: Vec<String>,
         /// the worker id of the pairing this is about ("": written before 0.1.15).  A worker
         /// that still runs while the machine is paired anew may write its position once more,
         /// and in the new inbox that would hide the first orders.
         pub worker: String,
+    }
+}
+
+/// how many are kept of State::seen and State::taken
+const SEEN_MAX: usize = 2000;
+const TAKEN_MAX: usize = 500;
+
+fn note(list: &mut Vec<String>, max: usize, id: &str) -> bool {
+    if list.iter().any(|x| x == id) {
+        return false;
+    }
+    list.push(String::from(id));
+    let extra = list.len().saturating_sub(max);
+    list.drain(..extra);
+    true
+}
+
+impl State {
+    /// Whether an order of the main machine's comes for the first time: one read again after a
+    /// restart, or brought once more by the relay, is not done again.
+    pub fn first_time(&mut self, id: &str) -> bool {
+        note(&mut self.seen, SEEN_MAX, id)
+    }
+
+    /// another worker has this shared job, which is not here yet
+    pub fn took(&mut self, id: &str) {
+        note(&mut self.taken, TAKEN_MAX, id);
     }
 }
 

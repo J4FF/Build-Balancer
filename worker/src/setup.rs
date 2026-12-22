@@ -183,7 +183,7 @@ pub struct At<'a> {
     /// the variables of the job's command but the job's own (JobSpec::env) and PATH
     pub env: &'a [(String, Option<String>)],
     pub low_priority: bool,
-    /// the folders it may write to (HostSpec::writable)
+    /// the folders it may write to (HostSpec::writable; none: anywhere), but for the step's own
     pub writable: &'a [String],
 }
 
@@ -253,7 +253,7 @@ fn set_up(at: &At, dir: &str, key: &str, done: &mut Done) -> Result<Ready, Strin
     // project had to run, a changed one does as well: the check may only know the old needs)
     if !setup.check.is_empty() && (before.key == key || !before.ran) {
         job::set_state(at.w, at.r, at.em, proto::ST_SETUP, String::from("looks whether it is there already"));
-        match step(at, dir, &setup.check, proto::SETUP_CHECK_SECS, tools, LogBuf::mute())? {
+        match step(at, &plat::fs::join(dir, "1"), &setup.check, proto::SETUP_CHECK_SECS, tools, LogBuf::mute())? {
             (Flow::HandedOver, ..) => return Ok(Ready::HandedOver),
             (_, d, _) if d.state == proto::ST_CANCELLED => {
                 (done.state, done.error) = (d.state, d.error);
@@ -277,7 +277,7 @@ fn set_up(at: &At, dir: &str, key: &str, done: &mut Done) -> Result<Ready, Strin
     log.push(true, format!("[build balancer] sets the project up, once on this machine: {}\n", line).as_bytes());
     let (t0, rust) = (tick_ms(), rust_state(at.cache));
     let limit = if setup.timeout == 0 { proto::SETUP_SECS } else { setup.timeout };
-    let (flow, d, said) = step(at, dir, &setup.script, limit, tools, log)?;
+    let (flow, d, said) = step(at, &plat::fs::join(dir, "2"), &setup.script, limit, tools, log)?;
     if flow == Flow::HandedOver {
         return Ok(Ready::HandedOver);
     }
@@ -302,7 +302,7 @@ fn set_up(at: &At, dir: &str, key: &str, done: &mut Done) -> Result<Ready, Strin
     let rust = rust != rust_state(at.cache) && plat::file_exists(&plat::fs::join(at.cache, "rustup")) == 2;
     let tools = Tools { first: true, rust: tools.rust || rust };
     if !setup.check.is_empty() {
-        match step(at, dir, &setup.check, proto::SETUP_CHECK_SECS, tools, LogBuf::mute())? {
+        match step(at, &plat::fs::join(dir, "3"), &setup.check, proto::SETUP_CHECK_SECS, tools, LogBuf::mute())? {
             (Flow::HandedOver, ..) => return Ok(Ready::HandedOver),
             (_, d, _) if d.state == proto::ST_CANCELLED => {
                 (done.state, done.error) = (d.state, d.error);
@@ -327,7 +327,9 @@ fn set_up(at: &At, dir: &str, key: &str, done: &mut Done) -> Result<Ready, Strin
 }
 
 /// Run one script of the setup to its end, as the job's command would run -> how it ended, and
-/// how much of the job's log there is then (written, sent).
+/// how much of the job's log there is then (written, sent).  `dir`: a folder of this step's own,
+/// and the only one of the job's it may write to: what a step leaves running must not reach the
+/// files that tell the host of the next one, or of the job, what to start and where it may write.
 fn step(at: &At, dir: &str, text: &str, limit: u64, tools: Tools, mut log: LogBuf) -> Result<(Flow, Done, (u64, u64)), String> {
     let r = at.r;
     let command = bb_exec::script(dir, &r.spec.setup.shell, text)
@@ -335,8 +337,12 @@ fn step(at: &At, dir: &str, text: &str, limit: u64, tools: Tools, mut log: LogBu
     let mut env: Vec<EnvVar> = at.env.iter().filter_map(|(k, v)| v.as_ref().map(|v| EnvVar { name: k.clone(), value: v.clone() })).collect();
     env.extend(variables(at.cache, tools).into_iter().map(|(name, value)| EnvVar { name, value }));
     let mut info = RunInfo { cpu: r.cpu, mask: r.mask, ram: r.ram, started: now(), deadline: now() + limit as i64, limit, held: !at.writable.is_empty(), ..RunInfo::default() };
+    let mut writable = at.writable.to_vec();
+    if !writable.is_empty() {
+        writable.push(String::from(dir));
+    }
     let started = command.and_then(|(program, args)| {
-        let host_spec = HostSpec { program, args, cwd: String::from(at.tree), env, affinity: r.mask, low_priority: at.low_priority, writable: at.writable.to_vec() };
+        let host_spec = HostSpec { program, args, cwd: String::from(at.tree), env, affinity: r.mask, low_priority: at.low_priority, writable };
         job::start_host(at.w, r, dir, &host_spec)
     });
     let h = match started {
@@ -373,19 +379,27 @@ pub fn cut_off(jd: &str) -> bool {
     if plat::file_exists(&plat::fs::join(&dir, "going")) != 1 {
         return false;
     }
-    let alive = |name: &str| host::read_id(&dir, name).filter(|(pid, start)| bb_exec::sys::alive(*pid, *start));
-    put_file(&host::path(&dir, "stop"), b"1");
     let end = tick_ms() + 15_000;
-    while alive("host.pid").is_some() {
-        if tick_ms() > end {
-            // (it does not end: a second one beside it would write the same files)
-            return false;
+    for step in steps(jd) {
+        let alive = |name: &str| host::read_id(&step, name).filter(|(pid, start)| bb_exec::sys::alive(*pid, *start));
+        put_file(&host::path(&step, "stop"), b"1");
+        while alive("host.pid").is_some() {
+            if tick_ms() > end {
+                // (it does not end: a second one beside it would write the same files)
+                return false;
+            }
+            plat::sleep_ms(50);
         }
-        plat::sleep_ms(50);
-    }
-    if let Some((pid, _)) = alive("child.pid") {
-        bb_exec::sys::kill_group(pid);
+        if let Some((pid, _)) = alive("child.pid") {
+            bb_exec::sys::kill_group(pid);
+        }
     }
     bb_core::util::remove_tree(&dir);
     true
+}
+
+/// the folders of a job's setup steps, each with the files of its host (host.rs)
+pub fn steps(jd: &str) -> Vec<String> {
+    let dir = plat::fs::join(jd, "setup");
+    plat::fs::read_dir(&dir).unwrap_or_default().iter().map(|e| plat::fs::join(&dir, &e.name)).filter(|p| plat::file_exists(p) == 2).collect()
 }
