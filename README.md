@@ -227,7 +227,16 @@ machine run on: each runs in a process of its own, and the new version takes it 
 version, and **Install update** next to an older one has that machine fetch the new release
 itself and start again with it -- whether the worker runs in the app, in a terminal or as a
 service on Linux. From a terminal: `bb update --workers`. A machine that still runs 0.1.0 or
-0.1.1 is named instead of asked: it needs the install line once more.
+0.1.1 is named instead of asked: it needs the install line once more. Where an update did not
+work, the machine's card and `bb workers` say why, and what to do there.
+
+**A server set up before 0.1.17** needs somebody there once more. Its programs are root's
+(`/usr/local/bin`) and its worker is not, so that worker could not replace them. This brings
+it up to date, stops no job, and from then on it updates itself on the main machine's word:
+
+```sh
+curl -fsSL https://github.com/J4FF/Build-Balancer/releases/latest/download/install.sh | sudo sh
+```
 
 **In a terminal:**
 
@@ -930,6 +939,13 @@ folder in the home folder or a fixed path in `/tmp` is refused on Linux and macO
   terminal (`bb shell`) is held to nothing but the worker's user, and the direct connection
   opens a port: both are off until the machine's owner allows them there. The main machine
   cannot.
+- **Updates of a server.** Where a worker's service runs as a user and its programs are root's,
+  that user cannot replace them. It can only say that there is something to fetch: a systemd unit
+  of root's (`buildbalancer-worker-update`) then looks for the newest release itself, checks it
+  and puts it in place. It reads nothing the worker wrote and writes nothing into the worker's
+  folder. It is there only where nobody but root can write to the programs' folder, and the
+  system looks at that again each time before it starts anything. Who does not want it: `sudo
+  systemctl disable --now buildbalancer-worker-update.path`.
 - **The relay** sees who is online, sizes and timing -- not content. Jobs, logs, status and
   every file are sealed between main machine and worker (X25519, XChaCha20-Poly1305); file
   content is addressed by a keyed hash, so the relay cannot even test a guess of a file
@@ -998,7 +1014,7 @@ The tests, all of which the CI (`.github/workflows/ci.yml`) runs on Windows, Lin
 | --- | --- |
 | `crates/bb_core` | protocol records, end-to-end encryption, pairing, the relay client |
 | `crates/bb_sync` | a folder as a tree of encrypted blobs: scan, ignore rules, upload, apply |
-| `crates/bb_exec` | processes under limits: CPU pinning, priority, memory measuring, tool detection; the programs as services |
+| `crates/bb_exec` | processes under limits: CPU pinning, priority, memory measuring, tool detection; the programs as services, and how root's come to a new release |
 | `crates/bb_update` | a newer release: found at the project's releases, fetched, checked, put in the programs' place |
 | `relay` | `bb-relay`: devices, pairing slots, channels, blob store |
 | `worker` | `bb-worker` and the library behind it (`bb_worker`): the engine with inbox, scheduler, job execution and watchdogs; pairing; cleaning up |
@@ -1058,7 +1074,8 @@ main machine and worker on the one runner:
   when the update is asked for (it runs on and the new worker takes it over, one that arrives
   meanwhile runs after the restart), a worker whose programs someone else's update replaced, an update that was
   cut short (it is taken back at the next start; where a program is in the way, what it
-  kept stays until it can be), a download that does not match its checksum.
+  kept stays until it can be), a worker that may not replace its programs (the main machine is
+  told why, and it works on), a download that does not match its checksum.
 - The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing, a
   picture of another machine's screen, its remote control window with clicks, the wheel,
   keys and zoom, text pasted and copied there, a terminal, files dropped on a machine, beside
@@ -1073,7 +1090,9 @@ main machine and worker on the one runner:
   -- and the install line run again on that server replaces the programs and starts the
   relay again with them (`service install` on a service that is there installs nothing
   twice); the worker's service is left running and starts again by itself when its program
-  is replaced.
+  is replaced; a worker whose programs are root's has the system replace them on the main
+  machine's word while a job runs on, the main machine is told when that fails, and nothing of
+  it is installed where others than root could put a program in that place.
 
 **By hand on Windows**, the app against a real relay: pairing through the window, a job on
 the worker inside the app, the project appearing and going with one click. The app lending

@@ -111,8 +111,16 @@ if [ "$action" != relay ] && service_runs bb-relay; then
 fi
 if service_runs bb-worker; then
     say "Note: a worker runs here as a service.  If its program is the one in $dir, it sees the new one by"
-    say "      itself and starts again with it (its running jobs run on where the service was installed"
-    say "      by 0.1.9 or later; sudo $dir/bb-worker service install lets an older one do that, too)."
+    say "      itself and starts again with it."
+    if [ "$(id -u)" = 0 ]; then
+        # this stops nothing: a service from an older version learns what it lacks -- to let its
+        # jobs run on meanwhile (0.1.9), and to come to new releases by itself (0.1.17).  What it
+        # says is shown also when it went well: why the second cannot be is part of that.
+        "$dir/bb-worker" service install || say "Note: the worker's service could not be brought up to date (see above)."
+    else
+        say "      Once, for a service from before 0.1.17 whose programs are root's -- its jobs run on meanwhile,"
+        say "      and it comes to new releases by itself from then on:  sudo $dir/bb-worker service install"
+    fi
     say "      A service that was installed from another folder still has the program there: run this"
     say "      line the way it was run then (with sudo for /usr/local/bin).  And a worker from before 0.1.2"
     say "      does not start again by itself; that one needs, once -- it ends a job that runs:"

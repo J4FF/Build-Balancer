@@ -242,6 +242,8 @@ pub fn view_json(v: &WorkerView) -> Value {
     if let Some(h) = crate::direct::hint(v) {
         o.insert("direct_hint", j::s(&h));
     }
+    // why the update it was asked for did not work ("": it did, or it is too old to say)
+    o.insert("update_error", j::s(&s.update_error));
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
     // (more jobs wait there than its status names)
@@ -368,9 +370,16 @@ pub fn table(views: &[WorkerView]) -> String {
         if let Some(h) = hint(v) {
             out += &format!("\n{}: {}\n", v.paired.name, h);
         }
-        if let Some(s) = v.status.as_ref().filter(|s| older(&s.version)) {
+        if let Some(s) = v.status.as_ref().filter(|s| !s.update_error.is_empty()) {
+            out += &format!("\n{}: runs version {}, and its update did not work: {}\n", v.paired.name, s.version, s.update_error);
+        } else if let Some(s) = v.status.as_ref().filter(|s| older(&s.version)) {
             let how = if bb_update::can_update_itself(&s.version) {
-                format!("`bb update -w {}` has it fetch the newest release and start again.", v.paired.name)
+                let mut how = format!("`bb update -w {}` has it fetch the newest release and start again.", v.paired.name);
+                // (one that says why it does not: from 0.1.17 on)
+                if s.os == "linux" && !s.knows_update_error() {
+                    how += "\n  Does it stay on that version?  A service whose programs are root's (/usr/local/bin) could not\n  replace them before 0.1.17, nor say so.  Once, on that machine:  sudo bb-worker update";
+                }
+                how
             } else {
                 // it would take the order and do nothing: only from this version on a program knows it
                 format!("It cannot update itself yet (that came with {}): run the install line there once more ({}#set-it-up-in-three-steps).", bb_update::FIRST, bb_core::REPOSITORY)

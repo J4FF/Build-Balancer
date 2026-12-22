@@ -828,6 +828,14 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
             }
         }
         ui.box_end();
+        // (it was asked to, and says why it could not: often something to do on that machine)
+        if !s.update_error.is_empty() {
+            ui.box_begin(0, BOX_H, 10);
+            ui.badge(BADGE_WARN, t("Update ging nicht"));
+            ui.next_size(-1, 0);
+            ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &s.update_error);
+            ui.box_end();
+        }
     }
 
     if let Some(s) = &v.status {

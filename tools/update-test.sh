@@ -52,6 +52,7 @@ cleanup() {
         pkill -9 -f "$tag" 2>/dev/null
     fi
     sleep 1
+    [ "$win" = 1 ] || chmod u+w "$inst" 2>/dev/null
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -248,6 +249,34 @@ check "a worker whose program another update replaced starts again by itself" ye
 check "... and is back as well" hello "$(says "echo hello")"
 # (a worker whose follower does not come up works on -- and passes for one that started again)
 check "every worker that started again came up at the first try" 0 "$(grep -c "did not start" "$work/worker.out")"
+
+# --- a worker whose programs are not its own to replace (root's, in /usr/local/bin) works on,
+# and the main machine is told why, and what to do -- until it can
+if [ "$win" = 1 ]; then
+    shut() { icacls "$(cygpath -w "$inst")" /deny '*S-1-1-0:(WD,AD)' >/dev/null; }
+    open() { icacls "$(cygpath -w "$inst")" /remove:d '*S-1-1-0' >/dev/null; }
+else
+    shut() { chmod a-w "$inst"; }
+    open() { chmod u+w "$inst"; }
+fi
+if [ "$win" = 0 ] && [ "$(id -u)" = 0 ]; then
+    echo "      (root may write everywhere: a worker that may not is not tried)"
+else
+    not_updated() { "$bb" workers | grep "its update did not work"; }
+    fine_again() { [ -z "$(not_updated)" ] && echo yes; }
+    shut
+    mark
+    "$bb" update -w update-worker >/dev/null
+    check "a worker that cannot replace its programs says so" 1 "$(wait_for 60 not_updated | grep -c "not this worker's to replace.  Once, on that machine")"
+    check "... with the command that does" 1 "$(not_updated | grep -cE 'bb-worker(\.exe")? update$')"
+    check "... also as JSON" 1 "$("$bb" workers --json | grep -c '"update_error": "the programs in ')"
+    check "... tries it no second time" 0 "$(count "trying again in a minute: the programs in")"
+    check "... and works on" hello "$(says "echo hello")"
+    open
+    "$bb" update -w update-worker >/dev/null
+    check "... until it can: then it updates" yes "$(wait_for 150 restarted)"
+    check "... and nothing is said any more" yes "$(wait_for 30 fine_again)"
+fi
 
 # --- a download that does not match its checksum changes nothing
 before=$(cksum <"$bb")

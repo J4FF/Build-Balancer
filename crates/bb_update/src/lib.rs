@@ -5,6 +5,7 @@
 //                                the release's SHA256SUMS, and put its programs in the place of
 //                                the ones in `dir` -- also of the one that is running
 //   own_dir()                    the folder the running program lies in
+//   writable(dir)                whether this user can replace the programs there
 //   restart(args)                start the program file that is there now, with these arguments
 //   tidy(dir)                    remove what an update left behind (the files it replaced)
 //   at_start()                   for every program's start: tidy its folder, and remember the
@@ -201,6 +202,15 @@ pub fn own_dir() -> Option<String> {
     // Linux names a program that was replaced while it runs "PATH (deleted)"
     let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
     Some(String::from(plat::fs::parent(exe))).filter(|d| !d.is_empty())
+}
+
+/// Whether this user can put files into `dir`, as an update has to.  (Asked by doing it: the
+/// folder's rights alone do not say it -- a list of its own, a drive that is read only.)
+pub fn writable(dir: &str) -> bool {
+    let probe = plat::fs::join(dir, ".buildbalancer-update.probe");
+    let writable = plat::write_file(&probe, b"");
+    plat::delete(&probe);
+    writable
 }
 
 /// the base name of a path inside an archive
@@ -506,13 +516,10 @@ fn put(dir: &str, programs: &[(String, &[u8])]) -> Result<(), String> {
     let Some(_lock) = held else {
         // No lock: another update works here right now -- or the folder, or the lock's file
         // in it, is not this user's to write to, which says nothing about another update.
-        let probe = plat::fs::join(dir, ".buildbalancer-update.probe");
-        let writable = plat::write_file(&probe, b"");
-        plat::delete(&probe);
         // (a lock that is held leaves its file to be opened; Windows holds one by having the
         // file open alone, and there the two cannot be told apart)
         let foreign = !cfg!(windows) && plat::File::open(&lock_path(dir), plat::FO_RW).is_none();
-        return Err(if writable && !foreign { format!("another update is at work in {}: try again in a moment", dir) } else { denied("the programs") });
+        return Err(if writable(dir) && !foreign { format!("another update is at work in {}: try again in a moment", dir) } else { denied("the programs") });
     };
     // What an update before this one left goes first -- and one that was cut short is taken
     // back first: a new one on top of it would bury the old programs it kept.

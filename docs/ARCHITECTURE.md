@@ -214,7 +214,9 @@ service is stopped and started again with the program that is there now (a relay
 job; the machines reconnect), keeps the settings it was installed with, and says what it
 runs -- a relay notes its version beside its address, so a service that starts another file
 than the one that was just replaced is seen. The worker's service is not stopped: a worker
-sees that its program was replaced and starts again by itself (Updating, below).
+sees that its program was replaced and starts again by itself (Updating, below). What a
+service from an older version lacks is added: `KillMode=process`, and the units that replace
+root's programs.
 
 On Windows the service does not start the program in the folder it was installed from but a
 copy in `%ProgramFiles%\<service>\` (JFLib: a program in a folder of the user's could be
@@ -277,7 +279,33 @@ The engine hands over (`Engine::hand_over`): each job's thread saves where it st
 (`running.json`) and leaves the job running, and the next worker takes it over. Jobs that
 arrive meanwhile are taken and wait -- on disk, too -- and run after the restart, or at once
 when the update did not happen. An update that fails (a download can) is tried again a few
-times, a minute apart.
+times, a minute apart, and the status says why it failed (`WorkerStatus::update_error`), until
+one works or is asked for anew.
+
+**Programs that are not the worker's** (`worker/src/update.rs`, `bb_exec::updater`). `install.sh`
+run by root puts the programs into `/usr/local/bin`, and the worker's service runs as a user
+without rights. That user should not be able to replace them: root starts them, too. So `service
+install` -- and `bb-worker update` as root, and the install line run again -- adds two units:
+`buildbalancer-worker-update.path` watches the file `update.request` in the worker's data folder,
+and when it is written to starts `buildbalancer-worker-update.service`, which is `bb-worker update
+--for-worker` as root. It finds, fetches and checks the release as every update does, and leaves a
+line in `/run/buildbalancer-worker-update` for the worker to read: "ok", or why not. The worker
+does not wait for that with its jobs held back; that its program was replaced it sees as after
+any other update.
+
+What the worker's user gains by it is to have a newer release installed at a time it chooses.
+Root reads nothing that user wrote: the file's text means nothing, only that it was written, and
+the answer goes to a folder only root can write to. It writes nothing into the worker's data
+folder, either, where a link could lead that anywhere: `--for-worker` does not look at a data
+folder at all. And root starts nothing unattended that somebody else could have replaced: where
+the program or any folder on the way to it is not root's alone (`updater::roots_alone`), the
+units are not installed, and `settle::keep_updated` removes those from before. Rights can change
+without any of that running, and the program could not be trusted to notice: so the service's
+`ExecStartPre=` has the system's own shell look at the same things each time (`updater::LOOK`),
+and only then starts it.
+
+Where there are no units -- there, for a package's programs, and for a worker that is no service
+-- the status says what a person has to do on that machine; that is not tried again by itself.
 
 A worker learns that it should update or start again in three ways. The order `update` in
 its inbox (sealed by the main machine like every order) has it fetch the release. The file

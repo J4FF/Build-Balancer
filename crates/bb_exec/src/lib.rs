@@ -18,6 +18,7 @@
 //           measure its memory, end it
 //   tools   which build tools a machine has
 //   svc     the programs as system services, run as the right user
+//   updater new releases for a worker's service whose programs are root's
 //   Cores   which processors are lent and which of them a running job holds
 //   CpuMeter  how busy the whole machine is
 #![no_std]
@@ -41,6 +42,7 @@ pub mod screen;
 pub mod svc;
 pub mod sys;
 pub mod tools;
+pub mod updater;
 
 pub use load::{Load, LoadMeter, TaskLoad};
 pub use run::{launch, resolve, script, spawn, Proc, ProcTree, Spec};

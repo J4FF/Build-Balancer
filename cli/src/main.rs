@@ -381,7 +381,7 @@ fn update(args: &[String]) -> CmdResult {
             text += "No worker is paired.\n";
         }
         if !names.is_empty() {
-            text += &format!("Asked {} to fetch the newest version: each does it as soon as that cuts no job off, starts again\nand reports back (`bb workers` shows the version; one that is offline does it when it is back).\n", names.join(", "));
+            text += &format!("Asked {} to fetch the newest version: each does it as soon as that cuts no job off, starts again\nand reports back (`bb workers` shows the version, or why it did not work; one that is offline does it when it is back).\n", names.join(", "));
         }
         if !old.is_empty() {
             text += &format!("Not asked: {}.  Versions before {} cannot update themselves yet: run the install line on those\nmachines once more ({}#set-it-up-in-three-steps).\n", old.join(", "), bb_update::FIRST, bb_core::REPOSITORY);

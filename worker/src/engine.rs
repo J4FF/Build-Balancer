@@ -37,6 +37,7 @@ use plat::sync::{Condvar, Mutex};
 use crate::config::{self, Config, State};
 use crate::load::{self, Snapshot};
 use crate::turns::{Fit, Turns};
+use crate::update::Update;
 use crate::{cleanup, direct, job, shared};
 
 /// a job that holds processors right now
@@ -134,6 +135,9 @@ pub struct Worker {
     pub unpaired: AtomicBool,
     /// why the last talk with the relay failed ("" while it works)
     pub relay_error: Mutex<String>,
+    /// why the update it was asked for did not work ("": it did, or none was asked for) --
+    /// told in the status (update.rs)
+    pub update_error: Mutex<String>,
     /// worker.json's time when its settings were taken over last (reload_config)
     settings_time: Mutex<i64>,
     /// the last change of the main machine's to what is lent: its id, and why it was not
@@ -313,18 +317,6 @@ fn restart_asked(text: &str) -> bool {
     text == "now" || bb_update::newer(text, bb_core::VERSION)
 }
 
-/// Bring the programs in this program's folder up to the newest release -> the version that
-/// was installed, or None when they are the newest already.
-pub fn update_programs(say: &mut dyn FnMut(&str)) -> Result<Option<String>, String> {
-    let c = bb_update::check()?;
-    if !c.newer {
-        return Ok(None);
-    }
-    let dir = bb_update::own_dir().ok_or("the program's own folder is unknown")?;
-    bb_update::install(&c.latest, &dir, say)?;
-    Ok(Some(c.latest))
-}
-
 pub fn not_paired(dir: &str) -> String {
     if let Some(why) = bb_core::util::unreadable(&plat::fs::join(dir, "worker.json")) {
         return why;
@@ -411,6 +403,7 @@ impl Engine {
             // read it, a moment ago when it started)
             settings_time: Mutex::new(0),
             offer_reply: Mutex::new((String::new(), String::new())),
+            update_error: Mutex::new(String::new()),
             shot: Mutex::new(Shot::default()),
             live: Mutex::new(crate::live::View::default()),
             live_wake: Condvar::new(),
@@ -712,8 +705,7 @@ pub fn run(dir: &str) -> i32 {
         bb_core::util::out(&format!("{} worker \"{}\" ({}) for main machine \"{}\" through {}\n{}", bb_core::PRODUCT, c.name, c.id, c.main_name, c.relay, config::offer_text(&c)));
     }
     plat::log_info("worker", &format!("version {} started", bb_core::VERSION));
-    // an update that did not work is tried again a few times: a download can fail
-    let (mut tries, mut not_before) = (0u32, RESTARTS_NOT_BEFORE.load(Relaxed));
+    let mut update = Update::new(RESTARTS_NOT_BEFORE.load(Relaxed));
     // (one left from a stop that came while no worker ran is no word to this one)
     plat::delete(&stop_request(dir));
     let (mut next_switch, mut draining) = (0u64, false);
@@ -742,34 +734,32 @@ pub fn run(dir: &str) -> i32 {
             }
             continue;
         }
-        // A newer version: as soon as hold() allows, fetch it (if that is still to do) and start
-        // again.  From the moment that is decided no job starts any more: one that arrives
-        // waits, and runs after the restart.
-        if e.w.restart.load(Relaxed) == 0 || tick_ms() < not_before || !e.hold() {
+        // A newer version that this program cannot put in its place itself: no job waits for
+        // what comes of that.
+        if update.without_a_break(&e.w) {
+            continue;
+        }
+        // ... and one that it can: as soon as hold() allows, fetch it (if that is still to do)
+        // and start again.  From the moment that is decided no job starts any more: one that
+        // arrives waits, and runs after the restart.
+        if e.w.restart.load(Relaxed) == 0 || !update.due() || !e.hold() {
             continue;
         }
         let ready = match e.w.restart.swap(0, Relaxed) {
             0 => false,
             RESTART_ONLY => true,
-            _ => match update_programs(&mut |m| plat::log_info("update", m)) {
+            _ => match crate::update::programs(&mut |m| plat::log_info("update", m)) {
                 Ok(Some(v)) => {
                     plat::log_info("update", &format!("version {} is installed", v));
                     true
                 }
                 Ok(None) => {
                     plat::log_info("update", "asked to update: this is the newest version already");
+                    update.done(&e.w);
                     false
                 }
                 Err(m) => {
-                    tries += 1;
-                    if tries < 4 {
-                        plat::log_warn("update", &format!("the update did not work, trying again in a minute: {}", m));
-                        not_before = tick_ms() + 60_000;
-                        e.w.restart.fetch_max(RESTART_UPDATE, Relaxed);
-                    } else {
-                        plat::log_warn("update", &format!("the update did not work, this version keeps running: {}", m));
-                        tries = 0;
-                    }
+                    update.failed(&e.w, &m, true);
                     false
                 }
             },
@@ -1114,7 +1104,7 @@ fn status(w: &Worker) -> WorkerStatus {
     }
     drives.extend(c.stores.iter().filter(|s| s.disk > 0 && !config::store_there(s)).map(|s| DriveOffer { path: s.path.clone(), lent: s.disk, ..DriveOffer::default() }));
     let lent_disk: u64 = drives.iter().filter(|d| d.there).map(|d| d.lent).sum();
-    let (offer_change, offer_error) = w.offer_reply.lock().clone();
+    let ((offer_change, offer_error), update_error) = (w.offer_reply.lock().clone(), w.update_error.lock().clone());
     let (lent, load) = (w.lent(), w.load.lock().clone());
     // everything that asks the system or takes another lock comes before the scheduler's lock
     let (host, cpu_model, ram_free, cpu_busy) = (plat::net::hostname(), plat::cpu_brand(), bb_exec::sys::mem_available(), w.meter.lock().percent());
@@ -1165,6 +1155,7 @@ fn status(w: &Worker) -> WorkerStatus {
         offer_locked: c.offer_locked,
         offer_change,
         offer_error,
+        update_error,
         shots: !c.no_screenshots,
         shot: w.shot.lock().clone(),
         control: !c.no_screenshots && !c.no_control,
@@ -1465,6 +1456,8 @@ pub(crate) fn order(w: &Arc<Worker>, v: &Value) {
         }
         proto::ORDER_UPDATE => {
             plat::log_info("worker", "the main machine asks for the newest version: it is fetched as soon as that cuts no job off");
+            // (what went wrong the last time is no answer to this)
+            w.update_error.lock().clear();
             // (never less than what is asked already: programs that were replaced stay replaced)
             w.restart.fetch_max(RESTART_UPDATE, Relaxed);
             w.wake.notify_all();

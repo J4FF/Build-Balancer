@@ -336,6 +336,7 @@ Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name d
 Die anderen Geräte	The other machines
 Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss.	“Machines” shows the version of every machine. “Install update” there has it fetch the new version itself and start again – nobody has to walk over.
 Update einspielen	Install update
+Update ging nicht	Update did not work
 Aktualisiert	Updated
 Build Balancer läuft jetzt in Version {}.	Build Balancer now runs version {}.
 Update eingespielt	Update installed

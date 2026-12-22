@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use agent_core::record;
 use bb_core::util::{out, Cli};
 use bb_exec::svc::{self, User};
+use bb_exec::updater;
 use plat::service::ServiceState;
 
 use crate::{cleanup, config, engine};
@@ -238,25 +239,9 @@ fn give_drive(user: &User, path: &str, worker_id: &str) {
     let owner = format!("{}:", user.name);
     let give = |p: &str| matches!(bb_exec::tools::run_brief("chown", &["-h", &owner, p], 10_000), Some((0, _)));
     // (the shared folder last: until then nobody but root can change anything in it)
-    let ok = roots_alone(if made { path } else { &shared }) && plat::mkdir(&own) && give(&own) && (!made || give(&shared));
+    let ok = updater::roots_alone(if made { path } else { &shared }) && plat::mkdir(&own) && give(&own) && (!made || give(&shared));
     if !ok {
         out(&format!("Note: {} has no folder on {}: no project is kept there until that user can write to  {}\n", user.name, path, own));
-    }
-}
-
-/// whether nobody but root can change what a path leads to: no link on the way, and every
-/// folder root's, closed to others' writing
-fn roots_alone(path: &str) -> bool {
-    let mut at = path;
-    loop {
-        if !plat::fs::lstat(at).is_some_and(|m| m.is_dir() && !m.is_symlink() && m.uid == 0 && m.mode & 0o022 == 0) {
-            return false;
-        }
-        let up = plat::fs::parent(at);
-        if up.is_empty() || up == at {
-            return at == "/";
-        }
-        at = up;
     }
 }
 
@@ -459,9 +444,33 @@ pub fn install(cli: &Cli, dir: &str) -> Result<String, String> {
         ),
     };
     Ok(format!(
-        "service {} installed and started: this machine lends its power from now on, also after a restart,\nand without this terminal -- it can be closed (data: {})\n{}\n`bb workers` on the main machine shows the machine and the tools it found.",
-        SERVICE, dir, who
+        "service {} installed and started: this machine lends its power from now on, also after a restart,\nand without this terminal -- it can be closed (data: {})\n{}{}\n`bb workers` on the main machine shows the machine and the tools it found.",
+        SERVICE,
+        dir,
+        who,
+        keep_updated().map(|m| format!("\n{}", m)).unwrap_or_default()
     ))
+}
+
+/// Root's part in keeping the worker's service up to date (Linux).  The service's user cannot
+/// replace programs that are root's (/usr/local/bin): then the system does it when that worker
+/// asks (bb_exec::updater).  Where that is not so, or not any more, what was installed for it
+/// goes: root would start a program unattended that the worker's user can replace.  -> what is
+/// new about that, or why it cannot be
+pub fn keep_updated() -> Option<String> {
+    let unit = svc::unit(SERVICE).filter(|_| root())?;
+    let dir = plat::fs::parent(&unit.exe);
+    // (a worker that runs as root replaces its programs itself, and so does one that may write to
+    // their folder; a package's programs are the package manager's to replace: bb_update says so)
+    if unit.user.is_empty() || unit.exe.is_empty() || bb_update::package_managed(dir).is_some() || svc::user_named(&unit.user).is_some_and(|u| svc::mkdir_as(&u, dir)) {
+        updater::remove();
+        return None;
+    }
+    match updater::install(&unit.exe, &unit.data) {
+        Ok(true) => Some(format!("New releases: {} cannot replace the programs in {}, so the system does ({}.service),\nwhen the main machine asks for it (`bb update`, or the app).", unit.user, dir, updater::NAME)),
+        Ok(false) => None,
+        Err(e) => Some(format!("Note: this worker cannot be updated from the main machine: {}.\nTo update it here:  sudo {} update", e, unit.exe)),
+    }
 }
 
 /// `service install` where the service is installed already (the line that set the machine up
@@ -474,16 +483,18 @@ fn again(exe: &str) -> Result<String, String> {
     svc::refresh_program(SERVICE, exe)?;
     let kept = svc::keep_jobs(SERVICE)?;
     let enabled = svc::enable(SERVICE)?;
+    let updates = keep_updated();
     // (only one that stands still is started: one on its way up or down is left to get there)
     let stopped = plat::service::state(SERVICE) == ServiceState::Stopped;
     if stopped {
         svc::start(SERVICE)?;
     }
     Ok(format!(
-        "The service {} is installed already{}.{}\nA worker that runs sees new programs by itself and starts again with them; the jobs that run then run on\n(a worker before 0.1.9 waits until no job runs, and one from before 0.1.2 does not start again by itself:\n`bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs).{}\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
+        "The service {} is installed already{}.{}\nA worker that runs sees new programs by itself and starts again with them; the jobs that run then run on\n(a worker before 0.1.9 waits until no job runs, and one from before 0.1.2 does not start again by itself:\n`bb-worker service stop`, then `bb-worker service start` -- that ends a job that runs).{}{}\nTo install it anew, with another user or data folder: `bb-worker service uninstall` first.",
         SERVICE,
         if stopped { ": it was started" } else { " and running" },
         if kept { "\nIts unit now lets the jobs run on when the program starts again (KillMode=process)." } else { "" },
-        if enabled { "\nIt did not start with the machine: it does now." } else { "" }
+        if enabled { "\nIt did not start with the machine: it does now." } else { "" },
+        updates.map(|m| format!("\n{}", m)).unwrap_or_default()
     ))
 }
