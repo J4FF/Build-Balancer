@@ -488,6 +488,19 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
             }
         }
     }
+    // whether it may connect to this machine where both are in one network (bb-worker config
+    // --direct): this one listens on a port then, so only its owner says so, here
+    let direct0 = c.direct as i32;
+    let mut direct = direct0;
+    changed |= ui.switch(id::DIRECT, &tf("„{}“ darf sich im selben Netzwerk direkt verbinden: Dateien gehen dann nicht über das Relay", &[&c.main_name]), &mut direct) << 1;
+    if direct != direct0 {
+        c.direct = direct != 0;
+    }
+    if direct != 0 {
+        let port = if c.direct_port != 0 { c.direct_port } else { bb_core::near::PORT as u32 };
+        ui.next_size(-1, 0);
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Dafür wartet dieses Gerät an seinen privaten Adressen auf Port {} (TCP), nur auf „{}“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen.", &[&format!("{}", port), &c.main_name]));
+    }
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
     let (mut jobs, mut keep) = (c.jobs.max(1) as i32, c.keep_days as i32);
     let (jobs0, keep0) = (jobs, keep);
@@ -743,12 +756,32 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
     }
     let views: Vec<WorkerView> = core::mem::take(&mut g.fleet);
     for (i, v) in views.iter().enumerate() {
-        worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v);
+        worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v, id::DIRECT_WAY + i as u32);
     }
     g.fleet = views;
 }
 
-fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
+/// which way files go to a machine and back
+fn way_badge(ui: &mut Ui, id: u32, v: &WorkerView, s: &WorkerStatus) {
+    if !v.online || !s.knows_direct() {
+        return;
+    }
+    ui.box_begin(id, BOX_H, 0);
+    if !v.direct.is_empty() {
+        ui.badge(BADGE_OK, t("direkt"));
+        ui.tooltip(&tf("Dateien gehen ohne Umweg über das Relay hin und zurück ({}).", &[&v.direct]));
+    } else {
+        ui.badge(BADGE_NEUTRAL, t("über das Relay"));
+        ui.tooltip(if s.direct_port != 0 {
+            t("Das Gerät erlaubt die direkte Verbindung, ist aber von hier nicht zu erreichen: Es ist in einem anderen Netzwerk, oder seine Firewall lässt sie nicht zu.")
+        } else {
+            t("Im selben Netzwerk geht es direkt, wenn das Gerät es erlaubt: dort unter „Dieses Gerät“.")
+        });
+    }
+    ui.box_end();
+}
+
+fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, way: u32) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
     let card = ui.box_rect();
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
@@ -773,6 +806,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     if let Some(s) = v.status.as_ref().filter(|s| !s.version.is_empty()) {
         ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
         ui.text(TS_CAPTION | TX_SECONDARY, &tf("Version {}", &[&s.version]));
+        way_badge(ui, way, v, s);
         if bb_update::newer(bb_core::VERSION, &s.version) && !bb_update::can_update_itself(&s.version) {
             // it would take the word and do nothing: only from 0.1.2 on a program knows it
             ui.text(TS_CAPTION | TX_SECONDARY, t("kann sich noch nicht selbst aktualisieren – dort einmal die Installationszeile ausführen"));
@@ -1165,7 +1199,8 @@ fn job_detail(g: &mut Gui, ui: &mut Ui, r: &JobRec) {
             let out = if r.artifacts.files == 0 {
                 String::from(t("keine Datei passte zu den Mustern"))
             } else if r.fetched_to.is_empty() {
-                tf("{} Dateien, {} liegen am Relay", &[&format!("{}", r.artifacts.files), &size_text(r.artifacts.bytes)])
+                let (n, bytes) = (format!("{}", r.artifacts.files), size_text(r.artifacts.bytes));
+                if r.near { tf("{} Dateien, {} liegen auf dem Gerät", &[&n, &bytes]) } else { tf("{} Dateien, {} liegen am Relay", &[&n, &bytes]) }
             } else {
                 tf("{} Dateien, {} in {}", &[&format!("{}", r.artifacts.files), &size_text(r.artifacts.bytes), &r.fetched_to])
             };
@@ -1586,9 +1621,9 @@ pub fn demo(g: &mut Gui) {
     tower.drives.push(proto::DriveOffer { path: String::from("E:/"), lent: 100 << 30, used: 0, free: 812 << 30, total: 931 << 30, there: true });
     tower.offer.disk += 100 << 30;
     g.fleet = alloc::vec![
-        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me) },
-        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower) },
-        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None },
+        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me), direct: String::new() },
+        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower), direct: String::from("192.168.1.20:7701") },
+        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None, direct: String::new() },
     ];
     g.fleet_loaded = true;
     let job = |id: &str, worker: &str, state: &str, label: &str, cmd: &str, age: i64, ms: u64, exit: i64| JobRec {

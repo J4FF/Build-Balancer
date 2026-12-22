@@ -64,6 +64,10 @@ pub mod id {
     pub const FILES_FAILED: u32 = 0x2C000;
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
+    /// whether the main machine may connect to this one directly ("Dieses Gerät")
+    pub const DIRECT: u32 = 0x38000;
+    /// which way files go to a machine (its card), + 1 per device
+    pub const DIRECT_WAY: u32 = 0x38100;
     pub const FILEDLG: u32 = 0x10000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
