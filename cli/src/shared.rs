@@ -144,6 +144,8 @@ pub fn sent_to_slot(ctx: &Ctx, spec: &JobSpec) {
 /// job sent before it has run there.  "": nobody has them.
 fn holder(ctx: &Ctx, p: &Project, req: &Request, slot: &str, needs: &Needs, views: &[WorkerView], say: &mut dyn FnMut(&str)) -> Result<String, String> {
     let can: Vec<&WorkerView> = views.iter().filter(|v| v.admitted && fleet::unmet(v, needs, req.cpu, req.ram).is_none()).collect();
+    // (one that does not get on is as good as away: a job only waits there for who names it)
+    let works = |v: &WorkerView| v.online && v.stuck().is_none();
     let last = plat::read_file(&slot_note(ctx, &p.id, slot)).and_then(|b| String::from_utf8(b).ok()).and_then(|id| ctx.load_job(id.trim()));
     if let Some(mut rec) = last {
         let _ = jobs::pump(ctx, &mut rec, 0);
@@ -155,7 +157,7 @@ fn holder(ctx: &Ctx, p: &Project, req: &Request, slot: &str, needs: &Needs, view
             // a status that is newer than its end tells)
             let ran = matches!(rec.state.as_str(), proto::ST_DONE | proto::ST_FAILED | proto::ST_KILLED);
             let gone = v.status.as_ref().is_some_and(|s| s.time > rec.ended + 5) && holds(v, &p.id, slot).is_none();
-            if !proto::is_final(&rec.state) || ran && !gone && v.online {
+            if !proto::is_final(&rec.state) || ran && !gone && works(v) {
                 return Ok(v.paired.id.clone());
             }
             // (another worker may hold an older copy: not what this job is about)
@@ -164,7 +166,7 @@ fn holder(ctx: &Ctx, p: &Project, req: &Request, slot: &str, needs: &Needs, view
             }
         }
     }
-    let have = |online: bool| can.iter().filter(|v| v.online == online).filter_map(|v| Some((holds(v, &p.id, slot)?, *v))).max_by_key(|x| x.0).map(|x| x.1);
+    let have = |there: bool| can.iter().filter(|v| works(v) == there).filter_map(|v| Some((holds(v, &p.id, slot)?, *v))).max_by_key(|x| x.0).map(|x| x.1);
     if let Some(v) = have(true) {
         return Ok(v.paired.id.clone());
     }
@@ -176,14 +178,15 @@ fn holder(ctx: &Ctx, p: &Project, req: &Request, slot: &str, needs: &Needs, view
 }
 
 fn offline(p: &Project, slot: &str, v: &WorkerView) -> String {
-    format!("the files of {} (slot {}) are on {}, which is offline: send them along (without --no-sync), or name a worker (-w {} waits until it is back)", p.name, slot, v.paired.name, v.paired.name)
+    let (is, until) = if v.online { ("does not get on", "it does") } else { ("is offline", "it is back") };
+    format!("the files of {} (slot {}) are on {}, which {}: send them along (without --no-sync), or name a worker (-w {} waits until {})", p.name, slot, v.paired.name, is, v.paired.name, until)
 }
 
 /// Give a job nobody has yet to one worker: a job that follows it in its workspace is about to
 /// be sent there.  It may be another one that was quicker; then that one has it.
 fn bind(ctx: &Ctx, rec: &mut JobRec, can: &[&WorkerView]) -> Result<(), String> {
     let work = |v: &&&WorkerView| v.status.as_ref().map_or(u64::MAX, WorkerStatus::work);
-    let Some(v) = can.iter().filter(|v| v.online && rec.offered.contains(&v.paired.id) && !rec.unsure.contains(&v.paired.id)).min_by_key(work) else { return Ok(()) };
+    let Some(v) = can.iter().filter(|v| v.online && v.stuck().is_none() && rec.offered.contains(&v.paired.id) && !rec.unsure.contains(&v.paired.id)).min_by_key(work) else { return Ok(()) };
     let by = taken::take(&ctx.relay, &ctx.data, &rec.id, &v.paired.id)?;
     has(ctx, rec, &by);
     Ok(())

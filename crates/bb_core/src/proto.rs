@@ -62,6 +62,9 @@ record! {
         /// its sealed status (base64), opaque to the relay
         pub status: String,
         pub status_time: i64,
+        /// since when it has been heard from without a break of ONLINE_SECS (0: never, or a relay
+        /// before 0.1.18): one that is there and sends no status is measured from here
+        pub since: i64,
     }
 }
 

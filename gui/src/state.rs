@@ -1410,6 +1410,10 @@ impl Gui {
                     self.release_jobs();
                     if let Some(en) = &self.engine {
                         bb_worker::update::tell(&en.w, "");
+                        // (one that does not get on starts again all the same: tick)
+                        if self.upd_ordered {
+                            bb_worker::stuck::start_again(&en.w);
+                        }
                     }
                     (self.upd_ordered, self.upd_tries) = (false, 0);
                     self.upd_found = Some(bb_update::Check { current: String::from(bb_core::VERSION), latest: String::from(bb_core::VERSION), newer: false });
@@ -1421,7 +1425,9 @@ impl Gui {
                         bb_worker::update::tell(&en.w, &e);
                     }
                     self.upd_tries += 1;
-                    if self.upd_ordered && self.upd_tries < 4 {
+                    if self.upd_ordered && self.engine.as_ref().is_some_and(|en| bb_worker::stuck::start_again(&en.w)) {
+                        (self.upd_ordered, self.upd_tries) = (false, 0);
+                    } else if self.upd_ordered && self.upd_tries < 4 {
                         // asked for from afar: a download can fail, so once more in a minute
                         self.upd_retry_at = bb_core::util::tick_ms() + 60_000;
                         if let Some(en) = &self.engine {

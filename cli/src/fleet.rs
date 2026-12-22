@@ -28,7 +28,8 @@ pub struct WorkerView {
     /// seconds since the relay heard from it (-1: never)
     pub idle_secs: i64,
     pub status: Option<WorkerStatus>,
-    /// seconds since the relay got that status, by the relay's own clock (0: it does not say)
+    /// for how many seconds it has been there and sent no status, by the relay's own clock (0:
+    /// the relay does not say)
     pub silent_secs: i64,
     /// which way files go there (direct::look; until then: the relay)
     pub way: Way,
@@ -49,8 +50,10 @@ pub struct Stuck {
 
 impl WorkerView {
     pub fn stuck(&self) -> Option<Stuck> {
-        let s = self.status.as_ref().filter(|_| self.online && self.admitted)?;
-        if !s.stuck.is_empty() {
+        if !self.online || !self.admitted {
+            return None;
+        }
+        if let Some(s) = self.status.as_ref().filter(|s| !s.stuck.is_empty()) {
             return Some(Stuck { secs: s.stuck_secs as i64 + self.silent_secs, what: s.stuck.clone() });
         }
         // (BB_SILENT_SECS: for tests, which do not wait that long)
@@ -72,7 +75,8 @@ pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
                 let plain = bb_core::crypt::open(&ctx.pair_key(p)?, &bb_core::crypt::aad(&p.id, "status"), &sealed)?;
                 WorkerStatus::from_json(&j::parse(&plain)?)
             });
-            let silent_secs = dev.filter(|d| d.status_time > 0).map_or(0, |d| (relay_time - d.status_time).max(0));
+            // (not from before it was away: a machine that wakes up is heard of before it reports)
+            let silent_secs = dev.map(|d| d.status_time.max(d.since)).filter(|t| *t > 0).map_or(0, |t| (relay_time - t).max(0));
             WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status, silent_secs, way: Way::default() }
         })
         .collect())
@@ -124,11 +128,11 @@ pub fn why_not(v: &WorkerView, n: &Needs, cpu: u32, ram: u64) -> Option<String> 
     if !v.online {
         return Some(if v.idle_secs < 0 { String::from("never seen online (is bb-worker running there?)") } else { format!("offline for {}", bb_core::util::dur_text(v.idle_secs as u64 * 1000)) });
     }
-    if v.status.is_none() {
-        return Some(String::from("has not reported yet"));
-    }
     if let Some(s) = v.stuck() {
         return Some(format!("does not get on for {}", bb_core::util::dur_text(s.secs as u64 * 1000)));
+    }
+    if v.status.is_none() {
+        return Some(String::from("has not reported yet"));
     }
     unmet(v, n, cpu, ram)
 }

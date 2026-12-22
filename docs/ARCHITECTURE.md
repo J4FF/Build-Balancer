@@ -321,15 +321,19 @@ on. Everything else in such a status is as old as its `time`.
 
 The main machine judges it in one place, `WorkerView::stuck` (`cli/src/fleet.rs`): what the worker
 says itself, or, of a worker before 0.1.18, that it is online and the relay got no status from it
-for ten minutes. (Both times are the relay's own clock, `Device::last_seen` and `status_time`.)
-Everything that shows, chooses or tells of a machine asks there.
+for ten minutes. That is measured by the relay's own clock, from the last status
+(`Device::status_time`) or from when the machine came back, whichever is later (`Device::since`,
+from 0.1.18 on: a machine that wakes up is heard of before it reports, and one that hung before its
+first status has no other time). Everything that shows, chooses or tells of a machine asks there.
 
 It is not started again by itself: what holds it up may hold up the next one as well, and nobody
 would learn of it. The order `update` does it, also where there is nothing newer or the programs
 cannot be replaced (`stuck::start_again`). The engine then waits neither for the scheduler
 (`stuck::given_up`) nor for a job that has ended and only tidies up; the jobs that run are handed
-over as always. Should that scheduler get on after all while the program is on its way out, it finds
-the engine stopped: it starts no job and removes nothing. For tests, `BB_STUCK_SECS` shortens the
+over as always. The data folder's lock goes with the engine all the same: the next worker could not
+take over otherwise. So should that scheduler get on after all while the program is on its way out,
+it starts no job and begins no removal, and one it was in the middle of ends at the next file
+(`Worker::cut`): by then the workspace may be another job's. For tests, `BB_STUCK_SECS` shortens the
 two minutes, `BB_SILENT_SECS` the main machine's ten, and as long as the file `BB_FAKE_HANG` names
 is there, the step whose name holds its text does not get on.
 

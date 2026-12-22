@@ -530,8 +530,12 @@ impl Watch {
         // There, but no job starts on it.  (Not at the first look: one that was away shows the
         // status of before until it sent a new one.)
         let (mut stuck, mut works) = (Vec::new(), Vec::new());
-        for v in views.iter().filter(|v| v.admitted && v.online) {
+        for v in views.iter().filter(|v| v.admitted) {
             let s = self.machines.entry(v.paired.id.clone()).or_default();
+            if !v.online {
+                s.stuck = 0;
+                continue;
+            }
             let told = self.memory.stuck.iter().position(|x| *x == v.paired.id);
             match v.stuck() {
                 Some(_) if s.stuck == 0 || gap => s.stuck = at.max(1),

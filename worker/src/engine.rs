@@ -139,6 +139,9 @@ pub struct Worker {
     pub at: stuck::At,
     pub last: Mutex<Option<WorkerStatus>>,
     over: AtomicBool,
+    /// Nobody waits for the scheduler any more, and the data folder may be another engine's:
+    /// what it is removing it leaves at the next file, and it begins no other removal.
+    pub(crate) cut: AtomicBool,
     /// why the update it was asked for did not work ("": it did, or none was asked for) --
     /// told in the status (update.rs)
     pub update_error: Mutex<String>,
@@ -230,8 +233,7 @@ impl Worker {
     /// `ended`: also where a job that has ended still tidies up (remove_reserved waits for it)
     fn reserve(&self, project_id: &str, slot: &str, ended: bool) -> bool {
         let mut s = self.sched.lock();
-        // (a scheduler that was not waited for gets on after all: the files are the next engine's)
-        if self.stopping() || s.jobs_in(project_id, slot).any(|r| !(ended && r.ended.load(Relaxed))) || s.going(project_id, slot) {
+        if s.jobs_in(project_id, slot).any(|r| !(ended && r.ended.load(Relaxed))) || s.going(project_id, slot) {
             return false;
         }
         s.removing.push((String::from(project_id), String::from(slot)));
@@ -276,10 +278,14 @@ impl Worker {
     /// Remove the copy of a project's slot in one place (cleanup::remove_in), held free of
     /// jobs meanwhile.
     pub fn remove_in(&self, root: &str, project_id: &str, slot: &str) -> Result<u64, String> {
+        self.remove_in_while(root, project_id, slot, &|| true)
+    }
+
+    fn remove_in_while(&self, root: &str, project_id: &str, slot: &str, go: &dyn Fn() -> bool) -> Result<u64, String> {
         if !self.reserve_removal(project_id, slot) {
             return Err(String::from(cleanup::BUSY));
         }
-        let r = cleanup::remove_in(root, project_id, slot);
+        let r = cleanup::remove_in_while(root, project_id, slot, go);
         self.release_removal(project_id, slot);
         r
     }
@@ -407,6 +413,7 @@ impl Engine {
             at: stuck::At::default(),
             last: Mutex::new(None),
             over: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             // (the first look reads the file in any case: it may have changed since this worker
             // read it, a moment ago when it started)
             settings_time: Mutex::new(0),
@@ -491,7 +498,7 @@ impl Engine {
 
     /// what this machine offers and does right now
     pub fn status(&self) -> WorkerStatus {
-        status(&self.w, &|_| {})
+        stuck::status(&self.w).unwrap_or_else(|| status(&self.w, &|_| {}))
     }
 
     pub fn online(&self) -> bool {
@@ -589,6 +596,8 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.w.end();
+        // (the data folder's lock goes with this, whatever the scheduler is still at)
+        self.w.cut.store(true, Relaxed);
         plat::delete(&pid_file(&self.w.dir));
     }
 }
@@ -784,13 +793,9 @@ pub fn run(dir: &str) -> i32 {
                 }
                 Ok(None) => {
                     plat::log_info("update", "asked to update: this is the newest version already");
-                    update.done(&e.w);
-                    stuck::start_again(&e.w)
+                    update.done(&e.w)
                 }
-                Err(m) => {
-                    update.failed(&e.w, &m, true);
-                    stuck::start_again(&e.w)
-                }
+                Err(m) => update.failed(&e.w, &m, true),
             },
         };
         if !ready {
@@ -813,7 +818,12 @@ pub fn run(dir: &str) -> i32 {
 /// those a worker before this one had begun to
 fn remove_asked(w: &Worker) {
     w.at.removing("removing projects it was asked to remove");
+    let go = || !w.cut.load(Relaxed);
     cleanup::take_requests(&w.dir, &mut |project, slot| {
+        // (the wish stays for the engine that has the data folder now)
+        if !go() {
+            return false;
+        }
         // (nothing waits on this thread: what cannot go right now goes at the next look)
         if !w.reserve_removal(project, slot) {
             let soon = w.soon(project, slot);
@@ -822,12 +832,12 @@ fn remove_asked(w: &Worker) {
             }
             return !soon;
         }
-        let r = cleanup::remove_project(&w.dir, project, slot);
+        let r = cleanup::remove_project_while(&w.dir, project, slot, &go);
         w.release_removal(project, slot);
         if let Err(e) = r {
             plat::log_warn("worker", &e);
         }
-        true
+        go()
     });
 }
 
@@ -840,7 +850,7 @@ fn scheduler(w: &Arc<Worker>) {
     let mut online: Option<bool> = None;
     let remove = |what: &str, r: &str, p: &str, s: &str| {
         w.at.removing(what);
-        w.remove_in(r, p, s)
+        w.remove_in_while(r, p, s, &|| !w.cut.load(Relaxed))
     };
     // (before a job starts in what was to go)
     remove_asked(w);

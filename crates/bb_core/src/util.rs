@@ -202,12 +202,24 @@ pub fn put_file(path: &str, data: &[u8]) -> bool {
 
 /// remove a folder with everything in it (links are removed, never followed) -> whether it is gone
 pub fn remove_tree(path: &str) -> bool {
+    remove_tree_while(path, &|| true)
+}
+
+/// ... as long as `go` says so: asked before every file, for one whose folder may become
+/// somebody else's meanwhile
+pub fn remove_tree_while(path: &str, go: &dyn Fn() -> bool) -> bool {
+    if !go() {
+        return false;
+    }
     let Some(m) = plat::fs::lstat(path) else { return true };
     if m.is_dir() && !m.is_symlink() {
         if let Some(list) = plat::fs::read_dir(path) {
             for e in list {
-                remove_tree(&plat::fs::join(path, &e.name));
+                remove_tree_while(&plat::fs::join(path, &e.name), go);
             }
+        }
+        if !go() {
+            return false;
         }
     } else if cfg!(windows) && m.attrs & 1 != 0 {
         // a read-only file (a checked-out git object, say) cannot be deleted as it is

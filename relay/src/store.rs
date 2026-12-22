@@ -52,8 +52,20 @@ pub struct State {
     pub blobs: BTreeMap<[u8; 32], (u32, i64)>,
     pub blob_bytes: u64,
     pub seen: BTreeMap<String, i64>,
+    /// device -> since when without a break (Device::since)
+    pub since: BTreeMap<String, i64>,
     /// device -> (sealed status, time)
     pub status: BTreeMap<String, (Vec<u8>, i64)>,
+}
+
+impl State {
+    /// a device was heard from
+    pub fn heard(&mut self, id: &str) {
+        let t = now();
+        if self.seen.insert(String::from(id), t).is_none_or(|before| t - before > bb_core::ONLINE_SECS) {
+            self.since.insert(String::from(id), t);
+        }
+    }
 }
 
 pub struct Store {
@@ -107,7 +119,7 @@ impl Store {
                 f
             }
         };
-        let mut st = State { file, pairs: BTreeMap::new(), channels: BTreeMap::new(), blobs: BTreeMap::new(), blob_bytes: 0, seen: BTreeMap::new(), status: BTreeMap::new() };
+        let mut st = State { file, pairs: BTreeMap::new(), channels: BTreeMap::new(), blobs: BTreeMap::new(), blob_bytes: 0, seen: BTreeMap::new(), since: BTreeMap::new(), status: BTreeMap::new() };
         load_channels(&plat::fs::join(dir, "channels"), &mut st);
         load_blobs(&plat::fs::join(dir, "blobs"), &mut st);
         Ok(Store { dir: String::from(dir), st: Mutex::new(st), changed: Condvar::new(), blob_limit, keep_days })

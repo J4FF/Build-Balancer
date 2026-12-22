@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 
 use bb_core::j;
 use bb_core::proto::{JobSpec, Workspace};
-use bb_core::util::{below, id_ok, now, remove_tree, slug};
+use bb_core::util::{below, id_ok, now, remove_tree, remove_tree_while, slug};
 
 use crate::config;
 
@@ -84,12 +84,17 @@ pub type RemoveIn<'a> = &'a dyn Fn(&str, &str, &str) -> Result<u64, String>;
 /// copy in another place is the one the next job uses.  The caller makes sure no job runs in
 /// it (Worker::remove_in, or the data folder's lock).
 pub fn remove_in(root: &str, project_id: &str, slot: &str) -> Result<u64, String> {
+    remove_in_while(root, project_id, slot, &|| true)
+}
+
+/// ... as long as `go` says so (bb_core::util::remove_tree_while)
+pub fn remove_in_while(root: &str, project_id: &str, slot: &str, go: &dyn Fn() -> bool) -> Result<u64, String> {
     if !id_ok(project_id) || slug(slot) != slot || slot.is_empty() {
         return Err(format!("\"{}\" names no project here", project_id));
     }
     let path = config::ws_dir(root, project_id, slot);
     let bytes = bb_core::util::tree_size(&path, u64::MAX);
-    if !remove_tree(&path) {
+    if !remove_tree_while(&path, go) {
         return Err(format!("{} could not be removed completely (a file in it is open in another program)", path));
     }
     // the project's folder goes with its last slot there
@@ -107,6 +112,11 @@ pub fn remove_idle(dir: &str, project_id: &str, slot: &str) -> Result<u64, Strin
 
 /// Remove a project's files (`slot` "": every slot).  The caller makes sure no job runs in it.
 pub fn remove_project(dir: &str, project_id: &str, slot: &str) -> Result<u64, String> {
+    remove_project_while(dir, project_id, slot, &|| true)
+}
+
+/// ... as long as `go` says so
+pub fn remove_project_while(dir: &str, project_id: &str, slot: &str, go: &dyn Fn() -> bool) -> Result<u64, String> {
     if !id_ok(project_id) || !(slot.is_empty() || slug(slot) == slot) {
         return Err(format!("\"{}\" names no project here", project_id));
     }
@@ -119,7 +129,7 @@ pub fn remove_project(dir: &str, project_id: &str, slot: &str) -> Result<u64, St
         }
         // measured now: the record of the last job may be older than what a build left
         bytes += bb_core::util::tree_size(&path, u64::MAX);
-        if !remove_tree(&path) {
+        if !remove_tree_while(&path, go) {
             return Err(format!("{} could not be removed completely (a file in it is open in another program)", path));
         }
         if !slot.is_empty() {
@@ -134,7 +144,7 @@ pub fn remove_project(dir: &str, project_id: &str, slot: &str) -> Result<u64, St
         let jd = plat::fs::join(&jobs, &e.name);
         let Some(spec) = j::load::<JobSpec>(&plat::fs::join(&jd, "spec.json")) else { continue };
         if spec.project_id == project_id && (slot.is_empty() || spec.slot == slot) && plat::file_exists(&plat::fs::join(&jd, "done.json")) == 1 && !crate::direct::lies_here(&jd) {
-            remove_tree(&jd);
+            remove_tree_while(&jd, go);
         }
     }
     Ok(bytes)

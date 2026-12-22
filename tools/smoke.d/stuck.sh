@@ -38,6 +38,8 @@ join_as smoke-stuck
 st_run
 check "a second worker is there" yes "$(wait_for 40 st_online >/dev/null && echo yes)"
 check "... and gets on" "0 \"\"" "$(st_json stuck_seconds) $(st_json stuck_at)"
+"$bb" run -q --slot held -w smoke-stuck --sh "echo x" >/dev/null 2>&1
+check "... and holds the project's files" 0 $?
 st_long=$("$bb" run -d --json --no-sync --slot long -w smoke-stuck --sh "$st_nap" | job_of)
 check "... with a job that runs" yes "$(wait_for 30 in_state "$st_long" running)"
 
@@ -52,6 +54,8 @@ check "a job for it is taken, and bb says that it waits" 1 "$(grep -c "note: smo
 "$bb" run --each worker --no-sync --timeout 2m --sh "echo each" >"$work/st.out" 2>&1
 check "a run on every worker leaves it out and says why" yes "$(grep -q "smoke-stuck.*does not get on for" "$work/st.out" && echo yes)"
 check "a job for no worker in particular goes to one that gets on" smoke-worker "$("$bb" status "$("$bb" run -d --json --no-sync --light --sh "echo x" | job_of)" --json | grep '"worker"' | sed 's/.*: "\(.*\)".*/\1/')"
+"$bb" run -d --no-sync --slot held --sh "echo x" >"$work/st.out" 2>&1
+check "... one that needs the files that are there is refused, not left to wait" 1 "$(grep -c "are on smoke-stuck, which does not get on: send them along" "$work/st.out")"
 check "... and the one that waits still does" queued "$(state_of "$st_waits")"
 
 # what holds it up is still there when it is asked to start again: nobody waits for that
@@ -125,4 +129,22 @@ else
     echo "      (no $st_app: the app is not looked at)"
 fi
 "$bb" unpair smoke-stuck >/dev/null 2>&1
+
+# one that never sent a status since it was paired: it hangs before the first, and is too old to
+# say so (here: it would only after a quarter of an hour)
+printf 'removing projects it was asked to remove' >"$work/hang"
+join_as smoke-mute
+BB_FAKE_HANG="$work/hang" BB_STUCK_SECS=900 "$bin/bb-worker$ext" run --data "$work/smoke-mute" >>"$work/smoke-stuck.out" 2>&1 &
+st_pid=$!
+st_winpid=$(winpid "$st_pid")
+st_dir="$work/smoke-mute"
+st_mute() { BB_SILENT_SECS=3 "$bb" workers | grep "^smoke-mute  *STUCK "; }
+check "a worker that hung before its first status is seen, too" yes "$(wait_for 40 st_mute >/dev/null && echo yes)"
+check "... and for less time than that it only has not reported" 0 "$("$bb" workers | grep -c "^smoke-mute  *STUCK ")"
+st_let_go
+st_muteson() { "$bb" workers --json | awk '/^ *"name": "smoke-/ { on = /smoke-mute/ } on' | grep '"version"'; }
+check "... until it reports" yes "$(wait_for 40 st_muteson >/dev/null && [ -z "$(st_mute)" ] && echo yes)"
+st_end
+"$bb" unpair smoke-mute >/dev/null 2>&1
+rm -rf "$work/smoke-stuck"
 rm -rf "$st_dir"

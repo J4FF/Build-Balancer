@@ -120,15 +120,30 @@ pub fn watch(w: &Worker) {
             continue;
         }
         next = tick_ms() + TELL_MS;
-        // The last status, as old as it is: what the machine does right now is asked where the
-        // scheduler hangs.  (None yet: it hung before the first.)
-        let mut st = w.last.lock().clone().unwrap_or_else(|| first(w));
-        if let Some(s) = stuck {
-            (st.stuck, st.stuck_secs) = (s.what, s.ms / 1000);
-        }
+        let st = last(w, stuck);
         let ok = engine::put_status(w, &relay, &st);
         engine::put_local(w, ok, st);
+        // (it got on while that was sent: what it said of itself meanwhile may have been
+        // overwritten, so it says it once more)
+        if !w.at.silent() {
+            w.touch();
+        }
     }
+}
+
+/// The last status, as old as it is: what the machine does right now is asked where the
+/// scheduler hangs.  (None yet: it hung before the first.)
+fn last(w: &Worker, stuck: Option<Stuck>) -> WorkerStatus {
+    let mut st = w.last.lock().clone().unwrap_or_else(|| first(w));
+    if let Some(s) = stuck {
+        (st.stuck, st.stuck_secs) = (s.what, s.ms / 1000);
+    }
+    st
+}
+
+/// the status of a worker that does not get on (None: it does)
+pub fn status(w: &Worker) -> Option<WorkerStatus> {
+    w.at.stuck().map(|s| last(w, Some(s)))
 }
 
 /// who this is, for a worker that has not looked at anything yet
@@ -151,6 +166,7 @@ fn first(w: &Worker) -> WorkerStatus {
 pub fn given_up(w: &Worker) -> bool {
     let Some(s) = w.at.stuck() else { return false };
     plat::log_warn("worker", &format!("not waited for: for {} this worker has been {}", dur_text(s.ms), s.what));
+    w.cut.store(true, Relaxed);
     true
 }
 

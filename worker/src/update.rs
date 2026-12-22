@@ -110,8 +110,12 @@ impl Update {
                     self.done(w);
                     w.restart.fetch_max(RESTART_ONLY, Relaxed);
                 }
-                Ok(()) => self.failed(w, "the system found no newer version to install", true),
-                Err(m) => self.failed(w, &m, true),
+                Ok(()) => {
+                    self.failed(w, "the system found no newer version to install", true);
+                }
+                Err(m) => {
+                    self.failed(w, &m, true);
+                }
             }
         }
         if w.restart.load(Relaxed) != RESTART_UPDATE || !self.due() || tick_ms() < self.own_until {
@@ -135,7 +139,6 @@ impl Update {
             Ok(c) => c.newer,
             Err(m) => {
                 self.failed(w, &m, true);
-                stuck::start_again(w);
                 return true;
             }
         };
@@ -143,33 +146,41 @@ impl Update {
             _ if !newer => {
                 plat::log_info("update", "asked to update: this is the newest version already");
                 self.done(w);
-                stuck::start_again(w);
             }
             Way::Person(what) => {
                 self.failed(w, &what, false);
-                stuck::start_again(w);
             }
             _ => match updater::ask(&w.dir) {
                 Ok(a) => {
                     plat::log_info("update", &format!("the programs are root's: the system is asked to replace them ({}.service)", updater::NAME));
                     self.asked = Some(a);
                 }
-                Err(m) => self.failed(w, &m, true),
+                Err(m) => {
+                    self.failed(w, &m, true);
+                }
             },
         }
         true
     }
 
-    /// this is the newest version, or the newest is in place
-    pub fn done(&mut self, w: &Worker) {
+    /// this is the newest version, or the newest is in place -> whether the worker starts again
+    /// all the same, because it does not get on (stuck.rs)
+    pub fn done(&mut self, w: &Worker) -> bool {
         self.tries = 0;
         tell(w, "");
+        stuck::start_again(w)
     }
 
     /// It did not work: said on the main machine -- and tried again in a minute, a few times,
-    /// where that may help (a download can fail).
-    pub fn failed(&mut self, w: &Worker, why: &str, again: bool) {
+    /// where that may help (a download can fail).  A worker that does not get on starts again
+    /// instead, whatever its version -> whether it does.
+    pub fn failed(&mut self, w: &Worker, why: &str, again: bool) -> bool {
         tell(w, why);
+        if stuck::start_again(w) {
+            plat::log_warn("update", &format!("the update did not work: {}", why));
+            self.tries = 0;
+            return true;
+        }
         self.tries += 1;
         if again && self.tries < TRIES {
             plat::log_warn("update", &format!("the update did not work, trying again in a minute: {}", why));
@@ -179,5 +190,6 @@ impl Update {
             plat::log_warn("update", &format!("the update did not work, this version keeps running: {}", why));
             self.tries = 0;
         }
+        false
     }
 }
