@@ -447,6 +447,10 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     if shots == 0 {
         ui.disabled_pop();
     }
+    // whether it may open a shell here ("Terminal", bb shell): off until somebody here wants it
+    let mut terminal = c.terminal as i32;
+    changed |= ui.switch(id::TERM_SWITCH, &tf("„{}“ darf hier ein Terminal öffnen: Befehle ausführen, die alles dürfen, was du darfst", &[&c.main_name]), &mut terminal) << 1;
+    c.terminal = terminal != 0;
     // whether it may bring files to a folder here and take them from it ("Dateien", bb files)
     let files0 = (c.files != "no") as i32;
     let mut files = files0;
@@ -928,6 +932,16 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
             g.open_files(ui, &v.paired);
         }
         ui.tooltip(can.err().unwrap_or(t("Den Ordner öffnen, den das Gerät freigibt: Dateien hinschicken und holen. Auch auf diese Karte gezogene Dateien landen dort.")));
+    }
+    // a shell there in a window of its own
+    if told.is_some() {
+        let can = crate::term::takes(v);
+        ui.next_flags(ST_COMPACT | if can.is_ok() { 0 } else { ST_DISABLED });
+        ui.next_icon(IC_DEV_TOOLS);
+        if ui.button(id::TERM + (base - id::FLEET_ROW) / 64, t("Terminal …")) & EV_ACT != 0 && can.is_ok() {
+            g.open_terminal(ui, &v.paired);
+        }
+        ui.tooltip(can.err().unwrap_or(t("Eine Kommandozeile auf dem Gerät in einem eigenen Fenster öffnen, mit den Rechten des Benutzers dort. Das Gerät vermerkt es in seinem Protokoll.")));
     }
     if g.offer_waits(&v.paired.id) {
         busy_row(ui, base + 60, t("Wird übernommen …"));
@@ -1513,6 +1527,7 @@ fn demo_status(name: &str, os: &str, cpu: (u32, u32, u32), ram_gib: (u64, u64), 
         // (the data folder only; a drive of its own is added where it has one)
         drives: alloc::vec![proto::DriveOffer { path: String::new(), lent: disk_gib.1 << 30, used: disk_gib.0 << 30, free: 182 << 30, total: 476 << 30, there: true }],
         shots: true,
+        terminal: os == "linux",
         files: String::from("/home/me/Downloads/Build Balancer"),
         ..WorkerStatus::default()
     };

@@ -226,6 +226,35 @@ close window 9200
 window main
 expect window 9200 closed
 wait 7000
+# a terminal there in a window of its own (0x33000 on, one per card; its window: 0x33800): the
+# keys go there, a word is marked and copied, pasted again; "tower" allows none
+expect #208897 disabled
+click #208896
+expect window 210944 open
+window 210944
+expect text:"me@laptop: ~" exists
+expect text:"/dev/sda1       234G   58G  165G  27% /" exists
+expect #210945 disabled
+type "echo hello"
+expect text:"me@laptop:~$ echo hello" exists
+key enter
+expect_nowarn
+shot target/shots/machine-terminal.png window 210944
+expect text:"/dev/sda1" missing
+dblclick 40,154
+expect #210945 enabled
+click #210945
+click #210946
+expect text:"/dev/sda1" exists
+expect #210945 disabled
+wheel 400,300 120 ctrl
+drag 6,86 400,120
+expect #210945 enabled
+key ctrl+shift+v
+expect_nowarn
+close window 210944
+window main
+expect window 210944 closed
 size 1040 760
 
 # jobs and one job's result

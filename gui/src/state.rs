@@ -274,6 +274,9 @@ pub struct Gui {
     /// views that were opening when the window went to another machine
     pub remote_displaced: Vec<Task<Result<bb_main::live::Live, String>>>,
 
+    /// "Terminal": the shells on devices, each in its window (term.rs)
+    pub terms: Vec<crate::term::Terminal>,
+
     /// "Dateien": the folder of a device in its window, and what is on its way (files.rs)
     pub files: crate::files::State,
     /// "Dieses Gerät": another folder for the main machine's files is chosen
@@ -374,6 +377,7 @@ impl Gui {
             remote_send: None,
             remote_stops: Vec::new(),
             remote_displaced: Vec::new(),
+            terms: Vec::new(),
             files: Default::default(),
             share_pick: Shared::new(0),
             jobs: Vec::new(),
@@ -1311,6 +1315,7 @@ impl Gui {
     pub fn poll_tasks(&mut self, ui: &mut Ui) {
         self.poll_remote(ui);
         self.poll_files(ui);
+        self.poll_terms(ui);
         if let Some(r) = done(&mut self.upd_check) {
             match r {
                 Ok(c) => self.upd_found = Some(c),
@@ -1499,6 +1504,7 @@ impl Gui {
     }
 
     pub fn shutdown(&mut self) {
+        self.end_terms();
         if let Some(e) = self.engine.take() {
             e.stop();
         }

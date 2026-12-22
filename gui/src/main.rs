@@ -24,7 +24,9 @@ mod files;
 mod pages;
 mod remote;
 mod state;
+mod term;
 mod tr;
+mod vt;
 
 use ui::*;
 
@@ -64,6 +66,11 @@ pub mod id {
     pub const FILES_FAILED: u32 = 0x2C000;
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
+    /// the terminals: the buttons in the cards, + 1 per device, the switch on "Dieses Gerät",
+    /// and the windows (term.rs)
+    pub const TERM: u32 = 0x33000;
+    pub const TERM_SWITCH: u32 = 0x337FF;
+    pub const TERM_WINDOW: u32 = 0x33800;
     pub const FILEDLG: u32 = 0x10000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
@@ -100,6 +107,7 @@ impl App for Gui {
         files::dialogs(self, ui);
         remote::window(self, ui);
         files::window(self, ui);
+        term::windows(self, ui);
     }
 
     fn command(&mut self, ui: &mut Ui, id: u32, arg: u32) -> bool {

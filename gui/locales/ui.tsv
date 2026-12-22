@@ -327,6 +327,22 @@ Erst ab Version 0.1.11: vorher dort das Update einspielen.	From version 0.1.11 o
 Den Bildschirm live ansehen. Maus und Tastatur hat, wer dort sitzt, für das Hauptgerät ausgeschaltet.	Watch the screen live. Whoever sits there switched the mouse and keyboard off for the main machine.
 Den Bildschirm live ansehen und mit Maus und Tastatur bedienen – in einem eigenen Fenster. Das Gerät vermerkt es in seinem Protokoll.	Watch the screen live and use it with the mouse and keyboard – in a window of its own. The machine notes it in its log.
 „{}“ darf diesen Bildschirm fernsteuern: Maus und Tastatur benutzen	“{}” may control this screen remotely: use the mouse and keyboard
+Terminal …	Terminal …
+Eine Kommandozeile auf dem Gerät in einem eigenen Fenster öffnen, mit den Rechten des Benutzers dort. Das Gerät vermerkt es in seinem Protokoll.	Open a command line on the machine in a window of its own, with the rights of the user there. The machine notes it in its log.
+Erst ab Version 0.1.16: vorher dort das Update einspielen.	From version 0.1.16 on only: install the update there first.
+Wer an diesem Gerät sitzt, hat kein Terminal für das Hauptgerät erlaubt (dort: „Dieses Gerät“ oder bb-worker config --terminal yes).	Whoever sits at this machine has not allowed the main machine a terminal (there: “This machine” or bb-worker config --terminal yes).
+„{}“ darf hier ein Terminal öffnen: Befehle ausführen, die alles dürfen, was du darfst	“{}” may open a terminal here: run commands that may do all you may
+Terminal: {}	Terminal: {}
+Terminal auf „{}“	Terminal on “{}”
+Verbunden mit „{}“	Connected to “{}”
+Beendet (Code {})	Ended (code {})
+Kopieren	Copy
+Den markierten Text kopieren (Strg+Umschalt+C).	Copy the marked text (Ctrl+Shift+C).
+Einfügen	Paste
+Den Text der Zwischenablage hier eingeben (Strg+Umschalt+V).	Type the clipboard's text here (Ctrl+Shift+V).
+Kein Terminal	No terminal
+Zu viele Terminals	Too many terminals
+Schließe erst eines der offenen Terminals.	Close one of the open terminals first.
 Fernsteuerung: {}	Remote control: {}
 Verbinde mit „{}“ …	Connecting to “{}” …
 Nicht verbunden	Not connected
