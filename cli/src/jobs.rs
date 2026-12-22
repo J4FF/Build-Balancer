@@ -59,6 +59,8 @@ pub struct Request {
     pub urgent: bool,
     /// the run on several machines this is one job of (each::send)
     pub batch: Batch,
+    /// tell the person here when it ended (JobRec::notify; the worker does not learn of it)
+    pub notify: bool,
 }
 
 impl Request {
@@ -207,6 +209,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         project_dir,
         slot: spec.slot.clone(),
         label: spec.label.clone(),
+        notify: req.notify,
         command,
         outputs: spec.outputs.clone(),
         // (offered to several, it waits at once: none of them says so while nobody has it)

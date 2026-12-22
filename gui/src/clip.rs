@@ -180,7 +180,13 @@ impl Remote {
     /// what went wrong with the last text, as long as it is to be read
     pub fn clip_bar(&mut self, ui: &mut Ui) {
         if !self.clip.error.0.is_empty() && tick_ms() < self.clip.error.1 {
-            ui.infobar(id::CLIP, IB_WARNING, t("Zwischenablage"), &self.clip.error.0.clone());
+            let why = self.clip.error.0.clone();
+            if ui.infobar(id::CLIP, IB_WARNING, t("Zwischenablage"), &why) & EV_ACT != 0 {
+                self.clip.error.0.clear();
+                ui.repass();
+            }
+            // (a long one is cut in the bar)
+            ui.tooltip(&why);
         }
     }
 

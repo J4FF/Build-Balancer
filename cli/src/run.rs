@@ -14,7 +14,7 @@ use crate::jobs::{self, Request};
 use crate::{ctx, each, fleet, parse, records, say, CmdResult, Reply};
 
 const RUN_VALUED: &[&str] = &["--worker", "--needs", "--cpu", "--ram", "--timeout", "--out", "--env", "--slot", "--cwd", "--sh", "--shell", "--label", "--to", "--each"];
-const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running", "--urgent"];
+const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running", "--urgent", "--notify"];
 const RUN_SHORT: &[(&str, &str)] = &[("-w", "--worker"), ("-d", "--detach"), ("-q", "--quiet"), ("-o", "--out")];
 
 /// the options of `bb run` that `bb task` and `bb sync` share, laid over a request
@@ -56,6 +56,9 @@ fn overrides(cli: &Cli, r: &mut Request) -> Result<(), String> {
     }
     if cli.flag("--urgent") {
         r.urgent = true;
+    }
+    if cli.flag("--notify") {
+        r.notify = true;
     }
     Ok(())
 }
@@ -232,6 +235,16 @@ fn sent_to(r: &JobRec) -> String {
     if r.open() { format!("the first free of: {}", r.offered_names.join(", ")) } else { r.worker.clone() }
 }
 
+/// --notify where nobody would tell: said at once, not found out by waiting
+fn check_notify(ctx: &Ctx, cli: &Cli, quiet: bool) {
+    if !quiet
+        && cli.flag("--notify")
+        && let Some(why) = bb_main::notify::nobody_tells(&ctx.dir)
+    {
+        say(&format!("note: {}", why));
+    }
+}
+
 fn detached(ctx: &Ctx, recs: &[JobRec]) -> Reply {
     if recs.iter().any(|r| !r.each.is_empty()) {
         let absent = each::absent(recs);
@@ -299,6 +312,7 @@ pub fn run(args: &[String], json: bool) -> CmdResult {
             }
         }
     let quiet = json || cli.flag("--quiet");
+    check_notify(&ctx, &cli, quiet);
     let mut views = fleet::fleet(&ctx)?;
     let several = each_of(&cli, None)?;
     if !several.is_empty() {
@@ -330,6 +344,7 @@ pub fn task(args: &[String], json: bool) -> CmdResult {
         return Err(format!("bb task NAME.. (or --all); {}", if project.tasks.is_empty() { format!("{} defines none yet", conf::PROJECT_FILE) } else { format!("there are: {}", project.tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")) }));
     }
     let quiet = json || cli.flag("--quiet");
+    check_notify(&ctx, &cli, quiet);
     let mut views = fleet::fleet(&ctx)?;
     let mut recs = Vec::new();
     for t in tasks {

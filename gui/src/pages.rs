@@ -1495,6 +1495,7 @@ pub fn settings(g: &mut Gui, ui: &mut Ui) {
 
     if g.is_main() {
         crate::keep::card(g, ui);
+        crate::notify::card(g, ui);
         card_begin(ui, t("Die anderen Geräte"));
         ui.text(TS_BODY | TX_SECONDARY | TX_WRAP, t("Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss."));
         card_end(ui);

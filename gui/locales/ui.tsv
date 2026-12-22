@@ -259,6 +259,78 @@ Fertige Aufträge entfernen nach Tagen (0 = nie)	Remove finished jobs after days
 Fertige Aufträge bleiben, bis du sie aus der Liste nimmst.	Finished jobs stay until you take them off the list.
 Fertige Aufträge gehen von jetzt an nach {} Tagen.	Finished jobs go after {} days from now on.
 Mit dem Auftrag gehen sein Eintrag und seine Ausgabe auf diesem Gerät. Was noch läuft oder am Relay darauf wartet, geholt zu werden, bleibt.	A job's entry and its output on this machine go with it. What still runs or waits at the relay to be fetched stays.
+Keine Aufträge unterwegs	No jobs on their way
+Aufträge: das Relay antwortet nicht	Jobs: the relay does not answer
+Build Balancer öffnen	Open Build Balancer
+Sofort (1 Auftrag wird abgebrochen)	At once (1 job is cancelled)
+Sofort ({} Aufträge werden abgebrochen)	At once ({} jobs are cancelled)
+Wenn die laufenden Aufträge fertig sind	When the running jobs are done
+Weiter verleihen	Go on lending
+Verleihen anhalten	Pause lending
+Benachrichtigungen	Notifications
+Verleihen angehalten	Lending is paused
+Verleiht: startet …	Lending: starting …
+Verleiht gerade nicht	Not lending right now
+Hört auf, sobald 1 Auftrag fertig ist	Stops as soon as 1 job is done
+Hört auf, sobald {} Aufträge fertig sind	Stops as soon as {} jobs are done
+Verleiht: das Relay antwortet nicht	Lending: the relay does not answer
+Verleiht: gerade kein Auftrag	Lending: no job right now
+Verleiht: {}	Lending: {}
+1 Auftrag läuft	1 job is running
+{} Aufträge laufen	{} jobs are running
+, 1 wartet	, 1 is waiting
+, {} warten	, {} are waiting
+{} ist nicht mehr da	{} is gone
+Seit {} Minuten hat das Relay nichts mehr von dem Gerät gehört.	The relay has heard nothing from the machine for {} minutes.
+{} Geräte sind nicht mehr da	{} machines are gone
+{} ist wieder da	{} is back
+Das Gerät ist wieder verbunden.	The machine is connected again.
+{} Geräte sind wieder da	{} machines are back
+{}: Platz für Projekte fast voll	{}: the room for projects is nearly full
+{} von {} sind belegt. Reicht der Rest nicht, entfernt das Gerät, was am längsten ungenutzt ist.	{} of {} are used. Where the rest is not enough, the machine removes what was unused the longest.
+{}: Laufwerk fast voll	{}: a drive is nearly full
+Nur noch {} von {} sind frei.	Only {} of {} are free.
+Fertig: {}	Done: {}
+Am Limit beendet: {}	Stopped by a limit: {}
+Abgebrochen: {}	Cancelled: {}
+Fehlgeschlagen: {}	Failed: {}
+auf {}, nach {}	on {}, after {}
+bevor ein Gerät ihn nahm	before any machine took it
+, Exit-Code {}	, exit code {}
+{} Aufträge fertig	{} jobs done
+{} Aufträge fehlgeschlagen	{} jobs failed
+1 Auftrag fertig, {} fehlgeschlagen	1 job done, {} failed
+{} Aufträge fertig, {} fehlgeschlagen	{} jobs done, {} failed
+Geschickt	Sent
+Die Nachricht ging an {}.	The message went to {}.
+In der Demo wird nichts geschickt.	The demo sends nothing.
+So sieht eine Nachricht aus.	This is how a message looks.
+Im Hintergrund weiterlaufen und benachrichtigen	Keep running in the background and notify me
+Build Balancer bleibt als Symbol im Infobereich, auch wenn dieses Fenster zu ist, und sagt Bescheid, wenn etwas passiert.	Build Balancer stays as a symbol in the notification area, also when this window is closed, and tells you when something happens.
+Build Balancer bleibt als Symbol im Infobereich, auch wenn dieses Fenster zu ist, startet beim Anmelden ohne Fenster und sagt Bescheid, wenn etwas passiert.	Build Balancer stays as a symbol in the notification area, also when this window is closed, starts without a window when you log in, and tells you when something happens.
+stumm	muted
+Über das Symbol stumm geschaltet.	Muted from the symbol's menu.
+Wieder benachrichtigen	Notify me again
+Wenn ein Auftrag endet	When a job ends
+Nur meine	Only mine
+Auch alle fehlgeschlagenen	All failed ones, too
+Meine: hier in der App gestartet oder mit `bb run --notify` und `bb task --notify` geschickt. Enden viele kurz nacheinander, kommt eine Nachricht für alle.	Mine: started here in the app, or sent with `bb run --notify` and `bb task --notify`. When many end shortly after one another, one message tells of all.
+Wenn ein Gerät länger als 10 Minuten weg ist, und wenn es wiederkommt	When a machine is gone for longer than 10 minutes, and when it is back
+Wenn der Platz auf einem Gerät fast voll ist	When the room on a machine is nearly full
+Auch aufs Handy	On your phone, too
+Adresse	Address
+https://ntfy.sh/THEMA oder die Adresse eines Discord-Webhooks	https://ntfy.sh/TOPIC or the address of a Discord webhook
+Dienst	Service
+An der Adresse erkennen	Tell by the address
+Diese Adresse geht nicht	This address cannot be used
+Adresse speichern	Save the address
+eingerichtet	set up
+Nachrichten gehen an {}.	Messages go to {}.
+Geschickt wird erst, wenn der Schalter oben an ist.	Nothing is sent until the switch above is on.
+Die letzte Nachricht kam nicht an	The last message did not arrive
+Testnachricht schicken	Send a test message
+Adresse vergessen	Forget the address
+Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name der Aufgabe oder die Nummer des Auftrags, der Name des Geräts und wie es ausging – oder dass ein Gerät weg ist oder kaum noch Platz hat. Nie darin: Befehl, Ausgabe, Pfade, Umgebungsvariablen, die Adresse des Relays oder Schlüssel. Die Adresse ist geheim: Wer sie kennt, kann mitlesen oder selbst hineinschreiben.	A message leaves your machines. It holds only: the project, the task's name or the job's number, the machine's name and how it ended – or that a machine is gone or hardly has room left. Never in it: the command, its output, paths, environment variables, the relay's address or keys. The address is a secret: whoever knows it can read along or write there.
 Die anderen Geräte	The other machines
 Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss.	“Machines” shows the version of every machine. “Install update” there has it fetch the new version itself and start again – nobody has to walk over.
 Update einspielen	Install update
@@ -372,7 +444,6 @@ Den Bildschirm live ansehen und mit Maus und Tastatur bedienen – in einem eige
 „{}“ darf diesen Bildschirm fernsteuern: Maus und Tastatur benutzen	“{}” may control this screen remotely: use the mouse and keyboard
 Terminal …	Terminal …
 Eine Kommandozeile auf dem Gerät in einem eigenen Fenster öffnen, mit den Rechten des Benutzers dort. Das Gerät vermerkt es in seinem Protokoll.	Open a command line on the machine in a window of its own, with the rights of the user there. The machine notes it in its log.
-Erst ab Version 0.1.16: vorher dort das Update einspielen.	From version 0.1.16 on only: install the update there first.
 Wer an diesem Gerät sitzt, hat kein Terminal für das Hauptgerät erlaubt (dort: „Dieses Gerät“ oder bb-worker config --terminal yes).	Whoever sits at this machine has not allowed the main machine a terminal (there: “This machine” or bb-worker config --terminal yes).
 „{}“ darf hier ein Terminal öffnen: Befehle ausführen, die alles dürfen, was du darfst	“{}” may open a terminal here: run commands that may do all you may
 Terminal: {}	Terminal: {}

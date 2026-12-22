@@ -13,6 +13,7 @@
 //   files   the folder a worker shares: files brought there and taken from there
 //   live    the live view of a worker's screen, with its mouse and keyboard
 //   shell   a terminal of a worker
+//   notify  what the person here is told: its settings, and the message to their phone
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -24,6 +25,7 @@ pub mod files;
 pub mod fleet;
 pub mod jobs;
 pub mod live;
+pub mod notify;
 pub mod ops;
 pub mod rename;
 pub mod records;

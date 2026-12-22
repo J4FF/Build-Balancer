@@ -121,6 +121,7 @@ const P_NEEDS: Prop = ("needs", "string", "What the worker must have, e.g. \"os=
 const P_WAIT: Prop = ("wait_seconds", "integer", "Wait up to this long for the job to end before answering (0: answer at once with the job id). Keep it below your own tool timeout and ask again with bb_job.");
 const P_URGENT: Prop = ("urgent", "boolean", "Go before every waiting job that is not urgent (it stops none that runs). Only when a person waits for the result: the queue is shared with everybody else's jobs.");
 const P_EACH: Prop = ("each", "string", "Run it on several machines at once instead of one: \"os\" = one fitting machine of each operating system in the fleet, \"worker\" = every fitting machine. Answers with one job per machine, and under `absent` the systems and machines without one; the outputs go to bb-out/SYSTEM/ (or bb-out/MACHINE/) in the project's folder. Not together with `worker`.");
+const P_NOTIFY: Prop = ("notify", "boolean", "Tell the user (a message on their screen, and on their phone where they set that up) when this job ended. For a job they wait for, not for every one.");
 const P_JOB: Prop = ("job", "string", "A job id, the start of one, or \"last\".");
 
 fn tools() -> Value {
@@ -146,13 +147,14 @@ fn tools() -> Value {
                 ("sync", "boolean", "Send the project's files first (default true)."),
                 ("light", "boolean", "A light job: it holds no processors and starts at once, beside the jobs that do (a screenshot, a look at a log, `ls`). Two at a time per worker, 10 minutes at most."),
                 P_URGENT,
+                P_NOTIFY,
                 ("leave_running", "boolean", "Start the program and leave it running on the worker (an app with a window, a server): the job ends as soon as it has started. Only where the worker's owner allows it (bb-worker config --leave-running yes). Without it, everything a job starts -- also with nohup or & -- ends with the job."),
                 P_DIR,
                 P_WAIT,
             ],
             &[],
         ),
-        tool("bb_task", "Run a task defined in the project's buildbalancer.ini ([task.NAME]).", &[("task", "string", "The task's name."), P_WORKER, P_EACH, P_URGENT, P_DIR, P_WAIT], &["task"]),
+        tool("bb_task", "Run a task defined in the project's buildbalancer.ini ([task.NAME]).", &[("task", "string", "The task's name."), P_WORKER, P_EACH, P_URGENT, P_NOTIFY, P_DIR, P_WAIT], &["task"]),
         tool("bb_tasks", "List the tasks the project's buildbalancer.ini defines.", &[P_DIR], &[]),
         tool("bb_job", "The state of a job: state, exit_code, error, duration, outputs, the end of its log. With wait_seconds it waits for the job to end. Outputs of a finished job are fetched into the project folder.", &[P_JOB, P_WAIT, ("log_tail_lines", "integer", "Lines of output to include (default 40).")], &["job"]),
         tool("bb_logs", "A job's output from a byte position on (the whole log may be large: read it in pieces, or only its tail).", &[P_JOB, ("from_byte", "integer", "Start here (default 0); use next_byte of the last answer to continue."), ("max_bytes", "integer", "At most this much (default 20000)."), ("tail_lines", "integer", "Instead of a position: the last N lines.")], &["job"]),
@@ -289,6 +291,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 sync,
                 light: a.get("light").and_then(Value::as_bool).unwrap_or(false),
                 leave_running: a.get("leave_running").and_then(Value::as_bool).unwrap_or(false),
+                notify: a.get("notify").and_then(Value::as_bool).unwrap_or(false),
                 urgent: a.get("urgent").and_then(Value::as_bool).unwrap_or(false),
                 ..Request::default()
             };
@@ -323,6 +326,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 label: t.name.clone(),
                 urgent: a.get("urgent").and_then(Value::as_bool).unwrap_or(t.urgent),
                 sync: true,
+                notify: a.get("notify").and_then(Value::as_bool).unwrap_or(false),
                 ..Request::default()
             };
             let each = each_of(a, t.each)?;
