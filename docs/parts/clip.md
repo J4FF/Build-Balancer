@@ -94,8 +94,36 @@ After the lines about `bb input NAME STEP`:
 
 ## Tested
 
-(filled in below)
+On Windows 11, with development builds:
+
+- The whole way (the app's window without a display, the main machine, the relay, a worker) with
+  a stand-in for the worker's screen, keys and clipboard: `tools/smoke.d/clip.sh`. Paste and
+  copy with the keys and the buttons, `bb input` both ways, several lines, 208 KB, a text that is
+  too large, a clipboard that takes no text (no key is pressed then), the owner's "no", the log.
+- The Windows clipboard itself in a window station of its own, so not the one of the desktop in
+  use: read and written, line ends, characters beyond 16 bits, the mark for the clipboard
+  history, gone after the view, 230 KB, too large.
+
+Checked by the compiler only, not run: Linux and macOS. `tools/desk-test.sh` has checks for X11,
+GNOME and KDE (one worker finds what another one pasted, 230 KB, the app gets what was copied
+there), and `tools/smoke.d/clip.sh` uses the system's clipboard on the CI's Windows and macOS
+runners: they run for the first time when the CI does.
+
+Not tried: a paste into a real program on a real desktop, the clipboard of a locked machine, a
+main machine or worker of 0.1.15 against this version (by reading the code: an old worker gets
+plain keys as before, an old main machine never asks).
 
 ## Known limits
 
-(filled in below)
+- Text only, 256 KB at a time. Pictures, files and a text's looks do not go from one machine to
+  the other.
+- A pasted text replaces what was in the clipboard of the other machine, and is taken out again
+  when the view ends: what was in there before does not come back.
+- On a Mac as the worker Ctrl+C over the picture copies (as Command+C): a program in a terminal
+  is interrupted with the button **Ctrl+C**. Elsewhere Ctrl+C in a terminal interrupts as
+  always, and nothing is copied unless the clipboard there changes.
+- A program that takes longer than 2 seconds to copy is not waited for: **Get text** fetches it.
+- Wayland desktops without a data-control protocol, and GNOME before its remote desktop had a
+  clipboard, cannot do it: the window says so.
+- The reasons a worker gives are in English, as those of the mouse and keyboard are.
+- `BB_FAKE_DESK` is in development builds only; the smoke part is left out for a release.
