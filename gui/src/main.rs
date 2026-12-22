@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod clip;
 mod files;
 mod pages;
 mod remote;
@@ -65,6 +66,8 @@ pub mod id {
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;
+    /// text pasted and copied in the live view (clip.rs)
+    pub const CLIP: u32 = 0x36000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
     /// the tick that refreshes what the pages show
@@ -111,6 +114,13 @@ impl App for Gui {
             }
             UIC_DROP => {
                 self.files_dropped(ui);
+                true
+            }
+            // (another program has the keyboard: something may be copied there)
+            UIC_ACTIVE if arg == 0 => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.clip_here(false);
+                }
                 true
             }
             // a worker with running jobs is not closed by a slip of the hand
