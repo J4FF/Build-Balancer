@@ -425,7 +425,7 @@ pub fn table(docs: &[Value], absent: &[Absent]) -> String {
             continue;
         }
         let at = j::str_of(o, "fetched_to");
-        t += &format!("\noutputs of {}: {} files, {} {}", job, files, bb_core::util::size_text(j::u64_of(o, "bytes")), if at.is_empty() { format!("at the relay (bb fetch {})", job) } else { format!("-> {}", at) });
+        t += &format!("\noutputs of {}: {} files, {} {}", job, files, bb_core::util::size_text(j::u64_of(o, "bytes")), if at.is_empty() { format!("not fetched yet (bb fetch {})", job) } else { format!("-> {}", at) });
     }
     if !t.ends_with('\n') {
         t.push('\n');

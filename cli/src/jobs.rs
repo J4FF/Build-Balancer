@@ -345,6 +345,10 @@ pub fn pump(ctx: &Ctx, rec: &mut JobRec, wait: u32) -> Result<(), String> {
                 if state == proto::ST_RUNNING && rec.started == 0 {
                     rec.started = time;
                 }
+                // (offered to several, each got the command for its system: this one runs)
+                if state == proto::ST_RUNNING && !rec.offered.is_empty() && !detail.is_empty() {
+                    rec.command = detail.clone();
+                }
                 rec.state = state;
                 rec.detail = detail;
             }

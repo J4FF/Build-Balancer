@@ -249,7 +249,7 @@ fn detached(ctx: &Ctx, recs: &[JobRec]) -> Reply {
     if recs.iter().any(|r| !r.each.is_empty()) {
         let absent = each::absent(recs);
         let wait = format!("bb wait {}", recs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(" "));
-        let mut text: String = recs.iter().map(|r| format!("job {} sent to {} ({})\n", r.id, r.worker, r.system)).collect();
+        let mut text: String = recs.iter().map(|r| format!("job {} sent to {}{}\n", r.id, sent_to(r), if r.system.is_empty() { String::new() } else { format!(" ({})", r.system) })).collect();
         for a in &absent {
             text += &format!("no job for {}: {}\n", if a.worker.is_empty() { &a.system } else { &a.worker }, a.why);
         }
@@ -532,7 +532,8 @@ pub fn wait(args: &[String], json: bool) -> CmdResult {
         return Err(String::from("bb wait JOB..  (ids, starts of ids, or \"last\")"));
     }
     let recs: Vec<JobRec> = cli.pos.iter().map(|n| ctx.find_job(n)).collect::<Result<_, _>>()?;
-    let (several, absent) = (recs.len() > 1, each::absent(&recs));
+    let absent = each::absent(&recs);
+    let several = recs.len() > 1 || !absent.is_empty();
     let deadline = match cli.value("--timeout") {
         Some(v) => Some(tick_ms() + bb_core::util::dur_parse(v).ok_or("--timeout takes a duration like 90s, 30m or 2h")? * 1000),
         None => None,

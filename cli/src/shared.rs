@@ -260,8 +260,9 @@ pub fn voices(ctx: &Ctx, rec: &JobRec) -> Result<Vec<Voice>, String> {
     for w in ctx.workers.iter().filter(|w| if rec.open() { rec.offered.contains(&w.id) } else { w.id == rec.worker_id }) {
         out.push(voice(&w.id, ctx.pair_key(w).ok_or("the worker's key is damaged")?));
     }
-    if out.is_empty() {
-        return Err(if rec.open() { format!("none of the job's workers is paired any more ({})", rec.offered_names.join(", ")) } else { format!("the job's worker {} is no longer paired", rec.worker) });
+    // (one nobody has can still be cancelled, or run out of time, when all of them are gone)
+    if out.is_empty() && !rec.open() {
+        return Err(format!("the job's worker {} is no longer paired", rec.worker));
     }
     if let Some(key) = own_key(ctx) {
         out.push(voice(&ctx.main.id, key));

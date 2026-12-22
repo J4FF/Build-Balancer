@@ -127,12 +127,13 @@ pub fn remove_project(dir: &str, project_id: &str, slot: &str) -> Result<u64, St
             plat::delete(&below(&root, &format!("ws/{}", project_id)));
         }
     }
-    // the folders of its jobs that ended: scripts, logs, records
+    // the folders of its jobs that ended: scripts, logs, records (one whose outputs are still to
+    // go to the main machine stays, and goes with its week: job::prune)
     let jobs = plat::fs::join(dir, "jobs");
     for e in plat::fs::read_dir(&jobs).unwrap_or_default() {
         let jd = plat::fs::join(&jobs, &e.name);
         let Some(spec) = j::load::<JobSpec>(&plat::fs::join(&jd, "spec.json")) else { continue };
-        if spec.project_id == project_id && (slot.is_empty() || spec.slot == slot) && plat::file_exists(&plat::fs::join(&jd, "done.json")) == 1 {
+        if spec.project_id == project_id && (slot.is_empty() || spec.slot == slot) && plat::file_exists(&plat::fs::join(&jd, "done.json")) == 1 && !crate::direct::lies_here(&jd) {
             remove_tree(&jd);
         }
     }

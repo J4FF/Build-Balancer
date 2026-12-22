@@ -192,7 +192,7 @@ pub fn card(g: &mut Gui, ui: &mut Ui) {
             if !r.fetched_to.is_empty() {
                 s += &tf("   ·   {} Dateien in {}", &[&format!("{}", r.fetched_files), &r.fetched_to]);
             } else if !r.artifacts.is_empty() {
-                s += &tf("   ·   {} Dateien liegen am Relay", &[&format!("{}", r.artifacts.files)]);
+                s += &tf("   ·   {} Dateien noch nicht geholt", &[&format!("{}", r.artifacts.files)]);
             }
             s
         } else {

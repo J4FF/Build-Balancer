@@ -205,7 +205,7 @@ passt gerade nicht oder ist nicht da	does not fit right now or is not there
 Kein Gerät mit diesem System ist gerade online und geeignet.	No machine with this system is online and suitable right now.
 Die Aufgabe hat keinen Befehl für dieses System.	The task has no command for this system.
    ·   {} Dateien in {}	   ·   {} files in {}
-   ·   {} Dateien liegen am Relay	   ·   {} files are at the relay
+   ·   {} Dateien noch nicht geholt	   ·   {} files not fetched yet
 Ausgabe	Output
 Exit-Code {}	Exit code {}
 nicht gelaufen	not run

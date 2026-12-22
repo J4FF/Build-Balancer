@@ -203,7 +203,7 @@ impl JobList {
         if fresh + stale > BEHIND || (!list.whole && fresh > 0) {
             list.write_cache(started);
         }
-        list.rows.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        list.rows.sort_by(|a, b| (b.created, b.mtime_ns, &b.id).cmp(&(a.created, a.mtime_ns, &a.id)));
         list
     }
 

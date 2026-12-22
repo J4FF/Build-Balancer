@@ -29,7 +29,7 @@ use agent_core::record;
 use base::Ini;
 use bb_core::client::Relay;
 use bb_core::crypt::{DataKey, Keys};
-use bb_core::proto::{EnvVar, Setup, TreeRef};
+use bb_core::proto::{self, EnvVar, Setup, TreeRef};
 use bb_core::util::below;
 
 use crate::each::{self, SystemCommand};
@@ -272,6 +272,16 @@ impl Ctx {
     pub fn named(&self, mut r: JobRec) -> JobRec {
         if let Some(w) = self.workers.iter().find(|w| w.id == r.worker_id) {
             r.worker = w.name.clone();
+        }
+        if r.open() {
+            for (id, name) in r.offered.iter().zip(r.offered_names.iter_mut()) {
+                if let Some(w) = self.workers.iter().find(|w| w.id == *id) {
+                    *name = w.name.clone();
+                }
+            }
+            if r.state == proto::ST_QUEUED {
+                r.detail = crate::shared::waits_text(&r.offered_names);
+            }
         }
         r
     }

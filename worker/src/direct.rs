@@ -87,6 +87,12 @@ const LEFT: &str = "near";
 const UNUSED: i64 = 14 * 86_400;
 const UNUSED_OFF: i64 = 86_400;
 
+/// whether a job's outputs lie here only (its folder is `jd`): what says so stays until they are
+/// at the relay or arrived
+pub fn lies_here(jd: &str) -> bool {
+    plat::file_exists(&plat::fs::join(jd, LEFT)) == 1
+}
+
 /// where it listens right now
 #[derive(Clone, Default, PartialEq)]
 pub struct Told {
@@ -529,9 +535,9 @@ fn unused(w: &Worker) -> bool {
 }
 
 /// The owner removed projects while no worker runs here: what came for them goes with the last --
-/// but not what a job still waits for.
+/// but not what a job still waits for, nor outputs nobody else has yet.
 pub fn clear_idle(dir: &str) {
-    let ended = |job: &str| plat::file_exists(&plat::fs::join(&config::job_dir(dir, job), "done.json")) == 1;
+    let ended = |job: &str| plat::file_exists(&plat::fs::join(&config::job_dir(dir, job), "done.json")) == 1 && !lies_here(&config::job_dir(dir, job));
     if config::workspaces(dir).is_empty() && plat::fs::read_dir(&plat::fs::join(dir, "jobs")).unwrap_or_default().iter().all(|e| ended(&e.name)) {
         bb_core::util::remove_tree(&plat::fs::join(dir, "direct"));
     }
@@ -551,7 +557,7 @@ pub fn run(w: &Arc<Worker>) {
     d.store.open();
     for e in plat::fs::read_dir(&plat::fs::join(&w.dir, "jobs")).unwrap_or_default() {
         let jd = config::job_dir(&w.dir, &e.name);
-        if plat::file_exists(&plat::fs::join(&jd, LEFT)) == 1
+        if lies_here(&jd)
             && let Some(done) = j::load::<Done>(&plat::fs::join(&jd, "done.json"))
         {
             d.left.lock().insert(e.name, (tick_ms(), done.artifacts));

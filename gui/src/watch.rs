@@ -455,7 +455,14 @@ impl Watch {
         for id in waited {
             let Some(o) = self.open.get_mut(&id) else { continue };
             if o.worker.is_empty() {
-                continue; // nobody has it yet: its record says who took it, or how it ended
+                // Nobody had it when its record was written.  Once it waits nowhere any more,
+                // somebody took it: the relay says who, and maybe how it ended.
+                let waits = views.iter().filter(|v| v.online).filter_map(|v| v.status.as_ref()).any(|s| s.queued.iter().any(|b| b.id == id));
+                if !waits && (o.asked == 0 || t >= o.asked + self.step - self.step / 4) {
+                    o.asked = t;
+                    ask.push(id);
+                }
+                continue;
             }
             let Some(v) = views.iter().find(|v| v.paired.id == o.worker) else {
                 o.lost = true;
