@@ -133,8 +133,11 @@ bb run --no-sync ... follows that job to its worker.
 
 ## Tested
 
-By `tools/smoke.d/queue.sh` (with `BB_SMOKE_JOBS=300` as a stress test) and by hand with a relay
-and three workers of 4, 2 and 1 processors on one Windows machine:
+`tools/smoke.d/queue.sh` checks sharing, cancelling, a killed worker, `--no-sync`, urgent jobs and
+the turns (`BB_SMOKE_JOBS=300`: a stress test). **It has not run to its end yet**: the machine it
+was written on was too busy (see the report). Drop this paragraph's second half once it has.
+
+By hand, with a relay and three workers of 4, 2 and 1 processors on one Windows machine:
 
 - idle and busy fleet: the strongest free worker takes a job; one that holds the slot goes before
   a stronger one that does not; when it is busy, another one starts after the head start
