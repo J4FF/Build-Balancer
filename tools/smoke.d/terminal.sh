@@ -69,8 +69,40 @@ else
 fi
 [ -z "$terminal_py" ] || check "... and what was started in it ends with it" yes "$(wait_for 20 asides 0)"
 
+# --- switched off here, it ends at once, whatever its other end does: the relay takes nothing
+# while a program in it writes on and on
+hold_relay() { # stop | go on
+    if [ "$win" = 1 ]; then
+        "$terminal_py" -c 'import ctypes, sys
+h = ctypes.windll.kernel32.OpenProcess(0x800, 0, int(sys.argv[2]))
+n = ctypes.windll.ntdll
+(n.NtSuspendProcess if sys.argv[1] == "stop" else n.NtResumeProcess)(ctypes.c_void_p(h))' "$1" "$relay_winpid"
+    elif [ "$1" = stop ]; then kill -STOP "$relay_pid"; else kill -CONT "$relay_pid"; fi
+}
+if [ -n "$terminal_py" ]; then
+    if [ "$win" = 1 ]; then flood='while ($true) { "flood-" + (3 + 4) }'; else flood='while :; do echo flood-$((3 + 4)); done'; fi
+    "$terminal_py" "$here/terminal.py" see 'To leave' wait 2 type "$aside\r" wait 1 type "$flood\r" see 'flood-7' wait 120 -- "$shell_bb" shell smoke-worker >"$work/flood.out" 2>&1 &
+    flood_pid=$!
+    wait_for 40 asides 1 >/dev/null || cat "$work/flood.out"
+    flood_winpid=$(winpid "$flood_pid")
+    sleep 4
+    hold_relay stop
+    sleep 1
+    "$bin/bb-worker$ext" config --data "$work/worker" --terminal no >/dev/null
+    ended_off() { grep "terminal here ended after" "$wlog" | grep "switched off here"; }
+    check "switched off, a terminal ends though the relay takes nothing" yes "$([ -n "$(wait_for 20 ended_off)" ] && echo yes)"
+    check "... with what was started in it" yes "$(wait_for 20 asides 0)"
+    hold_relay go
+    exec 3>&2 2>/dev/null
+    stop "$flood_pid" "$flood_winpid"
+    wait "$flood_pid"
+    exec 2>&3 3>&-
+fi
+
 # --- the worker's log says that, not what
 check "each terminal is in the worker's log, with its start and its end" yes "$([ "$(grep -c "opened a terminal here" "$wlog")" -ge 2 ] && [ "$(grep -c "terminal here ended after" "$wlog")" -ge 2 ] && echo yes)"
-check "... and nothing of what was typed or shown" 0 "$(grep -c "one-\|two-\|sure-" "$wlog")"
+check "... and nothing of what was typed or shown" 0 "$(grep -c "one-\|two-\|sure-\|flood-" "$wlog")"
+# (the order that opened one starts no second shell when the relay brings it again after a restart)
+check "the worker's file knows the terminals there were" yes "$(grep -q '"t-' "$work/worker/state.json" && echo yes)"
 "$bin/bb-worker$ext" config --data "$work/worker" --terminal no >/dev/null
-check "switched off again, the main machine hears of it" yes "$(wait_for 30 terminal_told 0)"
+check "switched off again, the main machine hears of it" yes "$(wait_for 60 terminal_told 0)"

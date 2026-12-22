@@ -2,9 +2,11 @@
 //
 // Where the owner here allowed it (Config::terminal, off by default: a job is held to its
 // folders, a terminal may do all this machine's user may), an order starts the user's shell on
-// a pseudo terminal (bb_exec::pty).  Each terminal is a Session with three threads:
+// a pseudo terminal (bb_exec::pty).  Each terminal is a Session with four threads:
 //   serve   sends what the shell wrote, OUT_AHEAD at most beyond what the main machine has
-//           taken, and watches over the end
+//           taken
+//   guard   ends the session when it has to end.  It sends nothing, so it waits for nobody: a
+//           main machine or a relay that never lets serve finish a message keeps no shell
 //   read    reads it from the shell and holds HELD at most: beyond that the shell waits, as it
 //           does for a slow screen -- `cat` of a big file fills neither memory nor the relay
 //   write   gives the shell what was typed, in the order it was typed (it may take none for a
@@ -102,8 +104,10 @@ struct Flow {
     stop: bool,
     /// an order is missing: something typed got lost
     lost: bool,
-    /// it is over: what the shell still writes interests nobody
+    /// it is over (what the shell still writes interests nobody), and why, unless the shell
+    /// ended by itself
     over: bool,
+    why: &'static str,
     /// something was typed or written last (tick_ms)
     used: u64,
     size: (u16, u16),
@@ -142,6 +146,10 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
     if o.stop || all.ended.contains(&o.session) {
         return;
     }
+    // (kept on disk: an order the relay brings once more after a restart starts no shell)
+    if o.open && !w.state.lock().first_time(&o.session) {
+        return;
+    }
     let size = (o.cols.clamp(1, 1000) as u16, o.rows.clamp(1, 1000) as u16);
     // (a terminal that is there no more: the worker started anew, or nothing was heard for long)
     let refused = if !o.open {
@@ -160,7 +168,7 @@ pub fn order(w: &Arc<Worker>, v: &Value) {
         run: crate::live::new_run(),
         tty: o.tty,
         row: o.row.clamp(1, 1000) as u16,
-        st: Mutex::new(Flow { until: 0, stop: false, lost: false, over: false, used: tick_ms(), size, keys: VecDeque::new(), came: 0, given: 0, eof: false, out: Vec::new(), sent: 0, seen: 0, out_end: false, break_until: 0 }),
+        st: Mutex::new(Flow { until: 0, stop: false, lost: false, over: false, why: "", used: tick_ms(), size, keys: VecDeque::new(), came: 0, given: 0, eof: false, out: Vec::new(), sent: 0, seen: 0, out_end: false, break_until: 0 }),
         wake: Condvar::new(),
     });
     // (a main machine that listens to the same channel anew has given up the one before)
@@ -294,42 +302,37 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
         _ => "",
     };
     plat::log_info("worker", &format!("the main machine opened a terminal here ({}{}); bb-worker config --terminal no stops that", line.shell, rights));
+    let (w1, s1, p1) = (w.clone(), s.clone(), pty.clone());
+    let watched = plat::thread_spawn(0, Box::new(move || guard(&w1, &s1, &p1, started)));
     let threads = {
         let (s1, p1, s2, p2) = (s.clone(), pty.clone(), s.clone(), pty.clone());
         plat::thread_spawn(0, Box::new(move || read(&s1, &p1))).is_some() && plat::thread_spawn(0, Box::new(move || write(&s2, &p2))).is_some()
     };
+    if watched.is_none() || !threads {
+        over(s, &pty, started, "the system gives no thread for it", "the system gives no thread for it");
+    }
     // the first message: which shell, and the run what is typed has to name
     let hello = line.head();
     let mut told = line.send(hello, &[]);
     let mut looked = 0u64;
     // the shell's end: its exit code, and until when its output is waited for (tick_ms)
     let mut exit: Option<(i32, u64)> = None;
-    let mut why = if threads { "" } else { "the system gives no thread for it" };
-    while why.is_empty() {
+    loop {
         // what is to be sent now, if anything
         let (out, at, got, ended, done) = {
             let mut done;
             let mut st = s.st.lock();
             loop {
                 let t = tick_ms();
-                if st.stop {
-                    why = "it was closed there";
-                } else if st.lost {
-                    why = "something that was typed got lost on the way";
-                } else if t > st.until {
-                    why = "nothing was heard of the main machine any more";
-                } else if w.stopping() {
-                    why = "the worker ends";
-                }
                 let room = OUT_AHEAD.saturating_sub(st.sent - st.seen) as usize;
                 let keep = t.saturating_sub(line.at) >= KEEP_MS || st.given - line.got >= KEYS_AHEAD / 4;
                 done = exit.is_some_and(|(_, until)| st.out.is_empty() && (st.out_end || t > until.max(st.used + 1000)));
-                if !why.is_empty() || done || !told || keep || room > 0 && !st.out.is_empty() || st.size != size || exit.is_none() && t.saturating_sub(looked) >= LOOK_MS as u64 || exit.is_none() && st.out_end {
+                if st.over || done || !told || keep || room > 0 && !st.out.is_empty() || st.size != size || exit.is_none() && t.saturating_sub(looked) >= LOOK_MS as u64 || exit.is_none() && st.out_end {
                     break;
                 }
                 st = s.wake.wait_timeout(st, Some(LOOK_MS)).0;
             }
-            if !why.is_empty() {
+            if st.over {
                 break;
             }
             if st.size != size {
@@ -341,10 +344,6 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
         };
         if tick_ms().saturating_sub(looked) >= LOOK_MS as u64 {
             looked = tick_ms();
-            if !w.cfg.lock().terminal {
-                why = "terminals were switched off here";
-                break;
-            }
         }
         if exit.is_none() && let Some(code) = pty.exited() {
             // (its output comes to its end now: the reader does not wait for the main machine)
@@ -359,6 +358,7 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
             continue;
         }
         if let Some((code, _)) = exit.filter(|_| done) {
+            over(s, &pty, started, "", &format!("the shell ended with exit code {}", code));
             line.last(Some(code), "");
             break;
         }
@@ -382,22 +382,56 @@ fn serve(w: &Arc<Worker>, s: &Arc<Session>) {
             plat::sleep_ms(300);
         }
     }
+    // (one that closed it listens no more, and has removed the channel)
+    let (why, closed) = {
+        let st = s.st.lock();
+        (st.why, st.stop)
+    };
+    if !why.is_empty() && !closed {
+        line.last(None, why);
+    }
+    // (the worker may end once this one is through: what ran in the terminal is gone by then)
+    if let Some(t) = watched {
+        t.join();
+    }
+}
+
+/// End a session with everything started in it, and note that in the log: whoever finds first
+/// that it is over does.
+fn over(s: &Session, pty: &Pty, started: u64, why: &'static str, end: &str) {
     {
         let mut st = s.st.lock();
-        st.over = true;
-        st.out.clear();
+        if st.over {
+            return;
+        }
+        (st.over, st.why) = (true, why);
         s.wake.notify_all();
     }
     pty.end();
-    let end = match exit {
-        Some((code, _)) if why.is_empty() => format!("the shell ended with exit code {}", code),
-        _ => String::from(why),
-    };
     plat::log_info("worker", &format!("the main machine's terminal here ended after {}: {}", dur_text(tick_ms() - started), end));
-    // (one that closed it listens no more, and has removed the channel)
-    if !why.is_empty() && !s.st.lock().stop {
-        line.last(None, why);
-    }
+}
+
+/// the thread that ends a session when it has to end, whatever the others are at
+fn guard(w: &Worker, s: &Session, pty: &Pty, started: u64) {
+    let why = loop {
+        let allowed = w.cfg.lock().terminal;
+        let st = s.st.lock();
+        if st.over {
+            return;
+        } else if st.stop {
+            break "it was closed there";
+        } else if st.lost {
+            break "something that was typed got lost on the way";
+        } else if tick_ms() > st.until {
+            break "nothing was heard of the main machine any more";
+        } else if w.stopping() {
+            break "the worker ends";
+        } else if !allowed {
+            break "terminals were switched off here";
+        }
+        drop(s.wake.wait_timeout(st, Some(LOOK_MS)));
+    };
+    over(s, pty, started, why, why);
 }
 
 /// the thread that reads from the shell

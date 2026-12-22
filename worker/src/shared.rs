@@ -117,10 +117,7 @@ pub fn told(w: &Worker, id: &str, by: &str) {
     // (while this worker is asking for it right now, the relay's answer says the same)
     if !drop_copy(w, id) && !w.sched.lock().has(id) {
         // it was quicker than the job itself: that one is not taken when it comes
-        let mut st = w.state.lock();
-        if !st.seen.iter().any(|x| x == id) {
-            st.seen.push(String::from(id));
-        }
+        w.state.lock().took(id);
     }
 }
 

@@ -906,12 +906,13 @@ one that is listened at.
   read. Typed and written bytes are two streams, each message says at which place of its stream
   it begins: one that comes twice changes nothing, a gap ends the session instead of leaving a
   hole. What is typed counts only with the `run` the worker drew for that shell, so an order
-  read again after a restart types nothing. The worker has 256 KiB on their way at most beyond
-  what the main machine has taken (`seen`) and holds as much again; then the shell waits, as for
-  a slow screen. Typed bytes go the other way with 64 KiB. After a Ctrl+C the worker reads on for
-  three seconds whatever comes: a Windows console whose output is stuck hears no key. Three
-  threads a session (send, read, write), so neither a shell that reads nothing nor a slow relay
-  holds up the worker's inbox. It ends with the shell, with `stop`, 45 s after the last order
+  read again after a restart types nothing, and starts no shell either (`State::seen`). The
+  worker has 256 KiB on their way at most beyond what the main machine has taken (`seen`) and
+  holds as much again; then the shell waits, as for a slow screen. Typed bytes go the other way with 64 KiB. After a Ctrl+C the worker reads on for
+  three seconds whatever comes: a Windows console whose output is stuck hears no key. Four
+  threads a session: send, read, write, so neither a shell that reads nothing nor a slow relay
+  holds up the worker's inbox, and one that ends it and sends nothing, so a relay that never
+  answers keeps no shell alive. It ends with the shell, with `stop`, 45 s after the last order
   (each side says something every 8 s), when `Config::terminal` is switched off and with the
   worker. On Windows a job object ends what was started in it; on Linux and macOS the shell
   leads a session of its own, whose processes get SIGHUP and, half a second later, SIGKILL --

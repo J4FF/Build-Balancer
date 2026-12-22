@@ -17,7 +17,8 @@ use crate::Worker;
 
 pub fn order(w: &Worker, v: &Value) {
     let id = j::str_of(v, "id");
-    if !bb_core::util::id_ok(id) || !first_time(w, id) {
+    // (one read again after a restart must not undo a name its owner set here since)
+    if !bb_core::util::id_ok(id) || !w.state.lock().first_time(id) {
         return;
     }
     let result = names::check(j::str_of(v, "name")).and_then(|name| take(w, &name));
@@ -35,19 +36,6 @@ pub fn order(w: &Worker, v: &Value) {
         }
         Err(e) => plat::log_warn("worker", &format!("the main machine's new name for this machine was not taken: {}", e)),
     }
-}
-
-/// Whether the order comes for the first time: one read again after a restart must not undo a
-/// name its owner set here since.
-fn first_time(w: &Worker, id: &str) -> bool {
-    let mut st = w.state.lock();
-    if st.seen.iter().any(|s| s == id) {
-        return false;
-    }
-    st.seen.push(String::from(id));
-    let extra = st.seen.len().saturating_sub(2000);
-    st.seen.drain(..extra);
-    true
 }
 
 /// write the name into worker.json -> the name before and the settings now (None: it is
