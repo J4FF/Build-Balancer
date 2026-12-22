@@ -166,13 +166,14 @@ pub fn running(data_dir: &str) -> Vec<u32> {
     let mut hosts = Vec::new();
     for e in plat::fs::read_dir(&root).unwrap_or_default() {
         let jd = plat::fs::join(&root, &e.name);
-        if plat::file_exists(&path(&jd, "exit")) == 1 {
-            continue;
-        }
-        if let Some((pid, start)) = read_id(&jd, "host.pid")
-            && bb_exec::sys::alive(pid, start)
-        {
-            hosts.push(pid);
+        // (its command's, or its project's setup before that)
+        for dir in [path(&jd, "setup"), jd] {
+            if plat::file_exists(&path(&dir, "exit")) != 1
+                && let Some((pid, start)) = read_id(&dir, "host.pid")
+                && bb_exec::sys::alive(pid, start)
+            {
+                hosts.push(pid);
+            }
         }
     }
     hosts
