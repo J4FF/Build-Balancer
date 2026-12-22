@@ -14,7 +14,7 @@ use crate::jobs::{self, Request};
 use crate::{ctx, fleet, parse, say, CmdResult, Reply};
 
 const RUN_VALUED: &[&str] = &["--worker", "--needs", "--cpu", "--ram", "--timeout", "--out", "--env", "--slot", "--cwd", "--sh", "--shell", "--label", "--to"];
-const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running"];
+const RUN_FLAGS: &[&str] = &["--detach", "--no-sync", "--no-fetch", "--quiet", "--all", "--light", "--leave-running", "--notify"];
 const RUN_SHORT: &[(&str, &str)] = &[("-w", "--worker"), ("-d", "--detach"), ("-q", "--quiet"), ("-o", "--out")];
 
 /// the options of `bb run` that `bb task` and `bb sync` share, laid over a request
@@ -53,6 +53,9 @@ fn overrides(cli: &Cli, r: &mut Request) -> Result<(), String> {
     }
     if cli.flag("--leave-running") {
         r.leave_running = true;
+    }
+    if cli.flag("--notify") {
+        r.notify = true;
     }
     Ok(())
 }
@@ -194,6 +197,16 @@ fn finish(ctx: &Ctx, mut recs: Vec<JobRec>, cli: &Cli, json: bool, deadline: Opt
     Ok(Reply { code, text: String::new(), json: json_doc })
 }
 
+/// --notify where nobody would tell: said at once, not found out by waiting
+fn check_notify(ctx: &Ctx, cli: &Cli, quiet: bool) {
+    if !quiet
+        && cli.flag("--notify")
+        && let Some(why) = bb_main::notify::nobody_tells(&ctx.dir)
+    {
+        say(&format!("note: {}", why));
+    }
+}
+
 fn detached(ctx: &Ctx, recs: &[JobRec]) -> Reply {
     let text: String = recs.iter().map(|r| format!("job {} sent to {}  (bb status {} / bb logs -f {} / bb wait {})\n", r.id, r.worker, r.id, r.id, r.id)).collect();
     let docs: Vec<Value> = recs.iter().map(|r| jobs::job_json(ctx, r, 0)).collect();
@@ -250,6 +263,7 @@ pub fn run(args: &[String], json: bool) -> CmdResult {
             }
         }
     let quiet = json || cli.flag("--quiet");
+    check_notify(&ctx, &cli, quiet);
     let mut views = fleet::fleet(&ctx)?;
     let mut rec = jobs::submit(&ctx, project.as_ref(), &req, &mut views, &mut |m| {
         if !quiet {
@@ -272,6 +286,7 @@ pub fn task(args: &[String], json: bool) -> CmdResult {
         return Err(format!("bb task NAME.. (or --all); {}", if project.tasks.is_empty() { format!("{} defines none yet", conf::PROJECT_FILE) } else { format!("there are: {}", project.tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")) }));
     }
     let quiet = json || cli.flag("--quiet");
+    check_notify(&ctx, &cli, quiet);
     let mut views = fleet::fleet(&ctx)?;
     let mut recs = Vec::new();
     for t in tasks {

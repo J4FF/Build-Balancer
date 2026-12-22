@@ -6,6 +6,7 @@
 //   main.json          this machine's identity: relay, token, secret key, the fleet's data key
 //   workers.json       the paired workers with their public keys
 //   jobs/<id>.json     a job's record;  jobs/<id>.log  its output
+//   notify.json        what the person here is told, and their phone's address (notify.rs)
 //   projects/<id>/known   what the last scan of a project hashed (so unchanged files are not read again)
 //
 // In a project, one file -- buildbalancer.ini in its root:
@@ -76,6 +77,8 @@ record! {
         pub project_dir: String,
         pub slot: String,
         pub label: String,
+        /// someone wants to be told when it ended (bb run --notify, started in the app)
+        pub notify: bool,
         pub command: String,
         pub outputs: Vec<String>,
         pub state: String,

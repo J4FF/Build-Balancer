@@ -47,6 +47,8 @@ pub struct Request {
     pub light: bool,
     /// start the program and leave it running on the worker (JobSpec::leave_running)
     pub leave_running: bool,
+    /// tell the person here when it ended (JobRec::notify; the worker does not learn of it)
+    pub notify: bool,
 }
 
 /// the id of the workspace for commands outside a project
@@ -158,6 +160,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         project_dir,
         slot: spec.slot.clone(),
         label: spec.label.clone(),
+        notify: req.notify,
         command: spec.command_text(),
         outputs: spec.outputs.clone(),
         state: String::from(proto::ST_SUBMITTED),

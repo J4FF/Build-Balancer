@@ -17,6 +17,7 @@
 //   bb sync [-w WORKER | --all]   send the project without running anything
 //   bb jobs | status JOB | logs JOB [-f] | wait JOB.. | cancel JOB | fetch JOB | forget JOB
 //   bb clean [-w WORKER | --all]  remove what a worker (every worker) keeps of the project
+//   bb notify [--url URL] [--test] [--off]   what the app tells the person here, and their phone's address
 //   bb update [--check] [-w WORKER | --workers | --all]   the newest release: for this machine,
 //                                 for workers (they fetch it themselves and start again), or both
 //   bb relay                      what the relay holds
@@ -33,6 +34,7 @@ extern crate alloc;
 
 mod guide;
 mod mcp;
+mod notify_cmd;
 mod run;
 
 use alloc::format;
@@ -105,6 +107,7 @@ fn usage() -> String {
          \x20                        where the worker's owner allows it; otherwise everything a\n\
          \x20                        job starts -- also with nohup or & -- ends with the job\n\
          \x20   --no-fetch           leave the outputs at the relay (bb fetch JOB)   --to DIR\n\
+         \x20   --notify             have the app tell you when the job ended (bb notify)\n\
          bb task NAME.. | --all [-w NAME] [-d] run tasks of buildbalancer.ini (several: at once)\n\
          bb tasks                              list them\n\
          bb sync [-w NAME | --all]             send the project only\n\
@@ -119,6 +122,10 @@ fn usage() -> String {
          bb clean [-w NAME | --all]            remove what a worker (--all: every worker) keeps of this project\n\
          bb update [--check]                   fetch the newest release for this machine (--check: only look)\n\
          bb update -w NAME | --workers | --all have a worker, all workers, or them and this machine update\n\
+         bb notify                             what the app tells you (jobs that ended, machines that are gone)\n\
+         \x20   --url URL            ... on your phone, too: an ntfy topic, or a Discord webhook\n\
+         \x20                        (--kind ntfy|discord where the address does not show which)\n\
+         \x20   --test               send a message there      --off   forget the address\n\
          \n\
          bb relay                              what the relay holds\n\
          bb mcp                                serve these as tools for an AI agent (MCP, stdio)\n\
@@ -167,6 +174,7 @@ fn main_cmd() -> i32 {
         "fetch" => run::fetch(rest),
         "forget" => run::forget(rest),
         "clean" => run::clean(rest),
+        "notify" => notify_cmd::notify(rest),
         "update" => update(rest),
         "mcp" => {
             return match Cli::parse(rest, &["--config"], &[], false) {
