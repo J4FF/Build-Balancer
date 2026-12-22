@@ -485,7 +485,7 @@ impl Gui {
             return;
         }
         self.upd_waiting = false;
-        self.upd_install = Some(ui.spawn(spawn_blocking(|| bb_worker::engine::update_programs(&mut |_| {}))));
+        self.upd_install = Some(ui.spawn(spawn_blocking(|| bb_worker::update::programs(&mut |_| {}))));
     }
 
     /// the update did not happen: jobs may start again
@@ -1408,11 +1408,18 @@ impl Gui {
                 }
                 Ok(None) => {
                     self.release_jobs();
+                    if let Some(en) = &self.engine {
+                        bb_worker::update::tell(&en.w, "");
+                    }
                     (self.upd_ordered, self.upd_tries) = (false, 0);
                     self.upd_found = Some(bb_update::Check { current: String::from(bb_core::VERSION), latest: String::from(bb_core::VERSION), newer: false });
                 }
                 Err(e) => {
                     self.release_jobs();
+                    // (whoever asked from afar sees nothing of this window)
+                    if let Some(en) = self.engine.as_ref().filter(|_| self.upd_ordered) {
+                        bb_worker::update::tell(&en.w, &e);
+                    }
                     self.upd_tries += 1;
                     if self.upd_ordered && self.upd_tries < 4 {
                         // asked for from afar: a download can fail, so once more in a minute

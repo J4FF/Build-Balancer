@@ -42,13 +42,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use bb_core::util::{out, size_text, tick_ms, Cli};
-use bb_exec::svc;
+use bb_exec::{svc, updater};
 use bb_worker::engine::not_paired;
 use bb_worker::settle::{self, SERVICE};
 use bb_worker::{cleanup, config, engine, host, join, load};
 
 const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files", "--direct"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files", "--direct", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files", "--direct", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check", updater::ARG];
 
 /// A command that did not work: said to the person who typed it, with its line breaks (the
 /// log has one line for a message).
@@ -241,21 +241,29 @@ fn joined(cli: &Cli, dir: &str, c: &config::Config) -> i32 {
 /// up (it could not be started, or ended at once) must not be the end of the lending.  Then
 /// this one, old as it is, works on, and tries again later.
 
-/// bb-worker update [--check]
+/// bb-worker update [--check] -- also as the system starts it when the worker asks for it
+/// (bb_exec::updater): that one tells the worker what came of it
 fn update_cmd(cli: &Cli, dir: &str) -> i32 {
-    let c = match bb_update::check() {
-        Ok(c) => c,
-        Err(e) => return fail(&e),
-    };
+    let asked = cli.flag(updater::ARG);
+    let r = update(cli, dir, asked);
+    if asked {
+        updater::tell(&r);
+    }
+    match r {
+        Ok(()) => 0,
+        Err(e) => fail(&e),
+    }
+}
+
+fn update(cli: &Cli, dir: &str, asked: bool) -> Result<(), String> {
+    let c = bb_update::check()?;
     if cli.flag("--check") {
         out(&if c.newer { format!("Version {} is available (this is {}): bb-worker update\n", c.latest, c.current) } else { format!("bb-worker {} is the newest version.\n", c.current) });
-        return 0;
+        return Ok(());
     }
-    let Some(own) = bb_update::own_dir() else { return fail("the program's own folder is unknown") };
+    let own = bb_update::own_dir().ok_or("the program's own folder is unknown")?;
     if c.newer {
-        if let Err(e) = bb_update::install(&c.latest, &own, &mut |m| out(&format!("{} ...\n", m))) {
-            return fail(&e);
-        }
+        bb_update::install(&c.latest, &own, &mut |m| out(&format!("{} ...\n", m)))?;
         out(&format!("Version {} is installed in {} (bb, bb-worker, bb-relay, BuildBalancer).\n", c.latest, own));
     } else {
         out(&format!("bb-worker {} is the newest version.\n", c.current));
@@ -267,7 +275,7 @@ fn update_cmd(cli: &Cli, dir: &str) -> i32 {
         && let Err(e) = svc::refresh_program(SERVICE, &plat::fs::join(&own, &bb_update::file_name("bb-worker")))
     {
         if c.newer {
-            return fail(&e);
+            return Err(e);
         }
         bb_core::util::err(&format!("bb-worker: note: the service still starts the program from before: {}\n", e));
     }
@@ -278,7 +286,7 @@ fn update_cmd(cli: &Cli, dir: &str) -> i32 {
     if config::load(dir).is_some() && plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none() {
         let word = if c.newer { String::from("now") } else { String::from(bb_core::VERSION) };
         if !bb_core::util::put_file(&engine::restart_request(dir), word.as_bytes()) {
-            return fail("the worker that runs here could not be asked to start again: start it again yourself (the app, the service, or bb-worker run)");
+            return Err(String::from("the worker that runs here could not be asked to start again: start it again yourself (the app, the service, or bb-worker run)"));
         }
         out(if c.newer { "The worker that runs here starts again with the new version as soon as that cuts no job off.\n" } else { "A worker that still runs an older version here starts again as soon as that cuts no job off.\n" });
     } else if c.newer && svc::installed(SERVICE) && plat::service::state(SERVICE) == plat::service::ServiceState::Running {
@@ -287,7 +295,11 @@ fn update_cmd(cli: &Cli, dir: &str) -> i32 {
         // program was replaced.
         out(&format!("The service {} sees the new programs by itself and starts again with them as soon as that cuts no job off.\n", SERVICE));
     }
-    0
+    // ... and from the next release on nobody has to come here for it
+    if !asked && let Some(m) = settle::keep_updated() {
+        out(&format!("{}\n", m));
+    }
+    Ok(())
 }
 
 fn config_cmd(cli: &Cli, dir: &str) -> i32 {

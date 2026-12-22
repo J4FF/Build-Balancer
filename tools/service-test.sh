@@ -4,7 +4,8 @@
 # keeps its data folder and its setup line, the worker's service runs jobs as the person who
 # installed it (not as root) with that person's PATH, a server is set up by one command -- and
 # brought up to date by the same one: the install line run again starts the relay again.  And
-# the same where there is nobody but root: the worker's jobs get a user made for them.
+# the same where there is nobody but root: the worker's jobs get a user made for them.  And a
+# worker whose programs are root's comes to a new release all the same.
 #
 #   BB_SERVICE_TEST=1 tools/service-test.sh FOLDER_WITH_THE_PROGRAMS
 #
@@ -52,7 +53,7 @@ cleanup() {
     sudo "$bin/bb-worker" service uninstall >/dev/null 2>&1
     sudo "$bin/bb-relay" service uninstall >/dev/null 2>&1
     sudo userdel -r "$account" >/dev/null 2>&1
-    sudo rm -rf "$system" "$open" "$roots" /root/bb-service-test
+    sudo rm -rf "$system" "$open" "$roots" /root/bb-service-test /etc/systemd/system/buildbalancer-worker.service.d /etc/systemd/system/buildbalancer-worker-update.service.d
     rm -rf "$own" "$work"
 }
 trap cleanup EXIT
@@ -385,12 +386,98 @@ line >"$work/plain.out" 2>&1
 check "the plain install line ends well on a server" 0 $?
 check "... and starts its relay again, too" yes "$([ "$(entered)" != "$was" ] && echo yes)"
 
+# --- a worker whose programs are root's, as install.sh puts them into /usr/local/bin: its user
+# cannot replace them, so the system does when the main machine asks.  (Both look for the
+# release at the test's own place.)
+units=/etc/systemd/system
+for u in buildbalancer-worker buildbalancer-worker-update; do
+    sudo mkdir -p "$units/$u.service.d"
+    printf '[Service]\nEnvironment=BB_RELEASE_URL=http://127.0.0.1:%s\n' "$web" | sudo tee "$units/$u.service.d/test.conf" >/dev/null
+done
+echo "99.0.0" >"$work/release/VERSION"
+archive=$(ls "$work"/release/buildbalancer-*)
+export BB_CONFIG="$work/main2"
+"$bb" setup "127.0.0.1:$port" "$key" --name update-main >/dev/null || die "the main machine for the updates could not be set up" "$work/line.out"
+rlog() { sudo grep -c "$1" "$theirs/logs/worker.log" 2>/dev/null; }
+watches() { systemctl is-active buildbalancer-worker-update.path; }
+not_updated() { "$bb" workers | grep "its update did not work"; }
+put_programs() { # the folder, root's
+    sudo mkdir -p "$1" && sudo cp "$work"/pack/* "$1/" && sudo chmod 755 "$1" "$1"/*
+}
+
+# where somebody else could put another program in that place, root starts none unattended:
+# the worker says what there is to do instead
+sudo mkdir -p "$roots/open" && sudo chmod 777 "$roots/open"
+put_programs "$roots/open/bin"
+new_code
+sudo env -u SUDO_USER "$roots/open/bin/bb-worker" join "127.0.0.1:$port" "$code" --name roots-worker --cpu 2 --priority normal >"$work/ujoin.out" 2>&1
+check "a worker with root's programs in a place that is not root's alone" 0 $?
+paired
+check "... is not updated by the system" "1 no" "$(grep -c "cannot be updated from the main machine: others than root can write to" "$work/ujoin.out") $([ -e "$units/buildbalancer-worker-update.path" ] && echo yes || echo no)"
+wait_for 40 online >/dev/null || die "the worker with root's programs did not come online" "$work/ujoin.out"
+"$bb" update -w roots-worker >/dev/null
+check "... and says so when it is asked to, with what to do" 1 "$(wait_for 60 not_updated | grep -c "Once, on that machine:  sudo $roots/open/bin/bb-worker update")"
+sudo "$roots/open/bin/bb-worker" service uninstall >/dev/null
+
+put_programs "$roots/bin"
+sudo env -u SUDO_USER "$roots/bin/bb-worker" service install >"$work/uinstall.out" 2>&1
+check "with root's programs where only root can write" 0 $?
+check "... the system replaces them, and says so" "1 active" "$(grep -c "so the system does (buildbalancer-worker-update.service)" "$work/uinstall.out") $(watches)"
+check "... for a worker that has no rights itself" "User=$account" "$(runs_as)"
+wait_for 40 online >/dev/null || die "the worker with root's programs did not come online" "$work/uinstall.out"
+
+# (the release holds the same programs: what shows that they were replaced is their time)
+: >"$work/before"
+sleep 1.1
+new_programs() { [ "$roots/bin/bb-worker" -nt "$work/before" ] && [ "$roots/bin/bb" -nt "$work/before" ] && echo yes; }
+state_of() { "$bb" status "$1" --json | grep '"state"' | sed 's/.*: "\(.*\)".*/\1/'; }
+in_state() { [ "$(state_of "$1")" = "$2" ] && echo yes; }
+long=$(cd "$work/proj" && "$bb" run -d --json --no-sync --sh "sleep 20" | grep '"job"' | sed 's/.*: "\(.*\)".*/\1/')
+wait_for 30 in_state "$long" running >/dev/null || die "the job did not get to run before the update was asked for" "$work/uinstall.out"
+"$bb" update -w roots-worker >/dev/null
+check "the main machine's word replaces programs that are root's" yes "$(wait_for 90 new_programs)"
+check "... which stay root's" "root 755" "$(stat -c '%U %a' "$roots/bin/bb-worker")"
+taken() { [ "$(rlog "$long taken over")" = 1 ] && echo yes; }
+check "... and the worker starts again with them, a running job runs on" yes "$(wait_for 60 taken)"
+(cd "$work/proj" && "$bb" wait "$long" --timeout 2m >/dev/null 2>&1)
+check "... to its end" done "$(state_of "$long")"
+wait_for 40 online >/dev/null
+check "... and the next one runs" "$account" "$(cd "$work/proj" && says 'id -un')"
+check "... with nothing to complain about" "" "$(not_updated)"
+
+# what goes wrong there reaches the main machine
+cp "$archive" "$work/good"
+echo x >>"$archive"
+: >"$work/before"
+sleep 1.1
+"$bb" update -w roots-worker >/dev/null
+check "why the system could not do it is said on the main machine" 1 "$(wait_for 60 not_updated | grep -c "does not match the release's checksum")"
+check "... and the programs stay as they were" "" "$(new_programs)"
+cp "$work/good" "$archive"
+check "... until the next try, a minute later, can" yes "$(wait_for 120 new_programs)"
+settled() { [ -z "$(not_updated)" ] && online >/dev/null && echo yes; }
+check "... and nothing is said any more" yes "$(wait_for 60 settled)"
+
+# a service from before this could be: the install line, run again as root, adds it and stops nothing
+sudo systemctl disable --quiet --now buildbalancer-worker-update.path
+sudo rm -f "$units/buildbalancer-worker-update.path" "$units/buildbalancer-worker-update.service"
+sudo systemctl daemon-reload
+sudo env BB_RELEASE_URL="http://127.0.0.1:$web" BB_INSTALL_DIR="$roots/bin" sh "$root/install.sh" >"$work/adds.out" 2>&1
+check "the install line run again on a worker's server" 0 $?
+check "... has the system update it from then on" active "$(watches)"
+wait_for 60 online >/dev/null
+sudo tail -60 "$theirs/logs/worker.log" >"$work/roots-worker.log" 2>/dev/null
+sudo env -u SUDO_USER "$roots/bin/bb-worker" leave --purge >"$work/leave5.out" 2>&1
+check "a worker that leaves takes that along" "0 no no" "$? $([ -e "$units/buildbalancer-worker-update.path" ] && echo yes || echo no) $([ -e "$units/buildbalancer-worker-update.service" ] && echo yes || echo no)"
+
 echo
 if [ "$fails" = 0 ]; then echo "all service checks passed"; else
     echo "$fails service check(s) failed"
-    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out loose.out leave2.out sjoin.out leave3.out rooted.out leave4.out fresh.out line.out plain.out; do
+    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out loose.out leave2.out sjoin.out leave3.out rooted.out leave4.out fresh.out line.out plain.out ujoin.out uinstall.out adds.out leave5.out roots-worker.log; do
         echo "--- $f"
         cat "$work/$f" 2>/dev/null
     done
+    echo "--- what the system said about the updates"
+    sudo journalctl -u buildbalancer-worker-update.service -u buildbalancer-worker-update.path -n 40 --no-pager 2>/dev/null
 fi
 exit "$fails"

@@ -154,7 +154,8 @@ pub fn can_run(u: &User, exe: &str) -> bool {
     !matches!(crate::tools::run_brief(tool, &["-u", &u.name, "--", exe, "--version"], 10_000), Some((code, _)) if code != 0)
 }
 
-/// Make a folder as a user (root asks) -> whether that user can write to it
+/// Make a folder as a user, where it is not there yet (root asks) -> whether that user can
+/// write to it
 pub fn mkdir_as(u: &User, path: &str) -> bool {
     let Ok(tool) = runuser() else { return false };
     matches!(crate::tools::run_brief(tool, &["-u", &u.name, "--", "/bin/sh", "-c", "mkdir -p -- \"$1\" && test -w \"$1\"", "sh", path], 10_000), Some((0, _)))
@@ -349,6 +350,8 @@ pub struct Unit {
     pub user: String,
     /// the data folder it was given
     pub data: String,
+    /// the program it starts
+    pub exe: String,
 }
 
 fn unit_path(name: &str) -> String {
@@ -366,24 +369,28 @@ pub fn unit(name: &str) -> Option<Unit> {
 fn unit_read(text: &str) -> Unit {
     let value = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)).unwrap_or("");
     let exec = value("ExecStart=");
-    // the argument after --data, as JFLib writes one: in quotes where it holds a space
-    let after = exec.split_once(" --data ").map_or("", |(_, a)| a.trim_start());
-    let (mut data, mut escaped) = (String::new(), false);
-    let quoted = after.starts_with('"');
-    for c in after.chars().skip(quoted as usize) {
+    let user = value("User=").trim();
+    Unit { user: String::from(if user == "root" { "" } else { user }), data: exec.split_once(" --data ").map(|(_, a)| unit_word(a)).unwrap_or_default(), exe: unit_word(exec) }
+}
+
+/// the first word of a unit's command line, as JFLib writes one: in quotes where it holds a space
+fn unit_word(line: &str) -> String {
+    let line = line.trim_start();
+    let (mut word, mut escaped) = (String::new(), false);
+    let quoted = line.starts_with('"');
+    for c in line.chars().skip(quoted as usize) {
         match c {
             _ if escaped => {
-                data.push(c);
+                word.push(c);
                 escaped = false;
             }
             '\\' if quoted => escaped = true,
             '"' if quoted => break,
             ' ' if !quoted => break,
-            _ => data.push(c),
+            _ => word.push(c),
         }
     }
-    let user = value("User=").trim();
-    Unit { user: String::from(if user == "root" { "" } else { user }), data: data.replace("%%", "%").replace("$$", "$") }
+    word.replace("%%", "%").replace("$$", "$")
 }
 
 /// whether this is a Linux that systemd runs: where a service can be installed
@@ -420,7 +427,7 @@ pub fn enable(_name: &str) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn systemctl(args: &[&str]) -> Result<(), String> {
+pub(crate) fn systemctl(args: &[&str]) -> Result<(), String> {
     match crate::tools::run_brief("systemctl", args, 30_000) {
         Some((0, _)) => Ok(()),
         Some((_, out)) => Err(format!("systemctl {}: {}", args.join(" "), out.trim())),
@@ -498,7 +505,11 @@ pub fn uninstall(name: &str) -> Result<(), String> {
     if plat::service::state(name) == ServiceState::NotInstalled {
         return Err(format!("the service {} is not installed", name));
     }
-    plat::service::uninstall(name)
+    plat::service::uninstall(name)?;
+    if name == WORKER_SERVICE {
+        crate::updater::remove();
+    }
+    Ok(())
 }
 
 pub fn installed(name: &str) -> bool {

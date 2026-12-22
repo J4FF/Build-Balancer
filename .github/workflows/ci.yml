@@ -69,7 +69,7 @@ jobs:
       # data folder that person already has, and a server is set up by one command
       - name: The programs as system services
         if: runner.os == 'Linux'
-        timeout-minutes: 10
+        timeout-minutes: 15
         env:
           BB_SERVICE_TEST: 1
         run: sh tools/service-test.sh target/${{ matrix.target }}/debug

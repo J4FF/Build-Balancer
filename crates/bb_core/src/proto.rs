@@ -288,6 +288,9 @@ record! {
         /// not take it ("": it did)
         pub offer_change: String,
         pub offer_error: String,
+        /// Why the update it was asked for did not work, and what its owner can do about it
+        /// ("": it did, none was asked for, or a worker before 0.1.17, which does not say).
+        pub update_error: String,
         /// it takes a picture of its screen when the main machine asks (ORDER_SHOT; false: its
         /// owner switched that off, or a worker before 0.1.10), and the last one it took
         pub shots: bool,
@@ -380,6 +383,11 @@ impl WorkerStatus {
     /// worker from 0.1.16 on
     pub fn knows_shared(&self) -> bool {
         self.since(0, 1, 16)
+    }
+
+    /// whether it says why an update did not work (update_error): a worker from 0.1.17 on
+    pub fn knows_update_error(&self) -> bool {
+        self.since(0, 1, 17)
     }
 
     /// how many jobs wait there (its status names the first of them only)
