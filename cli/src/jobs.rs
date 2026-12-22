@@ -22,7 +22,8 @@ use bb_core::util::{now, size_text, tick_ms};
 use bb_sync::{Apply, Known};
 
 use crate::conf::{Ctx, JobRec, Project};
-use crate::fleet::{self, Needs, WorkerView};
+use crate::each::{self, Batch, SystemCommand};
+use crate::fleet::{self, WorkerView};
 
 /// what to run and where
 #[derive(Default, Clone, Debug)]
@@ -36,6 +37,8 @@ pub struct Request {
     pub argv: Vec<String>,
     pub script: String,
     pub shell: String,
+    /// what runs instead on a worker of that system (a task's run.windows and the like)
+    pub systems: Vec<SystemCommand>,
     pub cwd: String,
     pub env: Vec<EnvVar>,
     pub outputs: Vec<String>,
@@ -47,6 +50,15 @@ pub struct Request {
     pub light: bool,
     /// start the program and leave it running on the worker (JobSpec::leave_running)
     pub leave_running: bool,
+    /// the run on several machines this is one job of (each::send)
+    pub batch: Batch,
+}
+
+impl Request {
+    /// what a worker must have to run it
+    pub fn all_needs(&self, project: Option<&Project>) -> Result<fleet::Needs, String> {
+        each::needs(project, &self.needs, !self.argv.is_empty() || !self.script.is_empty(), &self.systems)
+    }
 }
 
 /// the id of the workspace for commands outside a project
@@ -55,7 +67,7 @@ const ADHOC: &str = "p-adhoc";
 /// Send a job.  `views` is the fleet as fleet() gave it; the chosen worker's entry is updated,
 /// so several jobs submitted in a row spread over the workers.  `say` gets progress lines.
 pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [WorkerView], say: &mut dyn FnMut(&str)) -> Result<JobRec, String> {
-    let needs = Needs::parse(&req.needs)?;
+    let needs = req.all_needs(project)?;
     if !req.cwd.is_empty() && !bb_core::util::rel_ok(&req.cwd.replace('\\', "/")) {
         return Err(format!("--cwd \"{}\": a folder inside the project (a relative path without ..)", req.cwd));
     }
@@ -72,7 +84,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         _ => None,
     };
     let auto = req.worker.is_empty() || req.worker == "auto";
-    let (worker, key) = {
+    let (view, key) = {
         // (chosen by itself: among the workers that can -- a named one says why it cannot)
         let able: Vec<WorkerView>;
         let pool: &[WorkerView] = if req.leave_running && auto {
@@ -97,8 +109,10 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
                 say(&format!("note: {} runs version {}: it runs this light job as an ordinary one of one processor", v.paired.name, s.version));
             }
         }
-        (v.paired.clone(), ctx.pair_key(&v.paired).ok_or("the worker's key is damaged; pair it again")?)
+        (v.clone(), ctx.pair_key(&v.paired).ok_or("the worker's key is damaged; pair it again")?)
     };
+
+    let worker = &view.paired;
 
     // the project's files
     let (project_id, project_name, project_dir, tree) = match (project, req.sync) {
@@ -126,7 +140,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         (None, true) => return Err(format!("this folder is no project yet: `bb init` writes its {} (or --no-sync runs a command without sending files)", crate::conf::PROJECT_FILE)),
     };
 
-    let spec = JobSpec {
+    let mut spec = JobSpec {
         protocol: bb_core::PROTOCOL,
         id: bb_core::util::new_id("j"),
         main: ctx.main.id.clone(),
@@ -145,14 +159,24 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         timeout: req.timeout,
         light,
         leave_running: req.leave_running,
+        setup: Default::default(),
         outputs: req.outputs.clone(),
         created: now(),
         label: req.label.clone(),
     };
+    if let Some(note) = each::suit(&mut spec, project, &req.systems, &view)? {
+        say(&format!("note: {}", note));
+    }
     let rec = JobRec {
         id: spec.id.clone(),
         worker_id: worker.id.clone(),
         worker: worker.name.clone(),
+        system: String::from(each::system_of(&view)),
+        batch: req.batch.id.clone(),
+        each: req.batch.each.clone(),
+        absent: req.batch.absent.clone(),
+        no_fetch: req.batch.no_fetch,
+        fetch_to: req.batch.fetch_to.clone(),
         project_id: spec.project_id.clone(),
         project: spec.project.clone(),
         project_dir,
@@ -348,8 +372,8 @@ pub fn follow(ctx: &Ctx, rec: &mut JobRec, deadline: Option<u64>, on_log: &mut d
     }
 }
 
-/// Bring a job's outputs into `to` (None: the project's folder, where their paths belong)
-/// -> their paths.
+/// Bring a job's outputs into `to` (None: the project's folder, where their paths belong; for
+/// one of a run on several machines the folder it was given) -> their paths.
 pub fn fetch(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String>, String> {
     if !proto::is_final(&rec.state) {
         return Err(format!("job {} is still {}", rec.id, rec.state));
@@ -357,7 +381,8 @@ pub fn fetch(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String
     if rec.artifacts.is_empty() {
         return Ok(Vec::new());
     }
-    let root = to.map(bb_core::util::abs_path).unwrap_or_else(|| rec.project_dir.clone());
+    let own = Some(rec.fetch_to.as_str()).filter(|d| !rec.each.is_empty() && !d.is_empty());
+    let root = to.or(own).map(bb_core::util::abs_path).unwrap_or_else(|| rec.project_dir.clone());
     let tree = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &rec.artifacts)?;
     bb_sync::apply(&ctx.relay, &ctx.data, &root, &tree, &mut Known::default(), &Apply { delete: false, compare: true, budget: u64::MAX }, &mut |_, _| true)?;
     rec.fetched_to = root;
@@ -402,6 +427,9 @@ pub fn job_json(ctx: &Ctx, rec: &JobRec, tail: usize) -> Value {
         ("command", j::s(&rec.command)),
         ("created", Value::i64(rec.created)),
     ]);
+    if !rec.system.is_empty() {
+        v.insert("system", j::s(&rec.system));
+    }
     if !rec.label.is_empty() {
         v.insert("task", j::s(&rec.label));
     }

@@ -44,7 +44,7 @@ use bb_core::proto::OfferChange;
 use bb_core::util::{err, out, size_text, Cli};
 // the library half of this program: its modules under the names the command files use
 use bb_main::conf::Ctx;
-use bb_main::{conf, fleet, jobs, ops};
+use bb_main::{conf, each, fleet, jobs, ops};
 
 /// a command's result: text for people or a document for programs, and the exit code
 pub struct Reply {
@@ -93,6 +93,8 @@ fn usage() -> String {
          bb run [options] [--] COMMAND ARGS..  run a command on a worker\n\
          \x20   -w, --worker NAME    this worker (default: the least busy one that fits)\n\
          \x20   --needs \"os=linux cpu>=8 ram>=8G tool=cargo tag=gpu\"\n\
+         \x20   --each os|worker     on one machine of every system at once, or on every machine that fits\n\
+         \x20                        (outputs: bb-out/SYSTEM/; a task may say it: each = os)\n\
          \x20   --cpu N --ram SIZE   what the job holds on the worker (default: all it lends)\n\
          \x20   --out PATTERN        files to bring back (\"build/**/*.exe\"; repeatable)\n\
          \x20   --env NAME=VALUE     (repeatable)   --cwd DIR   --timeout 30m   --slot NAME\n\
@@ -105,14 +107,15 @@ fn usage() -> String {
          \x20                        where the worker's owner allows it; otherwise everything a\n\
          \x20                        job starts -- also with nohup or & -- ends with the job\n\
          \x20   --no-fetch           leave the outputs at the relay (bb fetch JOB)   --to DIR\n\
-         bb task NAME.. | --all [-w NAME] [-d] run tasks of buildbalancer.ini (several: at once)\n\
+         bb task NAME.. | --all [-w NAME | --each os] [-d]\n\
+         \x20                                     run tasks of buildbalancer.ini (several: at once)\n\
          bb tasks                              list them\n\
          bb sync [-w NAME | --all]             send the project only\n\
          \n\
          bb jobs [--all]                       the jobs, newest first\n\
          bb status JOB                         one job (JOB: an id, its start, or \"last\")\n\
          bb logs JOB [-f] [--tail N]           its output (-f: follow)\n\
-         bb wait JOB.. [--timeout 30m]         until they ended\n\
+         bb wait JOB.. [--timeout 30m]         until they ended (several: with a table of how)\n\
          bb cancel JOB\n\
          bb fetch JOB [--to DIR]               bring its outputs here\n\
          bb forget JOB | --done                drop job records\n\

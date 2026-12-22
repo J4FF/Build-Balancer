@@ -12,8 +12,11 @@
 //
 //   [project]  name, id (made by `bb init`: it names the project's workspace on every worker)
 //   [sync]     gitignore = true | false, git = false | true, exclude = ..., include = ...
+//   [setup]    sh = SCRIPT LINE that brings what the jobs need, run once on every worker before
+//              the first one there; shell, check, timeout
 //   [task.NAME]  run = COMMAND ARGS   or   sh = SCRIPT LINE
-//                needs, worker, cpu, ram, timeout, outputs, slot, cwd, env
+//                needs, worker, each, cpu, ram, timeout, outputs, slot, cwd, env
+//   (run, sh, shell and check also per system, in place of the general one: sh.windows)
 //
 // Patterns for many files belong into .bbignore (the syntax of .gitignore).
 
@@ -25,8 +28,10 @@ use agent_core::record;
 use base::Ini;
 use bb_core::client::Relay;
 use bb_core::crypt::{DataKey, Keys};
-use bb_core::proto::{EnvVar, TreeRef};
+use bb_core::proto::{EnvVar, Setup, TreeRef};
 use bb_core::util::below;
+
+use crate::each::{self, SystemCommand};
 
 pub const PROJECT_FILE: &str = "buildbalancer.ini";
 
@@ -65,11 +70,30 @@ record! {
 }
 
 record! {
+    /// a system, or a machine, that has no job in a run on several (each.rs)
+    pub struct Absent {
+        pub system: String,
+        /// "": none of that system's machines
+        pub worker: String,
+        pub why: String,
+        /// it should have had one: the run did not succeed everywhere
+        pub missing: bool,
+    }
+}
+
+record! {
     /// what the main machine knows of a job
     pub struct JobRec {
         pub id: String,
         pub worker_id: String,
         pub worker: String,
+        /// the system that worker runs
+        pub system: String,
+        /// a job of a run on several machines (each.rs): the run's id, "os" or "worker", and
+        /// what the run has no job for ("" and none: a job by itself)
+        pub batch: String,
+        pub each: String,
+        pub absent: Vec<Absent>,
         pub project_id: String,
         pub project: String,
         /// the project's folder on this machine (outputs come back into it)
@@ -259,8 +283,12 @@ pub struct Task {
     pub argv: Vec<String>,
     pub script: String,
     pub shell: String,
+    /// the commands it has of its own per system (each::commands)
+    pub systems: Vec<SystemCommand>,
     pub needs: String,
     pub worker: String,
+    /// it runs on several machines: each::OS or each::WORKER ("": on one)
+    pub each: &'static str,
     pub cpu: u32,
     pub ram: u64,
     pub timeout: u64,
@@ -277,6 +305,8 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub sync: bb_sync::Options,
+    /// what it needs on a worker, per system ([setup]; each::setups)
+    pub setup: Vec<(String, Setup)>,
     pub tasks: Vec<Task>,
 }
 
@@ -360,8 +390,10 @@ impl Project {
                 argv: split_args(get("run")),
                 script: String::from(get("sh")),
                 shell: String::from(get("shell")),
+                systems: each::commands(&ini, sec).map_err(|e| format!("{}: {}", path, e))?,
                 needs: String::from(get("needs")),
                 worker: String::from(get("worker")),
+                each: each::mode(get("each")).map_err(|e| format!("{}: [{}] {}", path, sec, e))?,
                 cpu: get("cpu").parse().unwrap_or(0),
                 ram: bb_core::util::size_parse(get("ram")).unwrap_or(0),
                 timeout: bb_core::util::dur_parse(get("timeout")).unwrap_or(0),
@@ -370,12 +402,16 @@ impl Project {
                 cwd: String::from(get("cwd")),
                 env: parse_env(&split_list(get("env"))).map_err(|e| format!("{}: [{}] env: {}", path, sec, e))?,
             };
-            if t.argv.is_empty() && t.script.is_empty() {
+            if !t.each.is_empty() && !t.worker.is_empty() {
+                return Err(format!("{}: [{}] names a worker and each = {}: one of them", path, sec, t.each));
+            }
+            if t.argv.is_empty() && t.script.is_empty() && !t.systems.iter().any(|c| !c.argv.is_empty() || !c.script.is_empty()) {
                 return Err(format!("{}: [{}] needs  run = COMMAND  or  sh = SCRIPT", path, sec));
             }
             tasks.push(t);
         }
-        Ok(Project { dir: String::from(dir), id, name, sync, tasks })
+        let setup = each::setups(&ini).map_err(|e| format!("{}: {}", path, e))?;
+        Ok(Project { dir: String::from(dir), id, name, sync, setup, tasks })
     }
 
     pub fn task(&self, name: &str) -> Result<&Task, String> {
@@ -421,6 +457,23 @@ pub fn project_template(name: &str, id: &str) -> String {
          # cpu = 8\n\
          # ram = 8G\n\
          # timeout = 1h\n\
-         # outputs = reports/*.xml\n"
+         # outputs = reports/*.xml\n\
+         #\n\
+         # [task.everywhere]\n\
+         # one machine of every system in the fleet, at once (outputs: bb-out/SYSTEM/)\n\
+         # each = os\n\
+         # run = cargo test\n\
+         # run.windows = cargo test --features winapi\n\
+         \n\
+         # What the project needs that a worker may not have: a script that every worker runs\n\
+         # once, as a job of yours, before the first one there.  It writes into the worker's\n\
+         # cache only: programs into $BB_CACHE/bin; CARGO_HOME and RUSTUP_HOME lie there too.\n\
+         # Where `check` ends with 0 all of it is there already.  Example (Rust through rustup):\n\
+         #\n\
+         # [setup]\n\
+         # check = cargo --version\n\
+         # sh = curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal\n\
+         # sh.windows = curl -sSfLo \"%BB_TMP%\\rustup-init.exe\" https://win.rustup.rs/x86_64 && \"%BB_TMP%\\rustup-init.exe\" -y --no-modify-path --profile minimal\n\
+         # timeout = 20m\n"
     )
 }
