@@ -299,9 +299,13 @@ the answer goes to a folder only root can write to. It writes nothing into the w
 folder, either, where a link could lead that anywhere: `--for-worker` does not look at a data
 folder at all. And root starts nothing unattended that somebody else could have replaced: where
 the program or any folder on the way to it is not root's alone (`updater::roots_alone`), the
-units are not installed, and `settle::keep_updated` removes those from before. There, for a package's
-programs, and for a worker that is no service, the status says what a person has to do on that
-machine; that is not tried again by itself.
+units are not installed, and `settle::keep_updated` removes those from before. Rights can change
+without any of that running, and the program could not be trusted to notice: so the service's
+`ExecStartPre=` has the system's own shell look at the same things each time (`updater::LOOK`),
+and only then starts it.
+
+Where there are no units -- there, for a package's programs, and for a worker that is no service
+-- the status says what a person has to do on that machine; that is not tried again by itself.
 
 A worker learns that it should update or start again in three ways. The order `update` in
 its inbox (sealed by the main machine like every order) has it fetch the release. The file

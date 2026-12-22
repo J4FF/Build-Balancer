@@ -458,6 +458,18 @@ check "... until the next try, a minute later, can" yes "$(wait_for 120 new_prog
 settled() { [ -z "$(not_updated)" ] && online >/dev/null && echo yes; }
 check "... and nothing is said any more" yes "$(wait_for 60 settled)"
 
+# others can write on the way to the programs by now, and nobody has told the system: it looks
+# itself before it starts what lies there
+sudo chmod 777 "$roots"
+: >"$work/before"
+sleep 1.1
+"$bb" update -w roots-worker >/dev/null
+check "a program others could have replaced by now is not started as root" 1 "$(wait_for 60 not_updated | grep -c "$roots is not root's alone")"
+check "... so nothing is replaced" "" "$(new_programs)"
+sudo chmod 755 "$roots"
+check "... until that place is root's alone again" yes "$(wait_for 120 new_programs)"
+check "... and nothing is said any more" yes "$(wait_for 60 settled)"
+
 # a service from before this could be: the install line, run again as root, adds it and stops nothing
 sudo systemctl disable --quiet --now buildbalancer-worker-update.path
 sudo rm -f "$units/buildbalancer-worker-update.path" "$units/buildbalancer-worker-update.service"

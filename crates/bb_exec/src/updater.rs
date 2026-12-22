@@ -17,7 +17,8 @@
 // choice, nothing else.  Nothing it writes is read by root -- not the file's text, only that it
 // was written.  And root starts nothing unattended that anybody else could have replaced: where
 // the program, or a folder on the way to it, is not root's alone, nothing is installed, and what
-// was installed before goes.
+// was installed before goes.  Rights can change with nobody telling this program, and then it may
+// be another one that lies there: so the system looks itself, every time, before it starts it.
 
 use alloc::format;
 use alloc::string::String;
@@ -67,13 +68,27 @@ fn path_text(data: &str) -> String {
     format!("[Unit]\nDescription=Build Balancer: a new release for the worker, when it asks\n\n[Path]\nPathChanged={}\n\n[Install]\nWantedBy=paths.target\n", request(data).replace('%', "%%"))
 }
 
-/// the unit it starts, with the command line as JFLib writes one
+/// a command line as JFLib writes one into a unit
+#[cfg(target_os = "linux")]
+fn command(exe: &str, args: &[String]) -> String {
+    let whole = plat::service::unit_text(&plat::service::ServiceSpec { name: NAME, display: "", description: "", exe, args });
+    String::from(whole.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap_or(""))
+}
+
+/// roots_program() for the system's shell, which root can trust whatever lies in the programs'
+/// folder by now: ends well where the program ($1) and every folder on the way to it are root's
+/// alone, else says so to the worker (ANSWER).  (`find` prints a path that passes; its own
+/// folder is named, as /usr/local/bin comes first on a service's PATH.)
+#[cfg(target_os = "linux")]
+const LOOK: &str = r#"PATH=/usr/bin:/bin; p=$1; while [ "$(find "$p" -prune ! -type l -user 0 ! -perm -020 ! -perm -002)" ]; do [ "$p" = / ] && exit 0; p=${p%/*}; p=${p:-/}; done; echo "error $p is not root's alone (its owner, its rights, or a link there), and root starts nothing unattended that somebody else could have put there" >ANSWER; exit 1"#;
+
+/// The unit it starts.  (ExecStartPre=, not ExecCondition=: a systemd from before 243 does not
+/// know that one, and would start the program without it.)
 #[cfg(target_os = "linux")]
 fn service_text(exe: &str) -> String {
-    let args = [String::from("update"), String::from(ARG)];
-    let whole = plat::service::unit_text(&plat::service::ServiceSpec { name: NAME, display: "", description: "", exe, args: &args });
-    let exec = whole.lines().find(|l| l.starts_with("ExecStart=")).unwrap_or("");
-    format!("[Unit]\nDescription=Build Balancer: a new release for the worker\nAfter=network-online.target\n\n[Service]\nType=oneshot\n{}\nTimeoutStartSec=10min\nUMask=0022\nNoNewPrivileges=yes\n", exec)
+    let look = command("/bin/sh", &[String::from("-c"), LOOK.replace("ANSWER", ANSWER), String::from(NAME), String::from(exe)]);
+    let update = command(exe, &[String::from("update"), String::from(ARG)]);
+    format!("[Unit]\nDescription=Build Balancer: a new release for the worker\nAfter=network-online.target\n\n[Service]\nType=oneshot\nExecStartPre={}\nExecStart={}\nTimeoutStartSec=10min\nUMask=0022\nNoNewPrivileges=yes\n", look, update)
 }
 
 /// Have the system replace the programs when the worker on `data` asks for it (as root) ->

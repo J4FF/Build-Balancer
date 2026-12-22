@@ -943,9 +943,9 @@ folder in the home folder or a fixed path in `/tmp` is refused on Linux and macO
   that user cannot replace them. It can only say that there is something to fetch: a systemd unit
   of root's (`buildbalancer-worker-update`) then looks for the newest release itself, checks it
   and puts it in place. It reads nothing the worker wrote and writes nothing into the worker's
-  folder. It is there only where nobody but root can write to the programs' folder; if that
-  changes later, `sudo bb-worker service install` takes it away again. Who does not want it:
-  `sudo systemctl disable --now buildbalancer-worker-update.path`.
+  folder. It is there only where nobody but root can write to the programs' folder, and the
+  system looks at that again each time before it starts anything. Who does not want it: `sudo
+  systemctl disable --now buildbalancer-worker-update.path`.
 - **The relay** sees who is online, sizes and timing -- not content. Jobs, logs, status and
   every file are sealed between main machine and worker (X25519, XChaCha20-Poly1305); file
   content is addressed by a keyed hash, so the relay cannot even test a guess of a file
