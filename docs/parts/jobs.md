@@ -61,7 +61,8 @@ other builds, so both columns are the shortest of several runs, one after the ot
   `bb jobs` 0.44 s, `last` 0.17 s, `--all --json` 0.71 s; before, `bb jobs` 3.6 s, `last` 6.7 s.
 - `bb forget --done` with 12,000 jobs: 61 s, before 74 s. Deleting the files takes nearly all of it.
 - 40 s of lists while other processes wrote records without a pause: no list was behind or lost a job.
-- Old jobs: of 2,889 finished ones the old went, the 982 young and 40 open ones stayed. A job whose lock
+- Old jobs: of 2,889 jobs the 1,867 old finished ones went, over 78 commands; 982 young and 40 open ones
+  stayed. A job whose lock
   another program held stayed, so did one whose log could not be deleted, one with outputs not
   fetched, and one whose worker's clock said it ended today. Who was reading a log read it to its end.
 - The app: the setting in the demo script, and without --demo on a main machine made for the test.
