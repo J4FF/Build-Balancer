@@ -567,6 +567,17 @@ pub fn follow_switch(app_ini: &str) {
     *SWITCH.lock() = String::from(app_ini);
 }
 
+/// set by drain()
+static DRAIN: AtomicBool = AtomicBool::new(false);
+
+/// Lend no more once the jobs that run now are through: from here on none starts (one that
+/// arrives waits, and runs when lending goes on), and run() ends with the last one -- or, with
+/// `false`, all of that is taken back.  The menu of the app's symbol, which should not cost
+/// the main machine a build.
+pub fn drain(on: bool) {
+    DRAIN.store(on, Relaxed);
+}
+
 /// whether the app's switch says to lend no more (lend=0)
 fn switched_off() -> bool {
     let path = SWITCH.lock().clone();
@@ -587,13 +598,22 @@ pub fn run_again(dir: &str, args: &[String]) -> i32 {
         if code != EXIT_RESTART {
             return code;
         }
-        if bb_update::restart(args) && taken_over(dir) {
+        if start_again(dir, args) {
             return 0;
         }
-        // (said where it is seen: the log file is closed between two runs)
-        bb_core::util::err("bb-worker: the new version did not start (or ended at once): this one works on and tries again in ten minutes\n");
-        defer_restarts(600_000);
     }
+}
+
+/// After run() said EXIT_RESTART: start the program that is there now in this one's place ->
+/// whether it took over (false: run() again, it leaves restarts be for a while)
+pub fn start_again(dir: &str, args: &[String]) -> bool {
+    if bb_update::restart(args) && taken_over(dir) {
+        return true;
+    }
+    // (said where it is seen: the log file is closed between two runs)
+    bb_core::util::err("bb-worker: the new version did not start (or ended at once): this one works on and tries again in ten minutes\n");
+    defer_restarts(600_000);
+    false
 }
 
 /// whether another program took the data folder over within a while
@@ -655,7 +675,7 @@ pub fn run(dir: &str) -> i32 {
     let (mut tries, mut not_before) = (0u32, RESTARTS_NOT_BEFORE.load(Relaxed));
     // (one left from a stop that came while no worker ran is no word to this one)
     plat::delete(&stop_request(dir));
-    let mut next_switch = 0u64;
+    let (mut next_switch, mut draining) = (0u64, false);
     while !plat::service::stop_requested() {
         plat::sleep_ms(300);
         // the app's switch: lend no more (a file from the window, or the app's setting --
@@ -668,6 +688,18 @@ pub fn run(dir: &str) -> i32 {
             plat::delete(&stop_request(dir));
             plat::log_info("worker", "asked to stop (the app's switch)");
             break;
+        }
+        // no more jobs, and the end with the last one that runs (drain) -- or on after all
+        if DRAIN.load(Relaxed) != draining {
+            draining = !draining;
+            if draining { e.w.hold.store(true, Relaxed) } else { e.release() }
+        }
+        if draining {
+            if e.w.sched.lock().running.is_empty() {
+                plat::log_info("worker", "asked to stop once the running jobs are through");
+                break;
+            }
+            continue;
         }
         // A newer version: when no job runs here, fetch it (if that is still to do) and start
         // again.  From the moment that is decided no job starts any more: one that arrives
