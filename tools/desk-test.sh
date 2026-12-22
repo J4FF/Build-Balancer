@@ -335,13 +335,14 @@ gnome() {
     clips GNOME desk-gnome desk-gnome-2
     second_ends
     # the view is over: its remote desktop session ends with it (the sharing sign goes) -- only
-    # an answer of Mutter's counts
+    # an answer of Mutter's counts.  (The app that watched last is gone without a word: its view
+    # goes on for proto::LIVE_SECS, 20 s.)
     sessions() {
         in_gnome dbus-send --session --print-reply --dest=org.gnome.Mutter.RemoteDesktop /org/gnome/Mutter/RemoteDesktop/Session org.freedesktop.DBus.Introspectable.Introspect >"$work/introspect.out" 2>&1 || return 1
         grep -c '<node name=' "$work/introspect.out"
     }
     none_left() { [ "$(sessions)" = 0 ] && echo yes; }
-    check "GNOME: the remote desktop session ends with the view" yes "$(wait_for 15 none_left)"
+    check "GNOME: the remote desktop session ends with the view" yes "$(wait_for 40 none_left)"
     if [ "$fails" != 0 ]; then
         echo "      what the worker, Mutter, PipeWire and the window said:"
         tail -n 30 "$work/desk-gnome.out" "$work/mutter.out" "$work/pipewire.out" "$work/wev-gnome.out" 2>/dev/null | sed 's/^/      | /'

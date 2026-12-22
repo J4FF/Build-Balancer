@@ -1201,8 +1201,25 @@ mod imp {
             if !st.1 {
                 st.1 = true;
                 let mut status = 0;
-                // SAFETY: the shell is a child of ours that nobody else waits for.
-                while unsafe { waitpid(self.pid, &mut status, 0) } < 0 && errno() == EINTR {}
+                // A process there only comes to its end once what it wrote to its terminal was
+                // read, and the thread that did may be through: it is read here, and thrown
+                // away.  (A shell that ended by itself is there at the first look, and its last
+                // output stays for that thread.)
+                let mut rest = [0u8; 4096];
+                for _ in 0..500 {
+                    // SAFETY: the shell is a child of ours that nobody else waits for.
+                    let r = unsafe { waitpid(self.pid, &mut status, 1) };
+                    if r > 0 || r < 0 && errno() != EINTR {
+                        break;
+                    }
+                    for _ in 0..100 {
+                        // SAFETY: the buffer is as long as the call is told; it does not wait.
+                        if unsafe { read(self.output.0, rest.as_mut_ptr(), rest.len()) } <= 0 {
+                            break;
+                        }
+                    }
+                    plat::sleep_ms(10);
+                }
                 if st.0.is_none() {
                     st.0 = Some(if status & 127 == 0 { status >> 8 & 255 } else { 128 + (status & 127) });
                 }
