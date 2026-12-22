@@ -464,7 +464,41 @@ sudo rm -f "$units/buildbalancer-worker-update.path" "$units/buildbalancer-worke
 sudo systemctl daemon-reload
 sudo env BB_RELEASE_URL="http://127.0.0.1:$web" BB_INSTALL_DIR="$roots/bin" sh "$root/install.sh" >"$work/adds.out" 2>&1
 check "the install line run again on a worker's server" 0 $?
-check "... has the system update it from then on" active "$(watches)"
+check "... has the system update it from then on" "active 1" "$(watches) $(grep -c "so the system does (buildbalancer-worker-update.service)" "$work/adds.out")"
+wait_for 60 online >/dev/null
+
+# root starts nothing there any more once others can put a program in that place: another user
+# in a folder on the way, or the worker's own in the programs' folder
+no_units() { [ ! -e "$units/buildbalancer-worker-update.path" ] && [ ! -e "$units/buildbalancer-worker-update.service" ] && [ "$(watches)" != active ] && echo yes; }
+sudo chmod 777 "$roots"
+sudo env BB_RELEASE_URL="http://127.0.0.1:$web" BB_INSTALL_DIR="$roots/bin" sh "$root/install.sh" >"$work/lost.out" 2>&1
+check "a way there that is open to others by now ends that" "0 yes" "$? $(no_units)"
+check "... and the install line says why, and what to do" "1 1" "$(grep -c "cannot be updated from the main machine: others than root can write to" "$work/lost.out") $(grep -c "To update it here:  sudo $roots/bin/bb-worker update" "$work/lost.out")"
+sudo chmod 755 "$roots"
+sudo env -u SUDO_USER "$roots/bin/bb-worker" service install >"$work/back.out" 2>&1
+check "... until it is closed again" active "$(watches)"
+sudo chmod 777 "$roots/bin"
+sudo env -u SUDO_USER "$roots/bin/bb-worker" service install >>"$work/back.out" 2>&1
+check "programs the worker can replace itself are not the system's to replace" yes "$(no_units)"
+sudo chmod 755 "$roots/bin"
+sudo env -u SUDO_USER "$roots/bin/bb-worker" service install >>"$work/back.out" 2>&1
+
+# units that could not be started are not left behind as if they were installed: the next try
+# is a whole one again (systemctl is one that fails there, for this one command)
+sudo systemctl disable --quiet --now buildbalancer-worker-update.path
+sudo rm -f "$units/buildbalancer-worker-update.path" "$units/buildbalancer-worker-update.service"
+sudo systemctl daemon-reload
+mkdir -p "$work/fails"
+{
+    echo '#!/bin/sh'
+    echo '[ "$1" = restart ] && { echo "not today"; exit 1; }'
+    echo "exec $(command -v systemctl) \"\$@\""
+} >"$work/fails/systemctl"
+chmod 755 "$work/fails" "$work/fails/systemctl"
+sudo env -u SUDO_USER "PATH=$work/fails:$PATH" "$roots/bin/bb-worker" service install >"$work/half.out" 2>&1
+check "units that cannot be started are not left there" "1 yes" "$(grep -c "cannot be updated from the main machine: .*not today" "$work/half.out") $(no_units)"
+sudo env -u SUDO_USER "$roots/bin/bb-worker" service install >>"$work/half.out" 2>&1
+check "... and the next try is a whole one" active "$(watches)"
 wait_for 60 online >/dev/null
 sudo tail -60 "$theirs/logs/worker.log" >"$work/roots-worker.log" 2>/dev/null
 sudo env -u SUDO_USER "$roots/bin/bb-worker" leave --purge >"$work/leave5.out" 2>&1
@@ -473,7 +507,7 @@ check "a worker that leaves takes that along" "0 no no" "$? $([ -e "$units/build
 echo
 if [ "$fails" = 0 ]; then echo "all service checks passed"; else
     echo "$fails service check(s) failed"
-    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out loose.out leave2.out sjoin.out leave3.out rooted.out leave4.out fresh.out line.out plain.out ujoin.out uinstall.out adds.out leave5.out roots-worker.log; do
+    for f in install.out again.out join.out noroot.out worker.out wagain.out alone.out root.out leave0.out rjoin.out rconfig.out whose.out rtwice.out rcut.out ragain.out leave.out old.out closed.out nosystemd.out takes.out loose.out leave2.out sjoin.out leave3.out rooted.out leave4.out fresh.out line.out plain.out ujoin.out uinstall.out adds.out lost.out back.out half.out leave5.out roots-worker.log; do
         echo "--- $f"
         cat "$work/$f" 2>/dev/null
     done

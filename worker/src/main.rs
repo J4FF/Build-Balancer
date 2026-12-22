@@ -283,7 +283,11 @@ fn update(cli: &Cli, dir: &str, asked: bool) -> Result<(), String> {
     // holds its lock and may still run an older program: the files could have been replaced
     // by `bb update` or the app before.  It is asked to start again -- at once when this call
     // replaced the programs, else only if it is older than what is there.
-    if config::load(dir).is_some() && plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none() {
+    // Not by root in a folder another user can change: a link put there leads root's writing
+    // anywhere.  That worker sees the new programs by itself.  And what the system starts when a
+    // worker asks (updater) touches no data folder at all, whoever's it is.
+    let theirs = asked || (settle::root() && !updater::roots_alone(dir));
+    if !theirs && config::load(dir).is_some() && plat::FileLock::acquire(&plat::fs::join(dir, "worker.lock")).is_none() {
         let word = if c.newer { String::from("now") } else { String::from(bb_core::VERSION) };
         if !bb_core::util::put_file(&engine::restart_request(dir), word.as_bytes()) {
             return Err(String::from("the worker that runs here could not be asked to start again: start it again yourself (the app, the service, or bb-worker run)"));

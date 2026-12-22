@@ -114,8 +114,9 @@ if service_runs bb-worker; then
     say "      itself and starts again with it."
     if [ "$(id -u)" = 0 ]; then
         # this stops nothing: a service from an older version learns what it lacks -- to let its
-        # jobs run on meanwhile (0.1.9), and to come to new releases by itself (0.1.17)
-        "$dir/bb-worker" service install >"$tmp/service.out" 2>&1 || say "Note: the worker's service could not be brought up to date: $(cat "$tmp/service.out")"
+        # jobs run on meanwhile (0.1.9), and to come to new releases by itself (0.1.17).  What it
+        # says is shown also when it went well: why the second cannot be is part of that.
+        "$dir/bb-worker" service install || say "Note: the worker's service could not be brought up to date (see above)."
     else
         say "      Once, for a service from before 0.1.17 whose programs are root's -- its jobs run on meanwhile,"
         say "      and it comes to new releases by itself from then on:  sudo $dir/bb-worker service install"

@@ -454,13 +454,16 @@ pub fn install(cli: &Cli, dir: &str) -> Result<String, String> {
 
 /// Root's part in keeping the worker's service up to date (Linux).  The service's user cannot
 /// replace programs that are root's (/usr/local/bin): then the system does it when that worker
-/// asks (bb_exec::updater).  -> what is new about that, or why it cannot be
+/// asks (bb_exec::updater).  Where that is not so, or not any more, what was installed for it
+/// goes: root would start a program unattended that the worker's user can replace.  -> what is
+/// new about that, or why it cannot be
 pub fn keep_updated() -> Option<String> {
-    // (a worker that runs as root replaces its programs itself)
-    let unit = svc::unit(SERVICE).filter(|u| root() && !u.user.is_empty() && !u.exe.is_empty())?;
+    let unit = svc::unit(SERVICE).filter(|_| root())?;
     let dir = plat::fs::parent(&unit.exe);
-    // (a package's programs are the package manager's to replace: bb_update says so)
-    if bb_update::package_managed(dir).is_some() || svc::user_named(&unit.user).is_some_and(|u| svc::mkdir_as(&u, dir)) {
+    // (a worker that runs as root replaces its programs itself, and so does one that may write to
+    // their folder; a package's programs are the package manager's to replace: bb_update says so)
+    if unit.user.is_empty() || unit.exe.is_empty() || bb_update::package_managed(dir).is_some() || svc::user_named(&unit.user).is_some_and(|u| svc::mkdir_as(&u, dir)) {
+        updater::remove();
         return None;
     }
     match updater::install(&unit.exe, &unit.data) {

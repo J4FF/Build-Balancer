@@ -295,9 +295,11 @@ any other update.
 
 What the worker's user gains by it is to have a newer release installed at a time it chooses.
 Root reads nothing that user wrote: the file's text means nothing, only that it was written, and
-the answer goes to a folder only root can write to. And root starts nothing unattended that
-somebody else could have replaced: where the program or any folder on the way to it is not
-root's alone (`updater::roots_alone`), the units are not installed. There, for a package's
+the answer goes to a folder only root can write to. It writes nothing into the worker's data
+folder, either, where a link could lead that anywhere: `--for-worker` does not look at a data
+folder at all. And root starts nothing unattended that somebody else could have replaced: where
+the program or any folder on the way to it is not root's alone (`updater::roots_alone`), the
+units are not installed, and `settle::keep_updated` removes those from before. There, for a package's
 programs, and for a worker that is no service, the status says what a person has to do on that
 machine; that is not tried again by itself.
 

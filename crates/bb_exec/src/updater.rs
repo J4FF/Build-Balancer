@@ -16,7 +16,8 @@
 // What the worker's user gets by this: that a newer release is installed at a time of its
 // choice, nothing else.  Nothing it writes is read by root -- not the file's text, only that it
 // was written.  And root starts nothing unattended that anybody else could have replaced: where
-// the program, or a folder on the way to it, is not root's alone, nothing is installed.
+// the program, or a folder on the way to it, is not root's alone, nothing is installed, and what
+// was installed before goes.
 
 use alloc::format;
 use alloc::string::String;
@@ -77,9 +78,20 @@ fn service_text(exe: &str) -> String {
 
 /// Have the system replace the programs when the worker on `data` asks for it (as root) ->
 /// whether that is new.  Units that are there and say the same are left alone, also when
-/// somebody switched them off.
+/// somebody switched them off.  When it cannot be, none are left: not one whose program others
+/// can replace by now, and not one that was written but never started, which would look
+/// installed the next time.
 #[cfg(target_os = "linux")]
 pub fn install(exe: &str, data: &str) -> Result<bool, String> {
+    let r = set_up(exe, data);
+    if r.is_err() {
+        remove();
+    }
+    r
+}
+
+#[cfg(target_os = "linux")]
+fn set_up(exe: &str, data: &str) -> Result<bool, String> {
     if !roots_program(exe) {
         return Err(format!("others than root can write to {}, or to a folder on the way there, and root starts nothing unattended that somebody else could have put there", exe));
     }
@@ -113,13 +125,16 @@ fn unit_path(kind: &str) -> String {
     format!("/etc/systemd/system/{}.{}", NAME, kind)
 }
 
-/// the worker's service is removed: nobody asks any more
+/// nobody asks any more (the worker's service is removed), or nobody may
 #[cfg(target_os = "linux")]
 pub fn remove() {
     if ["path", "service"].iter().all(|k| plat::file_exists(&unit_path(k)) == 0) {
         return;
     }
-    let _ = crate::svc::systemctl(&["disable", "--now", &format!("{}.path", NAME)]);
+    // (stopped by itself first: a unit that cannot be disabled must not go on watching)
+    let watch = format!("{}.path", NAME);
+    let _ = crate::svc::systemctl(&["stop", &watch]);
+    let _ = crate::svc::systemctl(&["disable", &watch]);
     for kind in ["path", "service"] {
         plat::delete(&unit_path(kind));
     }
