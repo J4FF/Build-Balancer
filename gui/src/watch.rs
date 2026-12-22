@@ -213,6 +213,8 @@ struct Seen {
     online: bool,
     /// since when it is away (tick_ms; 0: it is there)
     away: u64,
+    /// since when it is there and does not get on (tick_ms; 0: it does)
+    stuck: u64,
 }
 
 struct Watch {
@@ -525,11 +527,42 @@ impl Watch {
                 gone.push(v.paired.name.clone());
             }
         }
+        // There, but no job starts on it.  (Not at the first look: one that was away shows the
+        // status of before until it sent a new one.)
+        let (mut stuck, mut works) = (Vec::new(), Vec::new());
+        for v in views.iter().filter(|v| v.admitted && v.online) {
+            let s = self.machines.entry(v.paired.id.clone()).or_default();
+            let told = self.memory.stuck.iter().position(|x| *x == v.paired.id);
+            match v.stuck() {
+                Some(_) if s.stuck == 0 || gap => s.stuck = at.max(1),
+                Some(x) if told.is_none() && at >= s.stuck + self.gone.min(60_000) => {
+                    self.memory.stuck.push(v.paired.id.clone());
+                    self.changed = true;
+                    stuck.push((v.paired.name.clone(), x.secs));
+                }
+                Some(_) => {}
+                None => {
+                    s.stuck = 0;
+                    if let Some(i) = told {
+                        self.memory.stuck.remove(i);
+                        self.changed = true;
+                        works.push(v.paired.name.clone());
+                    }
+                }
+            }
+        }
         self.memory.gone.retain(|id| views.iter().any(|v| v.paired.id == *id));
+        self.memory.stuck.retain(|id| views.iter().any(|v| v.paired.id == *id));
         if self.set.no_machines || self.set.muted {
             return;
         }
         let fleet = || String::from("fleet");
+        for (name, secs) in &stuck {
+            self.out.tell(&self.set, Message { title: tf("{} kommt nicht weiter", &[name]), text: tf("Das Gerät antwortet, startet aber seit {} keinen Auftrag.", &[&dur_text(*secs as u64 * 1000)]), open: fleet() });
+        }
+        for name in &works {
+            self.out.tell(&self.set, Message { title: tf("{} arbeitet wieder", &[name]), text: String::from(t("Das Gerät startet wieder Aufträge.")), open: fleet() });
+        }
         match gone.as_slice() {
             [] => {}
             [one] => self.out.tell(&self.set, Message { title: tf("{} ist nicht mehr da", &[one]), text: tf("Seit {} Minuten hat das Relay nichts mehr von dem Gerät gehört.", &[&format!("{}", (self.gone / 60_000).max(1))]), open: fleet() }),

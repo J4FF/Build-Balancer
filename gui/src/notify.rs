@@ -348,6 +348,6 @@ fn phone(g: &mut Gui, ui: &mut Ui, set: &Settings) {
     }
     ui.text(
         TS_CAPTION | TX_SECONDARY | TX_WRAP,
-        t("Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name der Aufgabe oder die Nummer des Auftrags, der Name des Geräts und wie es ausging – oder dass ein Gerät weg ist oder kaum noch Platz hat. Nie darin: Befehl, Ausgabe, Pfade, Umgebungsvariablen, die Adresse des Relays oder Schlüssel. Die Adresse ist geheim: Wer sie kennt, kann mitlesen oder selbst hineinschreiben."),
+        t("Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name der Aufgabe oder die Nummer des Auftrags, der Name des Geräts und wie es ausging – oder dass ein Gerät weg ist, nicht weiterkommt oder kaum noch Platz hat. Nie darin: Befehl, Ausgabe, Pfade, Umgebungsvariablen, die Adresse des Relays oder Schlüssel. Die Adresse ist geheim: Wer sie kennt, kann mitlesen oder selbst hineinschreiben."),
     );
 }

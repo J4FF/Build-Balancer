@@ -183,7 +183,10 @@ key=$(wait_for 20 setup_key) || die "the relay printed no setup key" "$work/rela
 "$bb" pair >"$work/pair.out" 2>&1 &
 pair_code() { grep "bb-worker join" "$work/pair.out" 2>/dev/null | awk '{print $4}'; }
 code=$(wait_for 20 pair_code) || die "bb pair printed no code" "$work/pair.out"
+# (the worker, and every one that follows it, can be held up below: worker/src/stuck.rs)
+export BB_STUCK_SECS=10 BB_FAKE_HANG="$work/hang"
 "$inst/bb-worker$ext" join "127.0.0.1:$port" "$code" --data "$work/worker" --name update-worker --cpu 2 --priority normal >"$work/worker.out" 2>&1 &
+unset BB_STUCK_SECS BB_FAKE_HANG
 online() { "$bb" workers --json | grep '"online": true'; }
 wait_for 30 online >/dev/null || die "the worker did not come online" "$work/worker.out"
 log="$work/worker/logs/worker.log"
@@ -240,6 +243,25 @@ check "a job that runs when the update is asked for runs to its end" done "$(sta
 check "a job that arrives meanwhile is not lost" done "$(state_of "$arriving")"
 check "... and the worker updates and starts again" yes "$(wait_for 150 restarted)"
 check "... while the job ran: the new worker took it over" 1 "$(grep -c "$running taken over" "$log")"
+
+# --- a worker that does not get on: nobody waits for what holds it up, it updates all the same
+printf 'choosing the next job' >"$work/hang"
+stuck() { "$bb" workers | grep "^update-worker  *STUCK "; }
+let_go() { # (Windows removes no file that is being read right now, and the worker reads it often)
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        rm -f "$work/hang" 2>/dev/null
+        [ -e "$work/hang" ] || return 0
+        sleep 1
+    done
+}
+more_restarts() { [ "$(restarts)" -gt "$seen" ] && echo yes; }
+check "a worker that does not get on says so" yes "$(wait_for 60 stuck >/dev/null && echo yes)"
+mark
+BB_RELEASE_URL="http://127.0.0.1:9" "$bb" update -w update-worker >/dev/null
+check "... and updates and starts again all the same" yes "$(wait_for 150 more_restarts)"
+let_go
+check "... and is back once nothing holds it up" yes "$(wait_for 60 restarted)"
+check "... and a job runs on it" hello "$(says "echo hello")"
 
 # --- a worker sees by itself that its program was replaced: an update made from elsewhere
 # (`bb update` here; an installer, another user) has no way to ask it, and needs none

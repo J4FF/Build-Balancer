@@ -377,6 +377,11 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
         }
     }
 
+    if let Some(s) = g.wstatus.as_ref().filter(|s| g.lend != 0 && !s.stuck.is_empty()) {
+        let text = tf("Seit {} startet hier kein Auftrag. Es hängt hier: {}. Antwortet ein Laufwerk nicht, oder wartet eine Frage des Systems auf dem Bildschirm? Danach Build Balancer beenden und neu starten.", &[&dur_text(s.stuck_secs * 1000), &stuck_at(&s.stuck)]);
+        ui.infobar(id::WORKER + 7, IB_WARNING, t("Dieses Gerät kommt nicht weiter"), &text);
+    }
+
     // what is lent
     card_begin(ui, t("Was dieses Gerät verleiht"));
     let cpus = plat::cpu_count().max(1) as i32;
@@ -787,12 +792,38 @@ fn way_text(ui: &mut Ui, v: &WorkerView, s: &WorkerStatus) {
     ui.text(TS_CAPTION | TX_SECONDARY | TX_ELLIPSIS, &more);
 }
 
+/// what a worker says it is stuck at (its log's words: worker/src/engine.rs), in the window's language
+fn stuck_at(what: &str) -> String {
+    if let Some(place) = what.strip_prefix("looking at the projects in ") {
+        return tf("die Projekte in {} ansehen", &[&place]);
+    }
+    String::from(match what {
+        "looking for the drives it keeps projects on" => t("Laufwerke mit Projekten suchen"),
+        "asking the system how the machine is" => t("den Zustand des Geräts beim System erfragen"),
+        "sending its status to the relay" => t("den Status an das Relay senden"),
+        "removing projects it was asked to remove" => t("Projekte entfernen, wie verlangt"),
+        "removing a project from a drive that was given up" => t("ein Projekt von einem abgewählten Laufwerk entfernen"),
+        "removing a project that was not used for long" => t("ein lange nicht benutztes Projekt entfernen"),
+        "removing the records of old jobs" => t("Aufzeichnungen alter Aufträge entfernen"),
+        "reading its settings" => t("die Einstellungen lesen"),
+        "looking for drives it is to use no more" => t("abgewählte Laufwerke suchen"),
+        "looking whether its programs were replaced" => t("nach neuen Programmen sehen"),
+        "looking for projects that were not used for long" => t("lange nicht benutzte Projekte suchen"),
+        "telling the main machine how earlier jobs ended" => t("das Ende früherer Aufträge melden"),
+        "choosing the next job" => t("den nächsten Auftrag wählen"),
+        other => other,
+    })
+}
+
 fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
     let card = ui.box_rect();
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
+    let stuck = v.stuck();
     let (kind, label): (u32, String) = if !v.admitted {
         (BADGE_CRIT, String::from(t("am Relay entfernt")))
+    } else if let Some(s) = &stuck {
+        (BADGE_WARN, tf("hängt seit {}", &[&dur_text(s.secs as u64 * 1000)]))
     } else if v.online {
         (BADGE_OK, String::from(t("online")))
     } else if v.idle_secs < 0 {
@@ -807,6 +838,30 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     let model = v.status.as_ref().map(|s| s.cpu_model.as_str()).filter(|m| !m.is_empty()).unwrap_or("");
     ui.text(TS_CAPTION | TX_SECONDARY | TX_ELLIPSIS, &format!("{} · {}{}{}", v.paired.os, v.paired.arch, if model.is_empty() { "" } else { " · " }, model));
     ui.box_end();
+
+    // it answers, but no job starts there: what it is at, and what helps
+    if let Some(s) = &stuck {
+        ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
+        ui.next_size(-1, 0);
+        let text = if s.what.is_empty() {
+            String::from(t("Das Gerät antwortet, meldet aber nichts Neues und startet keinen Auftrag. Build Balancer dort neu starten. Passiert es wieder: Antwortet dort ein Laufwerk nicht, oder wartet eine Frage des Systems auf dem Bildschirm?"))
+        } else {
+            tf("Das Gerät antwortet, kommt aber nicht weiter und startet keinen Auftrag. Es hängt hier: {}. Hängt es nach einem Neustart wieder: Antwortet dort ein Laufwerk nicht, oder wartet eine Frage des Systems auf dem Bildschirm?", &[&stuck_at(&s.what)])
+        };
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &text);
+        if v.status.as_ref().is_some_and(|s| s.knows_stuck()) {
+            ui.next_flags(ST_COMPACT);
+            ui.next_icon(IC_REFRESH);
+            if ui.button(base + 5, t("Neu starten")) & EV_ACT != 0 {
+                let worker = v.paired.clone();
+                g.act(ui, move |ctx| {
+                    ops::ask_update(ctx, &worker)?;
+                    Ok(tf("{} startet Build Balancer neu und meldet sich danach wieder. Laufende Aufträge laufen weiter.", &[&worker.name]))
+                });
+            }
+        }
+        ui.box_end();
+    }
 
     // its version, and one click to bring an older one up to this machine's
     if let Some(s) = v.status.as_ref().filter(|s| !s.version.is_empty()) {
@@ -1031,6 +1086,8 @@ fn load_section(ui: &mut Ui, base: u32, v: &WorkerView, s: &WorkerStatus) {
     let age = (now() - s.load_time).max(0);
     let when = if !v.online {
         tf("offline – Stand {}", &[&ago(s.load_time)])
+    } else if v.stuck().is_some() {
+        tf("Stand {}", &[&ago(s.load_time)])
     } else if age < 6 {
         String::from(t("gerade gemessen"))
     } else {
@@ -1693,9 +1750,9 @@ pub fn demo(g: &mut Gui) {
     tower.drives.push(proto::DriveOffer { path: String::from("E:/"), lent: 100 << 30, used: 0, free: 812 << 30, total: 931 << 30, there: true });
     tower.offer.disk += 100 << 30;
     g.fleet = alloc::vec![
-        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me), way: Way { help: Some(Help::Allow), ..Way::default() } },
-        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower), way: Way { at: String::from("192.168.1.20:7701"), help: None } },
-        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None, way: Way::default() },
+        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me), silent_secs: 3, way: Way { help: Some(Help::Allow), ..Way::default() } },
+        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower), silent_secs: 5, way: Way { at: String::from("192.168.1.20:7701"), help: None } },
+        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None, silent_secs: 0, way: Way::default() },
     ];
     g.fleet_loaded = true;
     let job = |id: &str, worker: &str, state: &str, label: &str, cmd: &str, age: i64, ms: u64, exit: i64| JobRec {

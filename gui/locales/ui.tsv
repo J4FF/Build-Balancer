@@ -332,7 +332,7 @@ Geschickt wird erst, wenn der Schalter oben an ist.	Nothing is sent until the sw
 Die letzte Nachricht kam nicht an	The last message did not arrive
 Testnachricht schicken	Send a test message
 Adresse vergessen	Forget the address
-Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name der Aufgabe oder die Nummer des Auftrags, der Name des Geräts und wie es ausging – oder dass ein Gerät weg ist oder kaum noch Platz hat. Nie darin: Befehl, Ausgabe, Pfade, Umgebungsvariablen, die Adresse des Relays oder Schlüssel. Die Adresse ist geheim: Wer sie kennt, kann mitlesen oder selbst hineinschreiben.	A message leaves your machines. It holds only: the project, the task's name or the job's number, the machine's name and how it ended – or that a machine is gone or hardly has room left. Never in it: the command, its output, paths, environment variables, the relay's address or keys. The address is a secret: whoever knows it can read along or write there.
+Eine Nachricht verlässt deine Geräte. Darin steht nur: das Projekt, der Name der Aufgabe oder die Nummer des Auftrags, der Name des Geräts und wie es ausging – oder dass ein Gerät weg ist, nicht weiterkommt oder kaum noch Platz hat. Nie darin: Befehl, Ausgabe, Pfade, Umgebungsvariablen, die Adresse des Relays oder Schlüssel. Die Adresse ist geheim: Wer sie kennt, kann mitlesen oder selbst hineinschreiben.	A message leaves your machines. It holds only: the project, the task's name or the job's number, the machine's name and how it ended – or that a machine is gone, does not get on or hardly has room left. Never in it: the command, its output, paths, environment variables, the relay's address or keys. The address is a secret: whoever knows it can read along or write there.
 Die anderen Geräte	The other machines
 Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss.	“Machines” shows the version of every machine. “Install update” there has it fetch the new version itself and start again – nobody has to walk over.
 Update einspielen	Install update
@@ -591,3 +591,30 @@ Wieder die Downloads	Back to the downloads
 Dateien unterwegs	Files on their way
 Dateien …	Files …
 Den Ordner öffnen, den das Gerät freigibt: Dateien hinschicken und holen. Auch auf diese Karte gezogene Dateien landen dort.	Open the folder the device shares: send files there and fetch them. Files dragged onto this card end up there, too.
+hängt seit {}	stuck for {}
+Das Gerät antwortet, meldet aber nichts Neues und startet keinen Auftrag. Build Balancer dort neu starten. Passiert es wieder: Antwortet dort ein Laufwerk nicht, oder wartet eine Frage des Systems auf dem Bildschirm?	The machine answers, but tells nothing new and starts no job. Start Build Balancer there again. If it happens again: does a drive there not answer, or does a question of the system wait on its screen?
+Das Gerät antwortet, kommt aber nicht weiter und startet keinen Auftrag. Es hängt hier: {}. Hängt es nach einem Neustart wieder: Antwortet dort ein Laufwerk nicht, oder wartet eine Frage des Systems auf dem Bildschirm?	The machine answers, but does not get on and starts no job. It is stuck at: {}. If it is stuck again after a restart: does a drive there not answer, or does a question of the system wait on its screen?
+Neu starten	Start again
+{} startet Build Balancer neu und meldet sich danach wieder. Laufende Aufträge laufen weiter.	{} starts Build Balancer again and then reports back. Jobs that run go on.
+Stand {}	as of {}
+Seit {} startet hier kein Auftrag. Es hängt hier: {}. Antwortet ein Laufwerk nicht, oder wartet eine Frage des Systems auf dem Bildschirm? Danach Build Balancer beenden und neu starten.	For {} no job has started here. It is stuck at: {}. Does a drive not answer, or does a question of the system wait on the screen? Then quit Build Balancer and start it again.
+Dieses Gerät kommt nicht weiter	This machine does not get on
+Verleiht: kommt nicht weiter	Lending: does not get on
+{} kommt nicht weiter	{} does not get on
+Das Gerät antwortet, startet aber seit {} keinen Auftrag.	The machine answers, but has started no job for {}.
+{} arbeitet wieder	{} works again
+Das Gerät startet wieder Aufträge.	The machine starts jobs again.
+die Projekte in {} ansehen	looking at the projects in {}
+Laufwerke mit Projekten suchen	looking for the drives it keeps projects on
+den Zustand des Geräts beim System erfragen	asking the system how the machine is
+den Status an das Relay senden	sending its status to the relay
+Projekte entfernen, wie verlangt	removing projects it was asked to remove
+ein Projekt von einem abgewählten Laufwerk entfernen	removing a project from a drive that was given up
+ein lange nicht benutztes Projekt entfernen	removing a project that was not used for long
+Aufzeichnungen alter Aufträge entfernen	removing the records of old jobs
+die Einstellungen lesen	reading its settings
+abgewählte Laufwerke suchen	looking for drives it is to use no more
+nach neuen Programmen sehen	looking whether its programs were replaced
+lange nicht benutzte Projekte suchen	looking for projects that were not used for long
+das Ende früherer Aufträge melden	telling the main machine how earlier jobs ended
+den nächsten Auftrag wählen	choosing the next job

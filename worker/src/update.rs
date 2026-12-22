@@ -17,7 +17,8 @@ use core::sync::atomic::Ordering::Relaxed;
 use bb_core::util::tick_ms;
 use bb_exec::{svc, updater};
 
-use crate::engine::{Worker, RESTART_UPDATE};
+use crate::engine::{Worker, RESTART_ONLY, RESTART_UPDATE};
+use crate::stuck;
 
 /// Bring the programs in this program's folder up to the newest release -> the version that
 /// was installed, or None when they are the newest already.
@@ -103,10 +104,11 @@ impl Update {
         if let Some(answer) = self.asked.as_ref().and_then(updater::Asked::answer) {
             self.asked = None;
             match answer {
-                // (the scheduler sees it, too, and has this program start again)
+                // (the scheduler sees it, too -- unless it does not get on)
                 Ok(()) if bb_update::replaced() => {
                     plat::log_info("update", "the system installed the new version");
                     self.done(w);
+                    w.restart.fetch_max(RESTART_ONLY, Relaxed);
                 }
                 Ok(()) => self.failed(w, "the system found no newer version to install", true),
                 Err(m) => self.failed(w, &m, true),
@@ -133,6 +135,7 @@ impl Update {
             Ok(c) => c.newer,
             Err(m) => {
                 self.failed(w, &m, true);
+                stuck::start_again(w);
                 return true;
             }
         };
@@ -140,8 +143,12 @@ impl Update {
             _ if !newer => {
                 plat::log_info("update", "asked to update: this is the newest version already");
                 self.done(w);
+                stuck::start_again(w);
             }
-            Way::Person(what) => self.failed(w, &what, false),
+            Way::Person(what) => {
+                self.failed(w, &what, false);
+                stuck::start_again(w);
+            }
             _ => match updater::ask(&w.dir) {
                 Ok(a) => {
                     plat::log_info("update", &format!("the programs are root's: the system is asked to replace them ({}.service)", updater::NAME));

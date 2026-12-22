@@ -43,6 +43,8 @@ Choosing a worker.
                         several run side by side (the job is pinned to N processors and gets
                         BB_CPUS=N, CARGO_BUILD_JOBS=N, CMAKE_BUILD_PARALLEL_LEVEL=N).
   A worker that is offline can still be named: the job waits at the relay until it is back.
+  \"stuck_seconds\" above 0 in bb workers --json: it answers, but starts no job (\"stuck_at\":
+  what holds it up; \"hint\": what helps).  Leave it out and tell your person.
   \"way\" in bb workers --json: \"direct\" -- files go straight to that worker, large projects
   and outputs cost little; \"relay\" -- they go through the relay.  \"direct_hint\" says what
   its owner could do about that: tell your person, it cannot be done from here.

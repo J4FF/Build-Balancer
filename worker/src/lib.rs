@@ -13,6 +13,7 @@
 //   rename    another name for this machine, from the main machine
 //   settle    the worker as a service: whose it is, and root's commands about it
 //   setup     what a project needs here, set up before its first job
+//   stuck     says so when this worker does not get on, and where it is
 //   update    a new release for this worker: fetched by itself, by the system, or by a person
 //   direct    the main machine connects straight to this one, where the owner allows it
 //   store     what goes that way and waits here
@@ -44,6 +45,7 @@ pub mod shared;
 pub mod shell;
 pub mod shot;
 pub mod store;
+pub mod stuck;
 pub mod turns;
 pub mod update;
 

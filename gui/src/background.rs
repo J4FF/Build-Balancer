@@ -505,6 +505,8 @@ impl Background {
             String::from(t("Nicht mehr gekoppelt"))
         } else if !s.online {
             String::from(t("Verleiht: das Relay antwortet nicht"))
+        } else if !s.status.stuck.is_empty() {
+            String::from(t("Verleiht: kommt nicht weiter"))
         } else if r == 0 && q == 0 {
             String::from(t("Verleiht: gerade kein Auftrag"))
         } else {

@@ -53,7 +53,8 @@ these words.
 - *The fleet* is asked for every 10 seconds while such a job is open, else once a minute. A
   machine is gone after ten minutes without a word (the relay counts it as online for the first
   minute, so about eleven after its last one); when the watcher itself was cut off (sleep, the
-  relay away) the time starts anew. A place is full at 95 % of what is lent there, or when its
+  relay away) the time starts anew. One that is there and does not get on (`WorkerView::stuck`) is
+  told when that is still so a minute after it was first seen. A place is full at 95 % of what is lent there, or when its
   drive has less than a tenth free, 10 GiB at most.
 - *The phone.* A thread of its own sends one message after the other: 5 seconds to connect, 8
   for the answer, three tries within 20 seconds, then the message is dropped and the settings
@@ -306,6 +307,31 @@ and only then starts it.
 
 Where there are no units -- there, for a package's programs, and for a worker that is no service
 -- the status says what a person has to do on that machine; that is not tried again by itself.
+
+**A worker that does not get on** (`worker/src/stuck.rs`). One thread, the scheduler, looks at the
+drives, removes projects, chooses the next job and sends the status; the inbox answers the relay on
+another. When the scheduler waits for something that never comes -- a drive that does not answer, a
+question of the system's to its user -- the relay goes on hearing from the machine, and no job
+starts there. So the scheduler says what it does next before everything that can hang
+(`At::step`), and a thread that does nothing else (`stuck::watch`) looks at that: after two
+minutes at one step it sends the last status once more, with what the worker is stuck at and for
+how long (`WorkerStatus::stuck`, `stuck_secs`), and again every 30 seconds until it gets on.
+Removing files has 15 minutes (`At::removing`): a large project on a slow drive takes long and gets
+on. Everything else in such a status is as old as its `time`.
+
+The main machine judges it in one place, `WorkerView::stuck` (`cli/src/fleet.rs`): what the worker
+says itself, or, of a worker before 0.1.18, that it is online and the relay got no status from it
+for ten minutes. (Both times are the relay's own clock, `Device::last_seen` and `status_time`.)
+Everything that shows, chooses or tells of a machine asks there.
+
+It is not started again by itself: what holds it up may hold up the next one as well, and nobody
+would learn of it. The order `update` does it, also where there is nothing newer or the programs
+cannot be replaced (`stuck::start_again`). The engine then waits neither for the scheduler
+(`stuck::given_up`) nor for a job that has ended and only tidies up; the jobs that run are handed
+over as always. Should that scheduler get on after all while the program is on its way out, it finds
+the engine stopped: it starts no job and removes nothing. For tests, `BB_STUCK_SECS` shortens the
+two minutes, `BB_SILENT_SECS` the main machine's ten, and as long as the file `BB_FAKE_HANG` names
+is there, the step whose name holds its text does not get on.
 
 A worker learns that it should update or start again in three ways. The order `update` in
 its inbox (sealed by the main machine like every order) has it fetch the release. The file
