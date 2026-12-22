@@ -1285,7 +1285,7 @@ impl Gui {
         }
         // this machine: cheap, and the navigation shows its running jobs on every page
         if let Some(e) = &self.engine {
-            self.wstatus = Some(e.status());
+            self.wstatus = e.status();
         }
         if self.is_worker() && (self.page == Page::Worker || self.ticks % 5 == 0) {
             self.projects = cleanup::projects(&self.worker_dir);

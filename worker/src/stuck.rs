@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::Ordering::Relaxed;
 
+use bb_core::client::Relay;
 use bb_core::proto::WorkerStatus;
 use bb_core::util::{dur_text, tick_ms};
 use plat::sync::Mutex;
@@ -28,8 +29,9 @@ use crate::engine::{self, Worker};
 const LIMIT_MS: u64 = 120_000;
 /// ... and one that removes files: a large project on a slow drive takes its time
 const REMOVAL_MS: u64 = 900_000;
-/// how often the main machine is told in the scheduler's place
-const TELL_MS: u64 = 30_000;
+/// how often the main machine is told in the scheduler's place, and the app on this machine: to
+/// its window a status is too old after 30 seconds
+const TELL_MS: u64 = 15_000;
 
 struct Step {
     what: String,
@@ -120,15 +122,19 @@ pub fn watch(w: &Worker) {
             continue;
         }
         next = tick_ms() + TELL_MS;
-        let st = last(w, stuck);
-        let ok = engine::put_status(w, &relay, &st);
-        engine::put_local(w, ok, st);
-        // (it got on while that was sent: what it said of itself meanwhile may have been
-        // overwritten, so it says it once more)
+        tell(w, &relay, last(w, stuck));
+        // It got on while that was sent, which may have overwritten what it said of itself
+        // meanwhile: that once more.  (Not left to the scheduler, which may be at a long
+        // removal by now.)
         if !w.at.silent() {
-            w.touch();
+            tell(w, &relay, last(w, None));
         }
     }
+}
+
+fn tell(w: &Worker, relay: &Relay, st: WorkerStatus) {
+    let ok = engine::put_status(w, relay, &st);
+    engine::put_local(w, ok, st);
 }
 
 /// The last status, as old as it is: what the machine does right now is asked where the
@@ -141,9 +147,13 @@ fn last(w: &Worker, stuck: Option<Stuck>) -> WorkerStatus {
     st
 }
 
-/// the status of a worker that does not get on (None: it does)
+/// what the worker last said of itself, and whether it gets on since (None: nothing yet).
+/// Asks no drive and not the system: the app's window calls it.
 pub fn status(w: &Worker) -> Option<WorkerStatus> {
-    w.at.stuck().map(|s| last(w, Some(s)))
+    match w.at.stuck() {
+        Some(s) => Some(last(w, Some(s))),
+        None => w.last.lock().clone(),
+    }
 }
 
 /// who this is, for a worker that has not looked at anything yet

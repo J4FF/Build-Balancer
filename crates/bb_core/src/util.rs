@@ -205,8 +205,8 @@ pub fn remove_tree(path: &str) -> bool {
     remove_tree_while(path, &|| true)
 }
 
-/// ... as long as `go` says so: asked before every file, for one whose folder may become
-/// somebody else's meanwhile
+/// ... as long as `go` says so: asked before every file, and once more right before it goes (a
+/// look at it may take long, too), for one whose folder may become somebody else's meanwhile
 pub fn remove_tree_while(path: &str, go: &dyn Fn() -> bool) -> bool {
     if !go() {
         return false;
@@ -218,10 +218,11 @@ pub fn remove_tree_while(path: &str, go: &dyn Fn() -> bool) -> bool {
                 remove_tree_while(&plat::fs::join(path, &e.name), go);
             }
         }
-        if !go() {
-            return false;
-        }
-    } else if cfg!(windows) && m.attrs & 1 != 0 {
+    }
+    if !go() {
+        return false;
+    }
+    if cfg!(windows) && m.attrs & 1 != 0 && (!m.is_dir() || m.is_symlink()) {
         // a read-only file (a checked-out git object, say) cannot be deleted as it is
         plat::fs::set_attrs(path, m.attrs & !1);
     }

@@ -5,7 +5,7 @@
 //                          fit, watch memory, report the status, follow worker.json, tidy up),
 //                          the tool detection, the look at the machine's load (load.rs), and
 //                          one thread per running job
-//   engine.status()        what this machine offers and does right now (also sent to the main machine)
+//   engine.status()        what this machine offers and does, as it last told the main machine
 //   engine.online()        whether the relay took the last status
 //   engine.remove_project  remove a project's files here (cleanup.rs)
 //   engine.stop()          end the jobs, let the threads go
@@ -496,9 +496,10 @@ impl Engine {
         Ok(Engine { w, _lock: lock, thread: Some(thread) })
     }
 
-    /// what this machine offers and does right now
-    pub fn status(&self) -> WorkerStatus {
-        stuck::status(&self.w).unwrap_or_else(|| status(&self.w, &|_| {}))
+    /// what this machine offers and does, as it last told the main machine: every ten seconds,
+    /// and when a job starts or ends (None: it has not yet)
+    pub fn status(&self) -> Option<WorkerStatus> {
+        stuck::status(&self.w)
     }
 
     pub fn online(&self) -> bool {
@@ -907,7 +908,7 @@ fn scheduler(w: &Arc<Worker>) {
         let dirty = core::mem::take(&mut w.sched.lock().dirty);
         if dirty || t >= next_status {
             next_status = t + 10_000;
-            let st = status(w, &|what| w.at.step(what));
+            let st = status(w);
             *w.last.lock() = Some(st.clone());
             w.at.step("sending its status to the relay");
             let ok = put_status(w, &w.relay, &st);
@@ -1137,10 +1138,10 @@ fn watch_memory(w: &Worker) {
     }
 }
 
-/// `at` hears what is asked next, before everything that can hang (stuck.rs).
-fn status(w: &Worker, at: &dyn Fn(&str)) -> WorkerStatus {
+/// (the scheduler's: it says what is asked next, before everything that can hang -- stuck.rs)
+fn status(w: &Worker) -> WorkerStatus {
     let c = w.cfg.lock().clone();
-    at("looking for the drives it keeps projects on");
+    w.at.step("looking for the drives it keeps projects on");
     // Every place that is there, with what it lends and what the projects in it take -- and
     // the drives named that are not there right now.  The disk in all: every place that lends
     // something, each volume counted once.
@@ -1148,7 +1149,7 @@ fn status(w: &Worker, at: &dyn Fn(&str)) -> WorkerStatus {
     let (mut drives, mut workspaces) = (Vec::new(), Vec::new());
     for p in config::places(&w.dir, &c) {
         let place = if p.path.is_empty() { w.dir.as_str() } else { p.path.as_str() };
-        at(&format!("looking at the projects in {}", place));
+        w.at.step(format!("looking at the projects in {}", place));
         let (f, t) = plat::fs::free_space(place).unwrap_or((0, 0));
         let dev = plat::fs::stat(place).map_or(0, |m| m.dev);
         if p.limit > 0 && !volumes.contains(&dev) {
@@ -1164,7 +1165,7 @@ fn status(w: &Worker, at: &dyn Fn(&str)) -> WorkerStatus {
     let lent_disk: u64 = drives.iter().filter(|d| d.there).map(|d| d.lent).sum();
     let ((offer_change, offer_error), update_error) = (w.offer_reply.lock().clone(), w.update_error.lock().clone());
     let (lent, load) = (w.lent(), w.load.lock().clone());
-    at("asking the system how the machine is");
+    w.at.step("asking the system how the machine is");
     // everything that asks the system or takes another lock comes before the scheduler's lock
     let (host, cpu_model, ram_free, cpu_busy) = (plat::net::hostname(), plat::cpu_brand(), bb_exec::sys::mem_available(), w.meter.lock().percent());
     let (tools, near) = (w.tools.lock().clone(), w.direct.told());

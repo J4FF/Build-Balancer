@@ -315,7 +315,7 @@ question of the system's to its user -- the relay goes on hearing from the machi
 starts there. So the scheduler says what it does next before everything that can hang
 (`At::step`), and a thread that does nothing else (`stuck::watch`) looks at that: after two
 minutes at one step it sends the last status once more, with what the worker is stuck at and for
-how long (`WorkerStatus::stuck`, `stuck_secs`), and again every 30 seconds until it gets on.
+how long (`WorkerStatus::stuck`, `stuck_secs`), and again every 15 seconds until it gets on.
 Removing files has 15 minutes (`At::removing`): a large project on a slow drive takes long and gets
 on. Everything else in such a status is as old as its `time`.
 
