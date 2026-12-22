@@ -6,11 +6,12 @@
 //   Wl::bind(iface, version) -> (object, version)   wl_registry.bind (at most `version`)
 //   Wl::bind_all(iface, version)                    every global of it (wl_output: each screen)
 //   Wl::new_id()             an object a request makes
-//   Wl::request(object, opcode, args)               one request
+//   Wl::request(object, opcode, args)               one request (request_fd: with a descriptor)
 //   Wl::roundtrip()          wl_display.sync and its done -- an error the compositor sent
 //                            meanwhile (wl_display.error) is Err; the events for the objects
 //                            made here are kept until events(object) takes them, the
 //                            descriptors that came with them until take_fd() does
+//   Wl::pump()               the events that came by now, without waiting (fd(): to wait on)
 
 use alloc::format;
 use alloc::string::String;
@@ -60,6 +61,15 @@ impl Wl {
     }
 
     pub fn request(&mut self, obj: u32, op: u16, args: &[Arg<'_>]) -> Result<(), String> {
+        self.send(obj, op, args, &[])
+    }
+
+    /// a request with a descriptor among its arguments (which are `args` without it)
+    pub fn request_fd(&mut self, obj: u32, op: u16, args: &[Arg<'_>], fd: &Fd) -> Result<(), String> {
+        self.send(obj, op, args, &[fd.raw()])
+    }
+
+    fn send(&mut self, obj: u32, op: u16, args: &[Arg<'_>], fds: &[i32]) -> Result<(), String> {
         let mut m = Vec::new();
         m.extend_from_slice(&obj.to_le_bytes());
         m.extend_from_slice(&0u32.to_le_bytes());
@@ -80,7 +90,12 @@ impl Wl {
         }
         let head = ((m.len() as u32) << 16) | op as u32;
         m[4..8].copy_from_slice(&head.to_le_bytes());
-        unix::send(&self.sock, &m, &[])
+        unix::send(&self.sock, &m, fds)
+    }
+
+    /// its socket, to wait on beside others (pump() reads what came)
+    pub fn fd(&self) -> i32 {
+        self.sock.raw()
     }
 
     /// a new object's id (for a request that makes one)
@@ -131,61 +146,83 @@ impl Wl {
         self.next += 1;
         self.request(DISPLAY, 0, &[Arg::U(cb)])?;
         let end = bb_core::util::tick_ms() + 5_000;
-        loop {
-            while self.inbuf.len() >= 8 {
-                let obj = u32::from_le_bytes(self.inbuf[0..4].try_into().unwrap_or([0; 4]));
-                let head = u32::from_le_bytes(self.inbuf[4..8].try_into().unwrap_or([0; 4]));
-                let (size, op) = ((head >> 16) as usize, head & 0xffff);
-                if size < 8 {
-                    return Err(String::from("the Wayland display sent a damaged message"));
-                }
-                if self.inbuf.len() < size {
-                    break;
-                }
-                let ev: Vec<u8> = self.inbuf.drain(..size).collect();
-                let args = &ev[8..];
-                let word = |i: usize| args.get(i * 4..i * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
-                // a string argument at word i: its length, then the bytes -> the text and the
-                // words it took
-                let text = |i: usize| -> (String, usize) {
-                    let n = word(i) as usize;
-                    let s = args.get(i * 4 + 4..i * 4 + 4 + n.saturating_sub(1)).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-                    (s, 1 + n.div_ceil(4))
-                };
-                match (obj, op) {
-                    (DISPLAY, 0) => return Err(format!("the Wayland display refused: {} (object {}, code {})", text(2).0, word(0), word(1))),
-                    (REGISTRY, 0) => {
-                        let (iface, n) = text(1);
-                        self.globals.push((word(0), iface, word(1 + n)));
-                    }
-                    (REGISTRY, 1) => {
-                        let name = word(0);
-                        self.globals.retain(|g| g.0 != name);
-                    }
-                    (o, 0) if o == cb => return Ok(()),
-                    (o, _) if o > REGISTRY => {
-                        if self.events.len() >= EVENTS_MAX {
-                            self.events.remove(0);
-                        }
-                        self.events.push((o, op as u16, args.to_vec()));
-                    }
-                    _ => {}
-                }
-            }
+        while !self.sort(cb)? {
             let left = end.saturating_sub(bb_core::util::tick_ms());
             if left == 0 || unix::ready(&[self.sock.raw()], left as i32)? == 0 {
                 return Err(String::from("the Wayland display did not answer in time"));
             }
-            let mut buf = alloc::vec![0u8; 16 << 10];
-            match unix::recv(&self.sock, &mut buf, &mut self.fds, false)? {
-                Some(0) => return Err(String::from("the Wayland display closed the connection")),
-                Some(n) => self.inbuf.extend_from_slice(&buf[..n]),
-                None => {}
+            self.more()?;
+        }
+        Ok(())
+    }
+
+    /// The events that came by now are there for events() then (nothing is waited for).
+    pub fn pump(&mut self) -> Result<(), String> {
+        while self.more()? {}
+        self.sort(0).map(|_| ())
+    }
+
+    /// Read once what the compositor sent -> whether there was anything.
+    fn more(&mut self) -> Result<bool, String> {
+        let mut buf = alloc::vec![0u8; 16 << 10];
+        let came = match unix::recv(&self.sock, &mut buf, &mut self.fds, false)? {
+            Some(0) => return Err(String::from("the Wayland display closed the connection")),
+            Some(n) => {
+                self.inbuf.extend_from_slice(&buf[..n]);
+                true
             }
-            // (a few at most: the oldest go)
-            while self.fds.len() > 16 {
-                self.fds.remove(0);
+            None => false,
+        };
+        // (a few at most: the oldest go)
+        while self.fds.len() > 16 {
+            self.fds.remove(0);
+        }
+        Ok(came)
+    }
+
+    /// Take the messages read so far apart, up to the done of the callback `cb` -> whether that
+    /// came (0: none waited for).
+    fn sort(&mut self, cb: u32) -> Result<bool, String> {
+        while self.inbuf.len() >= 8 {
+            let obj = u32::from_le_bytes(self.inbuf[0..4].try_into().unwrap_or([0; 4]));
+            let head = u32::from_le_bytes(self.inbuf[4..8].try_into().unwrap_or([0; 4]));
+            let (size, op) = ((head >> 16) as usize, head & 0xffff);
+            if size < 8 {
+                return Err(String::from("the Wayland display sent a damaged message"));
+            }
+            if self.inbuf.len() < size {
+                break;
+            }
+            let ev: Vec<u8> = self.inbuf.drain(..size).collect();
+            let args = &ev[8..];
+            let word = |i: usize| args.get(i * 4..i * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
+            // a string argument at word i: its length, then the bytes -> the text and the
+            // words it took
+            let text = |i: usize| -> (String, usize) {
+                let n = word(i) as usize;
+                let s = args.get(i * 4 + 4..i * 4 + 4 + n.saturating_sub(1)).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                (s, 1 + n.div_ceil(4))
+            };
+            match (obj, op) {
+                (DISPLAY, 0) => return Err(format!("the Wayland display refused: {} (object {}, code {})", text(2).0, word(0), word(1))),
+                (REGISTRY, 0) => {
+                    let (iface, n) = text(1);
+                    self.globals.push((word(0), iface, word(1 + n)));
+                }
+                (REGISTRY, 1) => {
+                    let name = word(0);
+                    self.globals.retain(|g| g.0 != name);
+                }
+                (o, 0) if o == cb => return Ok(true),
+                (o, _) if o > REGISTRY => {
+                    if self.events.len() >= EVENTS_MAX {
+                        self.events.remove(0);
+                    }
+                    self.events.push((o, op as u16, args.to_vec()));
+                }
+                _ => {}
             }
         }
+        Ok(false)
     }
 }

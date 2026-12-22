@@ -11,12 +11,14 @@
 //   settle    the worker as a service: whose it is, and root's commands about it
 //   shot      a picture of the screen for the main machine
 //   live      the live view of the screen, and the main machine's mouse and keyboard in it
+//   clip      text pasted and copied in the live view
 #![no_std]
 #![deny(unsafe_code)]
 
 extern crate alloc;
 
 pub mod cleanup;
+mod clip;
 pub mod config;
 pub mod engine;
 pub mod files;
