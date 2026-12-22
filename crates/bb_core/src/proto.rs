@@ -1021,7 +1021,7 @@ pub fn is_final(state: &str) -> bool {
 }
 
 /// every state a job can have (bb jobs --state takes them)
-pub const STATES: &[&str] = &[ST_SUBMITTED, ST_QUEUED, ST_SYNCING, ST_RUNNING, ST_COLLECTING, ST_DONE, ST_FAILED, ST_CANCELLED, ST_KILLED, ST_ERROR];
+pub const STATES: &[&str] = &[ST_SUBMITTED, ST_QUEUED, ST_SYNCING, ST_SETUP, ST_RUNNING, ST_COLLECTING, ST_DONE, ST_FAILED, ST_CANCELLED, ST_KILLED, ST_ERROR];
 
 record! {
     /// how a job ended

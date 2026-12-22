@@ -164,7 +164,7 @@ fn tools() -> Value {
             &[
                 ("limit", "integer", "How many (default 20, at most 200)."),
                 ("project", "string", "Only this project's jobs (its name)."),
-                ("state", "string", "Only jobs in this state: submitted, queued, syncing, running, collecting, done, failed, cancelled, killed, error, or open for every job that has not ended."),
+                ("state", "string", "Only jobs in this state: submitted, queued, syncing, setup, running, collecting, done, failed, cancelled, killed, error, or open for every job that has not ended."),
             ],
             &[],
         ),

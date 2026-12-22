@@ -4,6 +4,7 @@
 #
 #   tools/smoke.sh [FOLDER WITH THE PROGRAMS]      default: dist/<this system>
 #   BB_SMOKE_ONLY="NAME .." tools/smoke.sh ..      a fleet, and only these parts of tools/smoke.d
+#   BB_SMOKE_SKIP="NAME .." tools/smoke.sh ..      everything but these parts (all: none of them)
 #
 # Works on Linux, on macOS and in Git Bash on Windows.  Everything it makes lies in one
 # temporary folder; it ends the relay and the worker it started.
@@ -152,6 +153,7 @@ fi
 parts() { # names, or nothing for all of them
     [ $# = 0 ] && set -- $(ls "$root/tools/smoke.d" 2>/dev/null | sed -n 's/\.sh$//p')
     for part in "$@"; do
+        case " ${BB_SMOKE_SKIP:-} " in *" $part "* | *" all "*) continue ;; esac
         [ -f "$root/tools/smoke.d/$part.sh" ] || die "there is no tools/smoke.d/$part.sh" /dev/null
         cd "$work/proj" || exit 1
         . "$root/tools/smoke.d/$part.sh"

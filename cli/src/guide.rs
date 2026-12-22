@@ -96,7 +96,7 @@ Tasks.  buildbalancer.ini can name commands:
   workers), bb task --all runs every task.
 
 Jobs.  bb jobs --json | bb status JOB --json | bb logs JOB [-f] | bb cancel JOB
-  JOB is an id, the start of one, or \"last\".  States: submitted -> queued -> syncing ->
+  JOB is an id, the start of one, or \"last\".  States: submitted -> queued -> syncing (-> setup) ->
   running -> collecting -> done | failed | cancelled | killed | error.
     done       exit code 0
     failed     the command ended with another exit code (see exit_code and the log)
