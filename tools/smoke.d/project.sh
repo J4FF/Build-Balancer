@@ -35,7 +35,8 @@ check "the setup ran once" 1 "$(ran 1)"
 
 # another setup, and two jobs that arrive together, each in its own copy of the project (its
 # check may know the old needs only: what had to be set up here once is set up anew)
-setup_ini 2 4 "check = exit 0"
+# (long enough to be seen on a machine that is busy)
+setup_ini 2 12 "check = exit 0"
 a=$("$bb" run -d --cpu 1 --slot one --json -- bbhello 2>/dev/null | job_of)
 b=$("$bb" run -d --cpu 1 --slot two --json -- bbhello 2>/dev/null | job_of)
 check "a job whose project is being set up says so" yes "$(wait_for 30 in_state "$a" setup)"
