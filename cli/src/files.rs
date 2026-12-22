@@ -6,8 +6,8 @@
 //   get(ctx, worker, folder, names, ..)   files and folders from it, into a folder here
 //   mkdir(ctx, worker, folder, name)
 //
-// Files travel through the relay as a project's do: sealed, only what the relay does not have
-// yet, each piece checked when it arrives.  What is there already with other content is not
+// Files travel through the relay (or straight, where the worker can be reached so: direct.rs)
+// as a project's do: sealed, only what is not there yet, each piece checked when it arrives.  What is there already with other content is not
 // written over unless `replace` says so: put() and get() then do nothing at all, name it and
 // say what stands for it (Moved::what) -- Replace::What(that) writes over just that, if it is
 // still as it was.  All of
@@ -19,6 +19,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use bb_core::client::Relay;
 use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, FilesReply};
@@ -206,7 +207,9 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
     if most > 0 && tree.bytes() > most {
         return Err(format!("{} at once is more than the relay keeps ({} at most): send it in parts", size_text(tree.bytes()), size_text(most)).into());
     }
-    let (tref, _) = bb_sync::send(&ctx.relay, &ctx.data, &picks, &tree, &mut |done, total| on(Stage::Up, done, total))?;
+    // (straight to the worker where it can be reached so)
+    let link = crate::direct::open(ctx, worker);
+    let (tref, _) = bb_sync::send(link.as_ref().unwrap_or(&ctx.relay), &ctx.data, &picks, &tree, &mut |done, total| on(Stage::Up, done, total))?;
     let mut fields = j::obj([("path", j::s(folder)), ("tree", tref.to_json()), ("replace", Value::Bool(*replace == Replace::All))]);
     if let Replace::What(w) = replace {
         fields.insert("what", j::s(w));
@@ -221,10 +224,10 @@ pub fn put(ctx: &Ctx, worker: &PairedWorker, paths: &[String], folder: &str, rep
 
 /// Bring files and folders (`names`) of a worker's folder into the folder `to` here.
 pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to: &str, replace: &Replace, on: On) -> Result<Moved, Broken> {
-    let fields = j::obj([("path", j::s(folder)), ("names", words(names)), ("most", j::n(most(ctx)))]);
+    let link = crate::direct::open(ctx, worker);
+    let fields = j::obj([("path", j::s(folder)), ("names", words(names)), ("most", j::n(most(ctx))), ("near", Value::Bool(link.is_some()))]);
     // (first it reads them, then it sends them: it knows how much only then)
     let r = ask(ctx, worker, "get", fields, &mut |done, total| on(if total == 0 { Stage::Reading } else { Stage::Up }, done, total))?;
-    let t = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &r.tree)?;
     if !plat::mkdir(to) && plat::file_exists(to) != 2 {
         return Err(format!("{} cannot be made", to).into());
     }
@@ -234,7 +237,13 @@ pub fn get(ctx: &Ctx, worker: &PairedWorker, folder: &str, names: &[String], to:
         Replace::All => bb_sync::Replace::All,
         Replace::What(w) => bb_sync::Replace::What(w),
     };
-    let l = bb_sync::lay(&ctx.relay, &ctx.data, &dir, &t, &Lay { replace, keep: RESERVE }, &mut |done, total| on(down(total), done, total))?;
+    let on = core::cell::RefCell::new(on);
+    let lay = Lay { replace, keep: RESERVE };
+    let mut write = |relay: &Relay| -> Result<bb_sync::Laid, Broken> {
+        let t = bb_sync::fetch_tree(relay, &ctx.data, &r.tree)?;
+        bb_sync::lay(relay, &ctx.data, &dir, &t, &lay, &mut |done, total| (on.borrow_mut())(down(total), done, total))
+    };
+    let l = if r.near { crate::direct::bring(ctx, worker, link.as_ref(), &r.tree, "", &mut || (on.borrow_mut())(Stage::Up, 0, r.tree.bytes), &mut write)? } else { write(&ctx.relay)? };
     let to = String::from(to);
     if !l.there.is_empty() {
         return Ok(Moved { to, skipped: r.skipped, count: l.there.len() as u64, there: l.there, what: l.what, ..Moved::default() });

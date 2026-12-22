@@ -13,6 +13,8 @@
 //   rename    another name for this machine, from the main machine
 //   settle    the worker as a service: whose it is, and root's commands about it
 //   setup     what a project needs here, set up before its first job
+//   direct    the main machine connects straight to this one, where the owner allows it
+//   store     what goes that way and waits here
 //   shot      a picture of the screen for the main machine
 //   live      the live view of the screen, and the main machine's mouse and keyboard in it
 //   shell     the main machine's terminal here
@@ -25,6 +27,7 @@ extern crate alloc;
 pub mod cleanup;
 mod clip;
 pub mod config;
+pub mod direct;
 pub mod engine;
 pub mod files;
 pub mod host;
@@ -39,6 +42,7 @@ pub mod setup;
 pub mod shared;
 pub mod shell;
 pub mod shot;
+pub mod store;
 pub mod turns;
 
 pub use engine::{Engine, Running, Sched, Worker};

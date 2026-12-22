@@ -921,7 +921,12 @@ impl Gui {
             return;
         }
         let dir = self.main_dir.clone();
-        self.fleet_task = Some(ui.spawn(spawn_blocking(move || bb_main::fleet::fleet(&Ctx::load(&dir)?))));
+        self.fleet_task = Some(ui.spawn(spawn_blocking(move || {
+            let ctx = Ctx::load(&dir)?;
+            let mut views = bb_main::fleet::fleet(&ctx)?;
+            bb_main::direct::look(&ctx, &mut views, false);
+            Ok(views)
+        })));
     }
 
     fn refresh_jobs(&mut self, ui: &mut Ui) {

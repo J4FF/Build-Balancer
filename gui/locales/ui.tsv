@@ -170,6 +170,7 @@ Speicher	Memory
 höchstens {}	at most {}
 keine Datei passte zu den Mustern	no file matched the patterns
 {} Dateien, {} liegen am Relay	{} files, {} wait at the relay
+{} Dateien, {} liegen auf dem Gerät	{} files, {} wait on the machine
 {} Dateien, {} in {}	{} files, {} in {}
 Ergebnisdateien	Result files
 Stand	State
@@ -576,6 +577,13 @@ Nicht übertragen	Do not transfer
 alle Laufwerke	all drives
 Ordner: {}	Folder: {}
 Anderer Ordner …	Another folder …
+„{}“ darf sich im selben Netzwerk direkt verbinden: Dateien gehen dann nicht über das Relay	“{}” may connect directly in the same network: files do not go through the relay then
+Dafür wartet dieses Gerät an seinen privaten Adressen auf Port {} (TCP), nur auf „{}“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen.	For that this machine listens at its private addresses on port {} (TCP), for “{}” only. The system's firewall may ask about it once: allow it for private networks.
+direkt	direct
+über das Relay	through the relay
+Dateien gehen ohne Umweg hin und zurück ({})	files go straight there and back ({})
+erlaubt es direkt, antwortet aber nicht an {}: Lässt die Firewall dort Verbindungen zu?	allows it directly, but does not answer at {}: does the firewall there let connections in?
+im selben Netzwerk: direkt geht es, wenn du es dort unter „Dieses Gerät“ erlaubst	in the same network: it goes directly once you allow it there under “This machine”
 Dieser Ordner geht nicht	This folder cannot be used
 Wieder die Downloads	Back to the downloads
 Dateien unterwegs	Files on their way

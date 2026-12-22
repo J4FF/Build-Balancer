@@ -14,12 +14,14 @@
 //   live    the live view of a worker's screen, with its mouse and keyboard
 //   shell   a terminal of a worker
 //   notify  what the person here is told: its settings, and the message to their phone
+//   direct  the way to a worker in the same network, without the relay
 #![no_std]
 #![deny(unsafe_code)]
 
 extern crate alloc;
 
 pub mod conf;
+pub mod direct;
 pub mod each;
 pub mod files;
 pub mod fleet;

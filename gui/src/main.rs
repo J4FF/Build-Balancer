@@ -86,6 +86,8 @@ pub mod id {
     pub const TERM: u32 = 0x33000;
     pub const TERM_SWITCH: u32 = 0x337FF;
     pub const TERM_WINDOW: u32 = 0x33800;
+    /// whether the main machine may connect to this one directly ("Dieses Gerät")
+    pub const DIRECT: u32 = 0x38000;
     pub const FILEDLG: u32 = 0x10000;
     /// after how many days finished jobs go: a card of the settings
     pub const KEEP: u32 = 0x30000;

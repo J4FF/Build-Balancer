@@ -991,8 +991,17 @@ fn outputs(w: &Worker, r: &Running, em: &Emitter, tree_dir: &str, done: &mut Don
         return;
     }
     set_state(w, r, em, proto::ST_COLLECTING, String::new());
-    match collect(w, &w.relay.fork(), tree_dir, &spec.outputs) {
-        Ok(t) => done.artifacts = t,
+    // (the main machine can fetch them here: they need not go out to the relay and back.  If it
+    // does not, they go there a little later -- direct.rs)
+    let (relay, near) = crate::direct::way_back(w, spec.near);
+    match collect(w, &relay, tree_dir, &spec.outputs) {
+        Ok(t) => {
+            done.near = near && !t.is_empty();
+            if done.near {
+                w.direct.leave(&w.dir, &spec.id, &t);
+            }
+            done.artifacts = t;
+        }
         Err(e) => {
             if done.state == proto::ST_DONE {
                 done.state = String::from(proto::ST_ERROR);

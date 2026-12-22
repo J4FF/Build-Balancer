@@ -216,10 +216,12 @@ impl Live {
         let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
         let inbox = proto::inbox(&worker.id);
         let channel = proto::live_channel(&ctx.main.id, &worker.id);
+        // (straight to the worker and back where it can be reached so)
+        let relay = crate::direct::Soon::ask(ctx, &v).end().unwrap_or_else(|| ctx.relay.fork());
         // (what an earlier view left there is not this one's)
-        let _ = ctx.relay.ch_delete(&channel);
+        let _ = relay.ch_open(&channel);
         let orders = LiveOrders {
-            relay: ctx.relay.fork(),
+            relay: relay.fork(),
             key,
             aad: crypt::aad(&ctx.main.id, &inbox),
             inbox,
@@ -234,7 +236,7 @@ impl Live {
         orders.send(&[])?;
         let shared = Arc::new(Shared::default());
         let reader = Reader {
-            relay: ctx.relay.fork(),
+            relay: relay.fork(),
             data: ctx.data.clone(),
             key,
             aad: crypt::aad(&worker.id, &channel),
@@ -251,7 +253,7 @@ impl Live {
             asked: false,
         };
         // (made before its threads: dropped, it ends them)
-        let live = Live { worker: worker.clone(), relay: ctx.relay.fork(), channel, orders: orders.clone(), control: s.control, clip: s.knows_clip(), shared: shared.clone() };
+        let live = Live { worker: worker.clone(), relay, channel, orders: orders.clone(), control: s.control, clip: s.knows_clip(), shared: shared.clone() };
         let no_thread = || String::from("the system gives no thread for the live view");
         plat::thread_spawn(0, Box::new(move || reader.run())).ok_or_else(no_thread)?;
         plat::thread_spawn(0, Box::new(move || answer(&orders, &shared))).ok_or_else(no_thread)?;

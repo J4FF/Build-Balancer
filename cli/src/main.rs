@@ -50,7 +50,7 @@ use bb_core::proto::OfferChange;
 use bb_core::util::{err, out, size_text, Cli};
 // the library half of this program: its modules under the names the command files use
 use bb_main::conf::Ctx;
-use bb_main::{conf, each, fleet, jobs, ops, records};
+use bb_main::{conf, direct, each, fleet, jobs, ops, records};
 
 /// a command's result: text for people or a document for programs, and the exit code
 pub struct Reply {
@@ -394,7 +394,8 @@ fn update(args: &[String]) -> CmdResult {
 fn workers(args: &[String]) -> CmdResult {
     let cli = parse(args, &[], &[], &[], false)?;
     let ctx = ctx(&cli)?;
-    let views = fleet::fleet(&ctx)?;
+    let mut views = fleet::fleet(&ctx)?;
+    direct::look(&ctx, &mut views, true);
     let json = j::obj([("relay", j::s(&ctx.main.relay)), ("workers", Value::Array(views.iter().map(fleet::view_json).collect()))]);
     let text = if views.is_empty() { String::from("No worker is paired yet.  `bb pair` adds one.\n") } else { fleet::table(&views) };
     Ok(Reply::ok(text, json))

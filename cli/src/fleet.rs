@@ -16,6 +16,7 @@ use bb_core::proto::WorkerStatus;
 use bb_core::util::size_text;
 
 use crate::conf::{Ctx, PairedWorker};
+use crate::direct::Way;
 
 #[derive(Clone, Default)]
 pub struct WorkerView {
@@ -26,6 +27,8 @@ pub struct WorkerView {
     /// seconds since the relay heard from it (-1: never)
     pub idle_secs: i64,
     pub status: Option<WorkerStatus>,
+    /// which way files go there (direct::look; until then: the relay)
+    pub way: Way,
 }
 
 pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
@@ -41,7 +44,7 @@ pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
                 let plain = bb_core::crypt::open(&ctx.pair_key(p)?, &bb_core::crypt::aad(&p.id, "status"), &sealed)?;
                 WorkerStatus::from_json(&j::parse(&plain)?)
             });
-            WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status }
+            WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status, way: Way::default() }
         })
         .collect())
 }
@@ -233,6 +236,12 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("control", Value::Bool(s.knows_live() && s.shots && s.control));
     // whether `bb shell` can open a terminal there (false: too old, or its owner did not allow it)
     o.insert("terminal", Value::Bool(s.knows_terminal() && s.terminal));
+    // which way files go to it and back: "direct" (the same network, its owner allows it) or "relay"
+    o.insert("way", j::s(if v.way.at.is_empty() { "relay" } else { "direct" }));
+    o.insert("direct", j::obj([("allowed", Value::Bool(s.direct_port != 0)), ("address", j::s(&v.way.at)), ("port", j::n(s.direct_port as u64))]));
+    if let Some(h) = crate::direct::hint(v) {
+        o.insert("direct_hint", j::s(&h));
+    }
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
     // (more jobs wait there than its status names)
@@ -345,6 +354,12 @@ pub fn table(views: &[WorkerView]) -> String {
             out += &format!("\n{}: {}\n  tools: {}\n", v.paired.name, if s.cpu_model.is_empty() { "?" } else { &s.cpu_model }, if tools.is_empty() { String::from("(none found yet)") } else { tools.join(" ") });
             if !s.tags.is_empty() {
                 out += &format!("  tags:  {}\n", s.tags.join(" "));
+            }
+            if v.online && s.knows_direct() {
+                out += &if v.way.at.is_empty() { String::from("  way:   through the relay\n") } else { format!("  way:   direct ({})\n", v.way.at) };
+                if let Some(h) = crate::direct::hint(v) {
+                    out += &format!("         {}\n", h);
+                }
             }
             for b in &s.running {
                 out += &format!("  {} {} ({}): {}\n", b.state, b.id, b.project, b.command);

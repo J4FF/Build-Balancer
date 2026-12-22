@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use bb_core::client::Relay;
 use bb_core::crypt;
 use bb_core::j::{self, Json, Value};
 use bb_core::proto::{self, EnvVar, Event, JobBrief, JobSpec, TreeRef};
@@ -25,6 +26,7 @@ use bb_core::util::{now, size_text, tick_ms};
 use bb_sync::{Apply, Known};
 
 use crate::conf::{Ctx, JobRec, Project};
+use crate::direct;
 use crate::each::{self, Batch, SystemCommand};
 use crate::fleet::{self, WorkerView};
 use crate::records;
@@ -95,7 +97,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         Choice::First(offers) => (String::new(), offers),
     };
     let auto = name.is_empty();
-    let (view, key) = if !offers.is_empty() {
+    let (view, key, mut soon) = if !offers.is_empty() {
         Default::default()
     } else {
         // (chosen by itself: among the workers that can -- a named one says why it cannot)
@@ -125,8 +127,12 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
                 say(&format!("note: {} runs version {}, which knows no urgent jobs: this one waits its turn there (bb update -w {})", v.paired.name, s.version, v.paired.name));
             }
         }
-        (v.clone(), ctx.pair_key(&v.paired).ok_or("the worker's key is damaged; pair it again")?)
+        // (A job for one worker: its files can go straight there where it can be reached so --
+        // looked for while the project is read.  One that several workers may take has its files
+        // at the relay, where each of them finds them.)
+        (v.clone(), ctx.pair_key(&v.paired).ok_or("the worker's key is damaged; pair it again")?, Some(direct::Soon::ask(ctx, v)))
     };
+    let mut link: Option<Relay> = None;
 
     let worker = &view.paired;
 
@@ -141,14 +147,19 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
                 say(&format!("note: {} links or special files are not part of what is sent", st.skipped));
             }
             let mut last = 0u64;
-            let (tref, up) = bb_sync::upload(&ctx.relay, &ctx.data, &p.dir, &tree, &mut |done, total| {
+            link = soon.take().and_then(direct::Soon::end);
+            let (tref, up) = bb_sync::upload(link.as_ref().unwrap_or(&ctx.relay), &ctx.data, &p.dir, &tree, &mut |done, total| {
                 if total > 0 && tick_ms() - last > 2000 {
                     last = tick_ms();
                     say(&format!("sending {} of {}", size_text(done), size_text(total)));
                 }
                 true
             })?;
-            say(&format!("project {}: {} files, {}; {} new for the relay", p.name, st.files, size_text(st.bytes), if up.chunks == 0 { String::from("nothing") } else { format!("{} ({} sent)", size_text(up.bytes), size_text(up.sent)) }));
+            let way = match &link {
+                Some(l) if !l.near_broken() => format!("{}{}", worker.name, if up.chunks == 0 { "" } else { ", sent directly" }),
+                _ => String::from("the relay"),
+            };
+            say(&format!("project {}: {} files, {}; {} new for {}", p.name, st.files, size_text(st.bytes), if up.chunks == 0 { String::from("nothing") } else { format!("{} ({} sent)", size_text(up.bytes), size_text(up.sent)) }, way));
             (p.id.clone(), p.name.clone(), p.dir.clone(), tref)
         }
         (Some(p), false) => (p.id.clone(), p.name.clone(), p.dir.clone(), TreeRef::default()),
@@ -177,6 +188,7 @@ pub fn submit(ctx: &Ctx, project: Option<&Project>, req: &Request, views: &mut [
         leave_running: req.leave_running,
         setup: Default::default(),
         outputs: req.outputs.clone(),
+        near: link.or_else(|| soon.and_then(direct::Soon::end)).is_some_and(|l| !l.near_broken()),
         created: now(),
         label: req.label.clone(),
         urgent: req.urgent,
@@ -352,6 +364,7 @@ pub fn pump(ctx: &Ctx, rec: &mut JobRec, wait: u32) -> Result<(), String> {
                 rec.sync_files = d.sync_files;
                 rec.sync_bytes = d.sync_bytes;
                 rec.artifacts = d.artifacts;
+                rec.near = d.near;
                 rec.ended = d.time;
             }
         }
@@ -464,8 +477,15 @@ pub fn fetch(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String
 fn fetch_into(ctx: &Ctx, rec: &mut JobRec, to: Option<&str>) -> Result<Vec<String>, String> {
     let own = Some(rec.fetch_to.as_str()).filter(|d| !rec.each.is_empty() && !d.is_empty());
     let root = to.or(own).map(bb_core::util::abs_path).unwrap_or_else(|| rec.project_dir.clone());
-    let tree = bb_sync::fetch_tree(&ctx.relay, &ctx.data, &rec.artifacts)?;
-    bb_sync::apply(&ctx.relay, &ctx.data, &root, &tree, &mut Known::default(), &Apply { delete: false, compare: true, budget: u64::MAX }, &mut |_, _| true)?;
+    let mut write = |relay: &Relay| -> Result<bb_sync::Tree, String> {
+        let tree = bb_sync::fetch_tree(relay, &ctx.data, &rec.artifacts)?;
+        bb_sync::apply(relay, &ctx.data, &root, &tree, &mut Known::default(), &Apply { delete: false, compare: true, budget: u64::MAX }, &mut |_, _| true)?;
+        Ok(tree)
+    };
+    let tree = match ctx.workers.iter().find(|w| w.id == rec.worker_id).filter(|_| rec.near) {
+        Some(w) => direct::bring(ctx, w, direct::open(ctx, w).as_ref(), &rec.artifacts, &rec.id, &mut || true, &mut write)?,
+        None => write(&ctx.relay)?,
+    };
     rec.fetched_to = root;
     rec.fetched_files = tree.files.len() as u64;
     // (a job that was removed meanwhile does not come back)
