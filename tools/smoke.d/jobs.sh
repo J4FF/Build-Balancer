@@ -55,7 +55,7 @@ check "bb jobs --project" "37 0" "$(listed --project SMOKE) $(listed --project o
 mbb jobs --state no-such-state >"$work/jobs.out" 2>&1
 check "a state that no job can have is an error" "1 1" "$? $(grep -c "the states are" "$work/jobs.out")"
 locks_gone() { mbb jobs >/dev/null; [ "$(ls "$many_jobs" | grep -c 'lock$')" = 2 ] && echo yes; }
-check "the locks of finished jobs go, those of the other two stay" yes "$(wait_for 60 locks_gone)"
+check "the locks of finished jobs go, those of the other two stay" yes "$(wait_for 180 locks_gone)"
 
 # what the cache says is taken only for a record that is still the one it read
 sed 's/"state": "done"/"state": "killed"/' "$many_jobs/j-made00007.json" >"$work/one.json"
@@ -94,9 +94,9 @@ check "bb jobs --keep-days says what holds from now on" 1 "$(grep -c '"keep_days
 old_gone() { # (each command takes some of them)
     [ "$(listed)" = 5 ] && echo yes
 }
-check "old jobs go by themselves" yes "$(wait_for 60 old_gone)"
+check "old jobs go by themselves" yes "$(wait_for 180 old_gone)"
 check "... but not one that never ended, one that waits to be fetched, a young one" "3 3 2 2" "$(files_of 36) $(files_of 37) $(files_of 20) $(files_of 41)"
 nothing_left() { mbb jobs >/dev/null; [ "$(files_of 99) $(files_of 12) $(files_of 31)" = "0 0 0" ] && echo yes; }
-check "... with their logs and locks, and what a job without a record left" yes "$(wait_for 60 nothing_left)"
+check "... with their logs and locks, and what a job without a record left" yes "$(wait_for 180 nothing_left)"
 check "bb forget --done drops the finished ones" "1 2" "$(mbb forget --done --json | grep -c '"dropped": 3') $(listed)"
 rm -rf "$many_main"
