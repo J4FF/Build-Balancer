@@ -354,6 +354,7 @@ pub fn worker(g: &mut Gui, ui: &mut Ui) {
     if ui.switch(id::WORKER + 6, t("Beim Anmelden im Hintergrund starten (ohne Fenster)"), &mut auto) & EV_ACT != 0 {
         g.set_autostart(ui, auto != 0);
     }
+    ui.spacer(6);
     if unpaired {
         ui.infobar(
             id::WORKER + 4,

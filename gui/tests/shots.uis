@@ -2,9 +2,10 @@
 # The pictures of the README (docs/img/), taken from the demo.  Run it from the repository's root:
 #
 #   target/debug/BuildBalancer --demo --lang en --script gui/tests/shots.uis
-size 1040 760
+size 1040 900
 theme light
 shot docs/img/this-machine.png
+size 1040 760
 # the main machine's workers, and the code for a new one
 click #21
 shot docs/img/machines.png
@@ -39,6 +40,13 @@ shot docs/img/machine-files.png window 9200
 close window 9200
 wait 50
 window main
+# ... and a terminal there
+click #208896
+window 210944
+shot docs/img/machine-terminal.png window 210944
+close window 210944
+wait 50
+window main
 size 1040 760
 click #1002
 shot docs/img/pairing.png
@@ -47,7 +55,13 @@ click #22
 shot docs/img/jobs.png
 click #23
 shot docs/img/project.png
+# ... and how a run on all systems went
+size 1040 860
+click "On every system"
+shot docs/img/project-each.png
+size 1040 760
 click #24
 shot docs/img/connect.png
 click #25
+size 1040 960
 shot docs/img/settings.png
