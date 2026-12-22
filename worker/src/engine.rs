@@ -124,7 +124,7 @@ pub struct Worker {
     /// set once: every thread of this engine ends
     pub stop: Arc<AtomicBool>,
     /// Someone wants this worker to start again with newer programs (RESTART_*; 0: nobody).
-    /// Whoever runs the engine -- `bb-worker run`, the app -- acts on it when no job is here.
+    /// Whoever runs the engine -- `bb-worker run`, the app -- acts on it as soon as hold() allows.
     pub restart: AtomicU8,
     /// The programs are being replaced: no job starts.  Jobs that arrive are taken and wait
     /// (on disk, too), so they run after the restart instead of being cut off by it.
@@ -737,7 +737,7 @@ pub fn run(dir: &str) -> i32 {
             }
             continue;
         }
-        // A newer version: when no job runs here, fetch it (if that is still to do) and start
+        // A newer version: as soon as hold() allows, fetch it (if that is still to do) and start
         // again.  From the moment that is decided no job starts any more: one that arrives
         // waits, and runs after the restart.
         if e.w.restart.load(Relaxed) == 0 || tick_ms() < not_before || !e.hold() {
@@ -1455,7 +1455,7 @@ pub(crate) fn order(w: &Arc<Worker>, v: &Value) {
             }
         }
         proto::ORDER_UPDATE => {
-            plat::log_info("worker", "the main machine asks for the newest version: it is fetched as soon as no job is here");
+            plat::log_info("worker", "the main machine asks for the newest version: it is fetched as soon as that cuts no job off");
             // (never less than what is asked already: programs that were replaced stay replaced)
             w.restart.fetch_max(RESTART_UPDATE, Relaxed);
             w.wake.notify_all();

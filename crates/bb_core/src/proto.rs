@@ -951,7 +951,7 @@ pub const ORDER_TAKEN: &str = "job.taken";
 pub const ORDER_URGENT: &str = "job.urgent";
 pub const ORDER_CANCEL: &str = "job.cancel";
 pub const ORDER_WS_REMOVE: &str = "ws.remove";
-/// bring the worker's programs up to the newest release and start again (when nothing runs)
+/// bring the worker's programs up to the newest release and start again (when that cuts no job off)
 pub const ORDER_UPDATE: &str = "update";
 /// lend something else: {"change": OfferChange} (where the worker's owner lets the main machine)
 pub const ORDER_OFFER: &str = "offer.set";

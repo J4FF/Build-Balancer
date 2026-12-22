@@ -280,12 +280,12 @@ fn update_cmd(cli: &Cli, dir: &str) -> i32 {
         if !bb_core::util::put_file(&engine::restart_request(dir), word.as_bytes()) {
             return fail("the worker that runs here could not be asked to start again: start it again yourself (the app, the service, or bb-worker run)");
         }
-        out(if c.newer { "The worker that runs here starts again with the new version as soon as no job runs.\n" } else { "A worker that still runs an older version here starts again as soon as no job runs.\n" });
+        out(if c.newer { "The worker that runs here starts again with the new version as soon as that cuts no job off.\n" } else { "A worker that still runs an older version here starts again as soon as that cuts no job off.\n" });
     } else if c.newer && svc::installed(SERVICE) && plat::service::state(SERVICE) == plat::service::ServiceState::Running {
         // The service lends on another data folder (another user's pairing).  It is not
         // stopped -- that would cut its jobs off --, and needs no word: a worker sees that its
         // program was replaced.
-        out(&format!("The service {} sees the new programs by itself and starts again with them as soon as no job runs.\n", SERVICE));
+        out(&format!("The service {} sees the new programs by itself and starts again with them as soon as that cuts no job off.\n", SERVICE));
     }
     0
 }

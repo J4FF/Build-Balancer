@@ -1253,7 +1253,7 @@ impl Gui {
         let wanted = self.engine.as_ref().map_or(0, |e| e.w.restart.load(core::sync::atomic::Ordering::Relaxed));
         if wanted == bb_worker::engine::RESTART_ONLY {
             // the programs were replaced already -- by `bb-worker update`, `bb update`, an
-            // installer --: start again as soon as no job runs (an update of this window's
+            // installer --: start again as soon as that cuts no job off (an update of this window's
             // own ends in a restart by itself)
             if self.upd_install.is_none() && !self.restart_failed && self.engine.as_ref().is_some_and(|e| e.hold()) {
                 self.restart_app(ui);

@@ -243,7 +243,7 @@ Version und Updates	Version and updates
 Installierte Version	Installed version
 Die neue Version wird geholt, geprüft und eingespielt …	Fetching, checking and installing the new version …
 Build Balancer startet danach von selbst neu und verbindet sich wieder.	Build Balancer then starts again by itself and reconnects.
-Hier laufen gerade Aufträge. Das Update startet, sobald sie fertig sind.	Jobs are running here. The update starts as soon as they are done.
+Das Update wartet, bis es hier nichts unterbricht: einen Auftrag, der gerade Dateien holt oder schickt, oder ein Terminal.	The update waits until it interrupts nothing here: a job that fetches or sends files right now, or a terminal.
 Es wird nach einer neueren Version gesucht …	Looking for a newer version …
 neu	new
 Version {} ist verfügbar.	Version {} is available.
@@ -341,7 +341,7 @@ Update eingespielt	Update installed
 Build Balancer konnte sich nicht selbst neu starten: bitte schließen und wieder öffnen.	Build Balancer could not start itself again: please close it and open it again.
 Update fehlgeschlagen	The update failed
 Version {}	version {}
-{} holt die neue Version, sobald dort kein Auftrag läuft, und meldet sich danach wieder.	{} fetches the new version as soon as no job runs there, and reports back afterwards.
+{} holt die neue Version, sobald das dort keinen Auftrag unterbricht, und meldet sich danach wieder.	{} fetches the new version as soon as that cuts no job off there, and reports back afterwards.
 kann sich noch nicht selbst aktualisieren – dort einmal die Installationszeile ausführen	cannot update itself yet – run the install line there once more
 Platz für Projekte	Room for projects
 Datenordner	data folder

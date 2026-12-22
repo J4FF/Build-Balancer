@@ -823,7 +823,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
                 let worker = v.paired.clone();
                 g.act(ui, move |ctx| {
                     ops::ask_update(ctx, &worker)?;
-                    Ok(tf("{} holt die neue Version, sobald dort kein Auftrag läuft, und meldet sich danach wieder.", &[&worker.name]))
+                    Ok(tf("{} holt die neue Version, sobald das dort keinen Auftrag unterbricht, und meldet sich danach wieder.", &[&worker.name]))
                 });
             }
         }
@@ -1474,7 +1474,7 @@ pub fn settings(g: &mut Gui, ui: &mut Ui) {
         busy_row(ui, id::SETTINGS + 1, t("Die neue Version wird geholt, geprüft und eingespielt …"));
         ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Build Balancer startet danach von selbst neu und verbindet sich wieder."));
     } else if g.upd_waiting {
-        busy_row(ui, id::SETTINGS + 1, t("Hier laufen gerade Aufträge. Das Update startet, sobald sie fertig sind."));
+        busy_row(ui, id::SETTINGS + 1, t("Das Update wartet, bis es hier nichts unterbricht: einen Auftrag, der gerade Dateien holt oder schickt, oder ein Terminal."));
     } else if g.upd_check.is_some() {
         busy_row(ui, id::SETTINGS + 1, t("Es wird nach einer neueren Version gesucht …"));
     } else if let Some(v) = &newer {

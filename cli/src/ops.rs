@@ -207,7 +207,7 @@ pub fn init_project(dir: &str, name: Option<&str>) -> Result<(Project, bool), St
 }
 
 /// Ask a worker to bring its programs up to the newest release.  It fetches and checks the
-/// release itself, waits until it has no job, and starts again; a worker that is offline
+/// release itself, waits until that cuts no job off, and starts again; a worker that is offline
 /// does it when it is back.  (Workers older than 0.1.2 do not know the order and ignore it.)
 pub fn ask_update(ctx: &Ctx, worker: &PairedWorker) -> Result<(), String> {
     let key = ctx.pair_key(worker).ok_or("the worker's key is damaged")?;
