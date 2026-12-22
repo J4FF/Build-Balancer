@@ -86,6 +86,19 @@ start_worker
 check "a job whose setup was cut off runs after all" "0 1" "$? $(says "$a" '^set-up-6')"
 # (on a slow machine the first one may have come to its end before the worker was back)
 check "the setup that was cut off did not run on beside the new one" 0 "$(tr -d ' \r' <"$cache/ran.txt" | tr '\n' ' ' | grep -c 'start-6 start-6 run-6 run-6')"
+# (... but not one that was cancelled just before: the word is in the job's folder)
+setup_ini 7 6
+a=$("$bb" run -d --json -- bbhello 2>/dev/null | job_of)
+wait_for 30 in_state "$a" setup >/dev/null
+exec 3>&2 2>/dev/null
+stop "$worker_pid" "$worker_winpid"
+wait "$worker_pid"
+exec 2>&3 3>&-
+sleep 1
+echo 1 >"$work/worker/jobs/$a/cancel"
+start_worker
+"$bb" wait "$a" --timeout 1m >/dev/null 2>&1
+check "a job cancelled while its setup was cut off does not run" "yes 0" "$(in_state "$a" cancelled) $(says "$a" '^set-up-7')"
 cp "$work/project.ini" "$ini"
 
 # ---- one command on several machines: a second worker, and one of another system that is never there

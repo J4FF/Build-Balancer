@@ -1101,8 +1101,13 @@ pub fn recover(dir: &str, main_id: &str) -> (Vec<JobSpec>, Vec<(JobSpec, RunInfo
         if has("done.json") {
             // ended: prune() takes it away when its week is over
         } else if has("started") && setup::cut_off(&jd) {
-            plat::delete(&plat::fs::join(&jd, "started"));
-            queue.push(spec);
+            if has("cancel") {
+                let d = Done { state: String::from(proto::ST_CANCELLED), exit: -1, error: String::from("cancelled"), time: now(), ..Done::default() };
+                bb_core::util::put_file(&plat::fs::join(&jd, "done.json"), j::pretty(&d.to_json()).as_bytes());
+            } else {
+                plat::delete(&plat::fs::join(&jd, "started"));
+                queue.push(spec);
+            }
         } else if has("started") {
             let host = host::read_id(&jd, "host.pid");
             let running = j::load::<RunInfo>(&plat::fs::join(&jd, "running.json"));

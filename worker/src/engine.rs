@@ -1421,6 +1421,9 @@ pub(crate) fn order(w: &Arc<Worker>, v: &Value) {
                 }
             } else if let Some(r) = s.running.iter().find(|r| r.spec.id == id) {
                 r.cancel.store(true, Relaxed);
+                drop(s);
+                // (for the next worker, should this one be ended before the job is: job::recover)
+                bb_core::util::put_file(&plat::fs::join(&config::job_dir(&w.dir, id), "cancel"), b"1");
             }
             w.wake.notify_all();
         }
