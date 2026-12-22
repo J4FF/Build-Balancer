@@ -134,7 +134,18 @@ only a script file it calls does not -- change the line as well.
 
 ## Tested
 
-FILLED IN BELOW
+On Windows 11 only, with programs of this branch and workers of its own:
+
+- `tools/smoke.d/project.sh`: the setup (once, with the tool the job needs; two jobs at once; a
+  changed section; a failure; a check; a light job; `bb clean`; the tools' cache removed; the worker
+  killed in the middle) and `--each` with a second worker and one that is never there.
+- By hand, three workers of which two only say that they run Linux and macOS: `bb task` with
+  `each = os` and commands per system, the table, the folders of the outputs, a system whose machine
+  is away, `-d` and `bb wait`, `--each worker --json`, the MCP tools, and the page in the app.
+- A real worker of 0.1.15 with this `bb` (the job runs without the setup, and `bb` says so), and a
+  `bb` of 0.1.15 with this worker.
+- `cargo check` for Linux and macOS. Nothing ran there: neither the setup held to its folders by
+  Landlock or the sandbox, nor rustup into the tools' cache on a machine without a Rust.
 
 ## Known limits
 
@@ -145,5 +156,6 @@ FILLED IN BELOW
   `RUSTUP_HOME=$BB_CACHE/rustup` itself; its project's jobs then use it.
 - The tools' cache is shared by all projects on a machine: two projects that put different versions
   of one program into `$BB_CACHE/bin` get in each other's way.
+- On Windows a setup is not held to its folders, as jobs are not.
 - A light job (`--light`, `--leave-running`) starts no setup. It runs with what is there.
 - The tools a setup brought are not in the list of a machine's tools (`bb workers`, the app).

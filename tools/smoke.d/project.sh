@@ -125,8 +125,8 @@ printf '\n[task.fails]\neach = os\nneeds = os=%s\nsh = echo the-reason && exit 5
 "$bb" task fails -d >"$work/each.out" 2>&1
 a=$(sed -n 's/^job \(j-[a-z0-9]*\) sent to .*/\1/p' "$work/each.out")
 check "-d says how to wait for them" 1 "$(grep -c "bb wait $a" "$work/each.out")"
-"$bb" run -q --sh "exit 0" >/dev/null 2>&1
-"$bb" wait "$a" last --timeout 1m >"$work/each.out" 2>&1
+b=$("$bb" run -d --json --sh "exit 0" 2>/dev/null | job_of)
+"$bb" wait "$a" "$b" --timeout 1m >"$work/each.out" 2>&1
 check "bb wait of several ends with their first failure and the table" "5 1 1" "$? $(grep -cE "^fails +$here +[a-z-]+ +failed +5 " "$work/each.out") $(grep -c '| the-reason' "$work/each.out")"
 
 exec 3>&2 2>/dev/null
