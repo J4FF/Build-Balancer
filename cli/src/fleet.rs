@@ -17,7 +17,7 @@ use bb_core::util::size_text;
 
 use crate::conf::{Ctx, PairedWorker};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct WorkerView {
     pub paired: PairedWorker,
     /// the relay still admits it (false: removed there, or of another relay)
@@ -56,6 +56,10 @@ pub struct Needs {
     pub disk: u64,
     pub tools: Vec<String>,
     pub tags: Vec<String>,
+    /// not of the text: the systems the task has a command for (none: any), and those the
+    /// project sets itself up on, where a tool that is not there yet comes (each::needs)
+    pub commands: Vec<String>,
+    pub setup: Vec<String>,
 }
 
 impl Needs {
@@ -105,6 +109,9 @@ pub fn unmet(v: &WorkerView, n: &Needs, cpu: u32, ram: u64) -> Option<String> {
     if !n.os.is_empty() && !os.is_empty() && os != n.os {
         return Some(format!("runs {}", os));
     }
+    if !n.commands.is_empty() && !os.is_empty() && !n.commands.iter().any(|c| c == os) {
+        return Some(format!("runs {}, and the task has no command for that system", os));
+    }
     if !n.arch.is_empty() && !arch.is_empty() && arch != n.arch {
         return Some(format!("is {}", arch));
     }
@@ -123,7 +130,8 @@ pub fn unmet(v: &WorkerView, n: &Needs, cpu: u32, ram: u64) -> Option<String> {
     if n.disk > s.offer.disk.saturating_sub(s.disk_used) {
         return Some(format!("has {} of its lent disk space left", size_text(s.offer.disk.saturating_sub(s.disk_used))));
     }
-    if let Some(t) = n.tools.iter().find(|t| !s.has_tool(t)) {
+    let brings = s.knows_setup() && n.setup.iter().any(|o| o == os);
+    if let Some(t) = n.tools.iter().find(|t| !s.has_tool(t) && !brings) {
         return Some(format!("has no {}", t));
     }
     if let Some(t) = n.tags.iter().find(|t| !s.tags.contains(t)) {

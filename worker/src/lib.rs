@@ -12,6 +12,7 @@
 //   cleanup   remove a project's files, expire unused ones, forget everything
 //   rename    another name for this machine, from the main machine
 //   settle    the worker as a service: whose it is, and root's commands about it
+//   setup     what a project needs here, set up before its first job
 //   shot      a picture of the screen for the main machine
 //   live      the live view of the screen, and the main machine's mouse and keyboard in it
 //   shell     the main machine's terminal here
@@ -34,6 +35,7 @@ mod outbox;
 pub mod load;
 mod rename;
 pub mod settle;
+pub mod setup;
 pub mod shared;
 pub mod shell;
 pub mod shot;

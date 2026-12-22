@@ -1,6 +1,7 @@
 // job -- one job from start to end, on its own thread
 //
 //   syncing      fetch the project's tree and make the workspace hold it (only what changed)
+//   setup        the project's [setup], once before its first job here (setup.rs)
 //   running      start the command in a host process of its own (host.rs), on the job's
 //                processors and held to its folders; its output goes to the main machine as it
 //                comes and into jobs/<id>/out.log; cancel, time limit, memory and disk limits
@@ -34,6 +35,7 @@ use bb_sync::{Apply, Known};
 use crate::config::{self, Place};
 use crate::engine::{Running, Worker};
 use crate::host::{self, HostSpec};
+use crate::setup;
 
 /// output relayed per job; beyond it only the file on the worker grows
 const LOG_RELAY_MAX: u64 = 32 << 20;
@@ -98,7 +100,7 @@ fn incomplete_tail(b: &[u8]) -> usize {
 /// A job's output on its way: to the file at once, to the main machine through a thread of
 /// its own -- a relay that is slow or away must never hold the loop that watches the job (its
 /// pipes would fill, its limits would go unchecked).
-struct LogBuf {
+pub struct LogBuf {
     file: Option<plat::File>,
     file_len: u64,
     /// (is stderr, bytes) in the order they came
@@ -146,13 +148,23 @@ fn log_sender(em: Emitter, rx: plat::sync::Receiver<(bool, String)>, lost: Arc<A
 }
 
 impl LogBuf {
-    fn new(job_dir: &str, em: Emitter) -> LogBuf {
+    pub fn new(job_dir: &str, em: Emitter) -> LogBuf {
         LogBuf::resume(job_dir, em, 0, 0)
+    }
+
+    /// for a process whose output nobody is to see
+    pub fn mute() -> LogBuf {
+        LogBuf { file: None, file_len: 0, segs: Vec::new(), pending: 0, carry: [Vec::new(), Vec::new()], relayed: 0, cut: true, last: 0, tx: None, sender: None, lost: Arc::new(AtomicU64::new(0)), closing: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// what out.log holds by now, and how much of it was sent (what `resume` takes)
+    pub fn lens(&self) -> (u64, u64) {
+        (self.file_len, self.relayed)
     }
 
     /// Go on with a job's output where another worker left it: out.log holds `file_len` bytes
     /// of it, `relayed` of it were sent.
-    fn resume(job_dir: &str, em: Emitter, file_len: u64, relayed: u64) -> LogBuf {
+    pub fn resume(job_dir: &str, em: Emitter, file_len: u64, relayed: u64) -> LogBuf {
         let (tx, rx) = plat::sync::channel::<(bool, String)>(LOG_QUEUE);
         let (lost, closing) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (l2, c2) = (lost.clone(), closing.clone());
@@ -183,7 +195,7 @@ impl LogBuf {
     }
 
     /// the job is over: hand over the rest and wait for the sending thread (the result follows the output)
-    fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.flush(true);
         self.closing.store(true, Relaxed);
         self.tx = None;
@@ -192,7 +204,7 @@ impl LogBuf {
         }
     }
 
-    fn push(&mut self, err: bool, data: &[u8]) {
+    pub fn push(&mut self, err: bool, data: &[u8]) {
         if let Some(f) = &self.file
             && self.file_len < LOG_FILE_MAX && f.write_at(self.file_len, data).is_some() {
                 self.file_len += data.len() as u64;
@@ -285,7 +297,7 @@ fn save_info(jd: &str, info: &RunInfo) {
 
 /// how a job's thread let go of it
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Flow {
+pub enum Flow {
     /// it ended (or never ran): its result is to be told
     Ended,
     /// the worker starts again for an update: the job runs on in its host, and the next
@@ -295,7 +307,7 @@ enum Flow {
 
 /// a job's host and the job's process, each as (pid, start)
 #[derive(Clone, Copy, Debug, Default)]
-struct Hosted {
+pub struct Hosted {
     host: (u32, u64),
     child: (u32, u64),
 }
@@ -377,14 +389,11 @@ fn tool_env(cache: &str, tmp: &str) -> Vec<(String, String)> {
         ("BB_CACHE", String::from(cache)),
         ("BB_TMP", String::from(tmp)),
     ];
-    // rustup's toolchains stay where they are -- a job runs them, it installs none
-    if plat::env("RUSTUP_HOME").is_none()
-        && let Some(home) = home_dir()
-    {
-        let rustup = plat::fs::join(&home, ".rustup");
-        if plat::file_exists(&rustup) == 2 {
-            v.push(("RUSTUP_HOME", rustup));
-        }
+    // rustup's toolchains stay where they are -- a job runs them, it installs none; on a
+    // machine without any they lie in the cache, where a project's setup can bring them
+    if plat::env("RUSTUP_HOME").is_none() {
+        let own = home_dir().map(|home| plat::fs::join(&home, ".rustup")).filter(|d| plat::file_exists(d) == 2);
+        v.push(("RUSTUP_HOME", own.unwrap_or_else(|| c("rustup"))));
     }
     v.into_iter().map(|(k, v)| (String::from(k), v)).collect()
 }
@@ -423,7 +432,7 @@ pub fn reserve(total: u64) -> u64 {
     (total / 50).clamp(1 << 30, 20 << 30)
 }
 
-fn set_state(w: &Worker, r: &Running, em: &Emitter, state: &str, detail: String) {
+pub fn set_state(w: &Worker, r: &Running, em: &Emitter, state: &str, detail: String) {
     *r.state.lock() = String::from(state);
     w.sched.lock().dirty = true;
     w.wake.notify_all();
@@ -480,6 +489,7 @@ pub fn adopt(w: Arc<Worker>, r: Arc<Running>, mut info: RunInfo) {
         let h = Hosted { host: host::read_id(&jd, "host.pid").unwrap_or_default(), child: host::read_id(&jd, "child.pid").unwrap_or_default() };
         let log = LogBuf::resume(&jd, Emitter::new(&w, &spec.main, &spec.id), info.out_len, info.relayed);
         let wsd = config::ws_dir(&place.root, &spec.project_id, &spec.slot);
+        r.hosted.store(true, Relaxed);
         if watch(&w, &r, &jd, &place, &wsd, &mut done, &mut info, &h, log) == Flow::HandedOver {
             return Ok(Flow::HandedOver);
         }
@@ -609,6 +619,13 @@ fn place_name(place: &Place) -> String {
     if place.path.is_empty() { String::from("this worker's disk") } else { format!("this worker's drive {}", place.path) }
 }
 
+/// why nothing starts on the volume of a place right now: it is full but for what stays free
+/// (reserve).  Watched while a job runs; a short one would end before the first look.
+pub fn nearly_full(place: &Place, wsd: &str) -> Option<String> {
+    let (free, total) = plat::fs::free_space(wsd)?;
+    (free < reserve(total)).then(|| format!("the disk of {} is nearly full: {} are left, {} stay free whatever a job does", place_name(place), size_text(free), size_text(reserve(total))))
+}
+
 fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done: &mut Done) -> Result<Flow, String> {
     let spec = &r.spec;
     let wsd = config::ws_dir(&place.root, &spec.project_id, &spec.slot);
@@ -661,15 +678,6 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
     if plat::file_exists(&cwd) != 2 {
         return Err(format!("the project has no folder \"{}\" to run in", spec.cwd));
     }
-    let (word, args) = if spec.script.is_empty() { (spec.argv[0].clone(), spec.argv[1..].to_vec()) } else { bb_exec::script(jd, &spec.shell, &spec.script)? };
-    let program = bb_exec::resolve(&word, &cwd).ok_or_else(|| format!("{}: this worker has no such program (see its tools: bb workers)", word))?;
-    if !cfg!(windows) && program.starts_with(&tree_dir) {
-        // a script of the project that came from Windows has no executable bit
-        if let Some(m) = plat::fs::stat(&program)
-            && m.mode & 0o100 == 0 {
-                plat::fs::set_mode(&program, 0o755);
-            }
-    }
     let (worker_name, low_priority, may_leave, anywhere) = {
         let c = w.cfg.lock();
         // (a light job at the priority the jobs have: below them it would wait behind every
@@ -709,22 +717,42 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
     for (k, v) in tool_env(&cache, &job_tmp) {
         env.push((k, Some(v)));
     }
+    // held to the job's folders where this machine can do that and its owner did not let jobs
+    // write anywhere: the workspace (its temporary files in it), the tool cache, the job's folder
+    let writable = if anywhere || bb_exec::confine::kind().is_empty() { Vec::new() } else { alloc::vec![wsd.clone(), cache.clone(), String::from(jd)] };
+    // what the project needs here, before its first job
+    let at = setup::At { w, r, em, jd, place, wsd: &wsd, tree: &tree_dir, cache: &cache, env: &env, low_priority, writable: &writable };
+    let (tools, (out_len, relayed)) = match setup::ensure(&at, done)? {
+        setup::Ready::Yes(tools, said) => (tools, said),
+        setup::Ready::Over => return Ok(Flow::Ended),
+        setup::Ready::HandedOver => return Ok(Flow::HandedOver),
+    };
+    for (k, v) in setup::variables(&cache, tools) {
+        env.retain(|(x, _)| *x != k);
+        env.push((k, Some(v)));
+    }
     for e in &spec.env {
         env.retain(|(k, _)| !k.eq_ignore_ascii_case(&e.name));
         env.push((e.name.clone(), Some(e.value.clone())));
+    }
+    let (word, args) = if spec.script.is_empty() { (spec.argv[0].clone(), spec.argv[1..].to_vec()) } else { bb_exec::script(jd, &spec.shell, &spec.script)? };
+    let program = setup::resolve(&word, &cwd, &cache, tools).ok_or_else(|| format!("{}: this worker has no such program (see its tools: bb workers){}", word, setup::not_yet(spec, tools)))?;
+    if !cfg!(windows) && program.starts_with(&tree_dir) {
+        // a script of the project that came from Windows has no executable bit
+        if let Some(m) = plat::fs::stat(&program)
+            && m.mode & 0o100 == 0 {
+                plat::fs::set_mode(&program, 0o755);
+            }
     }
     set_state(w, r, em, proto::ST_RUNNING, spec.command_text());
     if spec.leave_running {
         return leave_running(w, spec, jd, may_leave, &worker_name, &program, &args, &cwd, &env, done).map(|_| Flow::Ended);
     }
 
-    // the command, in a host process of its own that outlives this worker (host.rs) -- held
-    // to the job's folders where this machine can do that and its owner did not let jobs
-    // write anywhere: the workspace (its temporary files in it), the tool cache, the job's folder
-    let writable = if anywhere || bb_exec::confine::kind().is_empty() { Vec::new() } else { alloc::vec![wsd.clone(), cache.clone(), String::from(jd)] };
+    // the command, in a host process of its own that outlives this worker (host.rs)
     // a light job runs LIGHT_SECS at most, whatever it asked for
     let limit = if spec.light { if spec.timeout == 0 { proto::LIGHT_SECS } else { spec.timeout.min(proto::LIGHT_SECS) } } else { spec.timeout };
-    let mut info = RunInfo { cpu: r.cpu, mask: r.mask, ram: r.ram, started: now(), deadline: if limit > 0 { now() + limit as i64 } else { 0 }, limit, light: spec.light, sync_files: done.sync_files, sync_bytes: done.sync_bytes, held: !writable.is_empty(), ..RunInfo::default() };
+    let mut info = RunInfo { cpu: r.cpu, mask: r.mask, ram: r.ram, started: now(), deadline: if limit > 0 { now() + limit as i64 } else { 0 }, limit, light: spec.light, sync_files: done.sync_files, sync_bytes: done.sync_bytes, out_len, relayed, held: !writable.is_empty(), ..RunInfo::default() };
     save_info(jd, &info);
     let host_spec = HostSpec {
         program,
@@ -735,14 +763,12 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
         low_priority,
         writable,
     };
-    // (the reserve is watched while the job runs; a short one would end before the first look)
-    if let Some((free, total)) = plat::fs::free_space(&wsd)
-        && free < reserve(total)
-    {
-        return Err(format!("the disk of {} is nearly full: {} are left, {} stay free whatever a job does", place_name(place), size_text(free), size_text(reserve(total))));
+    if let Some(why) = nearly_full(place, &wsd) {
+        return Err(why);
     }
     let h = start_host(w, r, jd, &host_spec)?;
-    let log = LogBuf::new(jd, Emitter::new(w, &spec.main, &spec.id));
+    let log = LogBuf::resume(jd, Emitter::new(w, &spec.main, &spec.id), out_len, relayed);
+    r.hosted.store(true, Relaxed);
     if watch(w, r, jd, place, &wsd, done, &mut info, &h, log) == Flow::HandedOver {
         return Ok(Flow::HandedOver);
     }
@@ -753,7 +779,7 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
 /// Start a job's host (host.rs) and wait for its word: the job runs, or why it does not --
 /// for as long as the host lives (holding a job to its folders can take a while the first
 /// time on Windows, where its folders get their label).
-fn start_host(w: &Worker, r: &Running, jd: &str, spec: &HostSpec) -> Result<Hosted, String> {
+pub fn start_host(w: &Worker, r: &Running, jd: &str, spec: &HostSpec) -> Result<Hosted, String> {
     for name in ["host.pid", "child.pid", "start.err", "stop", "exit", "stream.bin"] {
         plat::delete(&host::path(jd, name));
     }
@@ -804,11 +830,11 @@ fn start_host(w: &Worker, r: &Running, jd: &str, spec: &HostSpec) -> Result<Host
 
 /// Follow a job that runs in its host until it ends -- or until the worker starts again for
 /// an update and hands it over.  Its output goes to the main machine and out.log; cancel, the
-/// time limit, memory (the watchdog's word) and disk end it.
+/// time limit, memory (the watchdog's word) and disk end it.  (Running::hosted is the caller's
+/// to set: it says that the job may be handed over, and one that is still being set up may not.)
 #[allow(clippy::too_many_arguments)]
-fn watch(w: &Worker, r: &Running, jd: &str, place: &Place, wsd: &str, done: &mut Done, info: &mut RunInfo, h: &Hosted, mut log: LogBuf) -> Flow {
+pub fn watch(w: &Worker, r: &Running, jd: &str, place: &Place, wsd: &str, done: &mut Done, info: &mut RunInfo, h: &Hosted, mut log: LogBuf) -> Flow {
     let spec = &r.spec;
-    r.hosted.store(true, Relaxed);
     let mut stream = Reader::new(jd, info.offset);
     let mut tree = bb_exec::ProcTree::new(if bb_exec::sys::alive(h.child.0, h.child.1) { h.child.0 } else { 0 });
     // the disk: what the place holds besides this job's workspace and the tool cache, and what
@@ -1042,6 +1068,7 @@ fn collect(w: &Worker, relay: &Relay, tree_dir: &str, patterns: &[String]) -> Re
 ///   a job that waited its turn waits again -> the jobs to queue, the oldest first;
 ///   a job whose command runs on in its host (the worker before this one handed it over, or
 ///     ended without it) -- or ended there meanwhile -> the jobs to take over (adopt);
+///   a job whose project was being set up waits again, and that starts over (setup.rs);
 ///   a job that ran when the worker stopped and has no host any more (power cut) ends as an
 ///     error, which resend_pending tells its main machine;
 ///   folders of another pairing go.
@@ -1064,6 +1091,9 @@ pub fn recover(dir: &str, main_id: &str) -> (Vec<JobSpec>, Vec<(JobSpec, RunInfo
         };
         if has("done.json") {
             // ended: prune() takes it away when its week is over
+        } else if has("started") && setup::cut_off(&jd) {
+            plat::delete(&plat::fs::join(&jd, "started"));
+            queue.push(spec);
         } else if has("started") {
             let host = host::read_id(&jd, "host.pid");
             let running = j::load::<RunInfo>(&plat::fs::join(&jd, "running.json"));

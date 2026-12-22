@@ -367,3 +367,15 @@ click #22
 click #4100
 expect text:"wartet auf das erste freie von: laptop, tower" exists
 expect "Vorziehen" exists
+
+# one command on every system: the choice, how the last such run went, the output of one of them
+theme light
+scale 100
+click #23
+click "Auf allen Systemen"
+expect "Auf allen Systemen: tests" exists
+expect text:"nicht gelaufen" exists
+expect text:"Nicht überall geschafft. · vor 2 Stunden" exists
+shot target/shots/project-each.png
+click #217089
+expect text:"Ausgabe (das Ende)" exists

@@ -3,6 +3,7 @@
 //
 //   conf    what the main machine keeps (identity, paired workers, job records) and a
 //           project's settings (buildbalancer.ini)
+//   each    commands per system, a project's setup, one run on several machines
 //   fleet   the workers as they are right now, and which of them fits a job
 //   jobs    submit, follow, fetch, cancel
 //   rename  another name for a worker, and who is meant by a name
@@ -18,6 +19,7 @@
 extern crate alloc;
 
 pub mod conf;
+pub mod each;
 pub mod files;
 pub mod fleet;
 pub mod jobs;

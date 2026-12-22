@@ -26,7 +26,7 @@ use bb_core::util::tick_ms;
 
 use crate::conf::{Ctx, JobRec, Project};
 use crate::jobs::{self, Request};
-use crate::{fleet, guide, records};
+use crate::{each, fleet, guide, records};
 
 /// the newest protocol revision this server was written against; an older client's own
 /// revision is answered with that one
@@ -120,6 +120,7 @@ const P_WORKER: Prop = ("worker", "string", "A worker's name. Leave out to let t
 const P_NEEDS: Prop = ("needs", "string", "What the worker must have, e.g. \"os=linux cpu>=8 ram>=16G tool=cargo tag=gpu\".");
 const P_WAIT: Prop = ("wait_seconds", "integer", "Wait up to this long for the job to end before answering (0: answer at once with the job id). Keep it below your own tool timeout and ask again with bb_job.");
 const P_URGENT: Prop = ("urgent", "boolean", "Go before every waiting job that is not urgent (it stops none that runs). Only when a person waits for the result: the queue is shared with everybody else's jobs.");
+const P_EACH: Prop = ("each", "string", "Run it on several machines at once instead of one: \"os\" = one fitting machine of each operating system in the fleet, \"worker\" = every fitting machine. Answers with one job per machine, and under `absent` the systems and machines without one; the outputs go to bb-out/SYSTEM/ (or bb-out/MACHINE/) in the project's folder. Not together with `worker`.");
 const P_JOB: Prop = ("job", "string", "A job id, the start of one, or \"last\".");
 
 fn tools() -> Value {
@@ -133,6 +134,7 @@ fn tools() -> Value {
                 ("script", "string", "A script for the worker's shell instead of `command` (sh on Linux, cmd on Windows)."),
                 ("shell", "string", "The shell for `script`: sh, bash, cmd, powershell or pwsh."),
                 P_WORKER,
+                P_EACH,
                 P_NEEDS,
                 ("cpu", "integer", "Processors the job holds on the worker (default: all it lends, so jobs there run one at a time)."),
                 ("ram", "string", "Memory the job holds, like \"8G\"."),
@@ -150,7 +152,7 @@ fn tools() -> Value {
             ],
             &[],
         ),
-        tool("bb_task", "Run a task defined in the project's buildbalancer.ini ([task.NAME]).", &[("task", "string", "The task's name."), P_WORKER, P_URGENT, P_DIR, P_WAIT], &["task"]),
+        tool("bb_task", "Run a task defined in the project's buildbalancer.ini ([task.NAME]).", &[("task", "string", "The task's name."), P_WORKER, P_EACH, P_URGENT, P_DIR, P_WAIT], &["task"]),
         tool("bb_tasks", "List the tasks the project's buildbalancer.ini defines.", &[P_DIR], &[]),
         tool("bb_job", "The state of a job: state, exit_code, error, duration, outputs, the end of its log. With wait_seconds it waits for the job to end. Outputs of a finished job are fetched into the project folder.", &[P_JOB, P_WAIT, ("log_tail_lines", "integer", "Lines of output to include (default 40).")], &["job"]),
         tool("bb_logs", "A job's output from a byte position on (the whole log may be large: read it in pieces, or only its tail).", &[P_JOB, ("from_byte", "integer", "Start here (default 0); use next_byte of the last answer to continue."), ("max_bytes", "integer", "At most this much (default 20000)."), ("tail_lines", "integer", "Instead of a position: the last N lines.")], &["job"]),
@@ -223,6 +225,32 @@ fn settle(ctx: &Ctx, rec: &mut JobRec, secs: u64, tail: usize) -> Result<Value, 
     Ok(doc)
 }
 
+/// whether a call is to run on several machines (each.rs; "": on one)
+fn each_of(a: &Value, task: &'static str) -> Result<&'static str, String> {
+    let (named, asked) = (!a_str(a, "worker").is_empty(), each::mode(a_str(a, "each"))?);
+    match (named, asked) {
+        (true, "") => Ok(""),
+        (true, _) => Err(String::from("`each` picks the machines itself: either it or `worker`")),
+        (false, "") => Ok(task),
+        (false, m) => Ok(m),
+    }
+}
+
+/// run on several machines and wait for all of them, up to `secs` together
+fn run_each(ctx: &Ctx, project: Option<&Project>, req: &Request, each: &str, secs: u64) -> Result<Value, String> {
+    let mut views = fleet::fleet(ctx)?;
+    let mut notes = Vec::new();
+    let mut recs = each::send(ctx, project, req, each, None, false, &mut views, &mut |m| notes.push(String::from(m)))?;
+    let absent = each::absent(&recs);
+    let end = tick_ms() + secs.min(3600) * 1000;
+    let mut docs = Vec::new();
+    for r in recs.iter_mut() {
+        docs.push(settle(ctx, r, end.saturating_sub(tick_ms()).div_ceil(1000), 40)?);
+    }
+    let (over, ok) = each::verdict(&recs, &absent);
+    Ok(j::obj([("ok", Value::Bool(ok)), ("finished", Value::Bool(over)), ("jobs", Value::Array(docs)), ("absent", each::absent_json(&absent)), ("notes", j::strs(&notes))]))
+}
+
 fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
     let ctx = Ctx::load(dir)?;
     match name {
@@ -262,7 +290,12 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 light: a.get("light").and_then(Value::as_bool).unwrap_or(false),
                 leave_running: a.get("leave_running").and_then(Value::as_bool).unwrap_or(false),
                 urgent: a.get("urgent").and_then(Value::as_bool).unwrap_or(false),
+                ..Request::default()
             };
+            let each = each_of(a, "")?;
+            if !each.is_empty() {
+                return run_each(&ctx, project.as_ref(), &req, each, a_u64(a, "wait_seconds"));
+            }
             let mut views = fleet::fleet(&ctx)?;
             let mut notes = Vec::new();
             let mut rec = jobs::submit(&ctx, project.as_ref(), &req, &mut views, &mut |m| notes.push(String::from(m)))?;
@@ -282,6 +315,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 argv: t.argv.clone(),
                 script: t.script.clone(),
                 shell: if t.script.is_empty() { String::new() } else if t.shell.is_empty() { String::from("default") } else { t.shell.clone() },
+                systems: t.systems.clone(),
                 cwd: t.cwd.clone(),
                 env: t.env.clone(),
                 outputs: t.outputs.clone(),
@@ -291,13 +325,17 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
                 sync: true,
                 ..Request::default()
             };
+            let each = each_of(a, t.each)?;
+            if !each.is_empty() {
+                return run_each(&ctx, Some(&project), &req, each, a_u64(a, "wait_seconds"));
+            }
             let mut views = fleet::fleet(&ctx)?;
             let mut rec = jobs::submit(&ctx, Some(&project), &req, &mut views, &mut |_| {})?;
             settle(&ctx, &mut rec, a_u64(a, "wait_seconds"), 40)
         }
         "bb_tasks" => {
             let project = project(a).ok_or_else(no_project)?;
-            let list: Vec<Value> = project.tasks.iter().map(|t| j::obj([("name", j::s(&t.name)), ("command", j::s(&if t.script.is_empty() { t.argv.join(" ") } else { format!("sh: {}", t.script) })), ("needs", j::s(&t.needs)), ("outputs", j::strs(&t.outputs))])).collect();
+            let list: Vec<Value> = project.tasks.iter().map(|t| j::obj([("name", j::s(&t.name)), ("command", j::s(&if t.script.is_empty() { t.argv.join(" ") } else { format!("sh: {}", t.script) })), ("command_per_system", Value::Object(t.systems.iter().map(|c| (c.os.clone(), j::s(&if c.script.is_empty() { c.argv.join(" ") } else { format!("sh: {}", c.script) }))).collect())), ("each", j::s(t.each)), ("needs", j::s(&t.needs)), ("outputs", j::strs(&t.outputs))])).collect();
             Ok(j::obj([("project", j::s(&project.name)), ("dir", j::s(&project.dir)), ("tasks", Value::Array(list))]))
         }
         "bb_job" => {

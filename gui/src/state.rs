@@ -298,9 +298,10 @@ pub struct Gui {
     pub fd_open: Shared<i32>,
     pub f_cmd: String,
     pub f_out: String,
-    /// 0 = the least busy worker that fits, 1.. = fleet[i - 1]
+    /// 0 = the least busy worker that fits, 1 = one of every system, 2.. = fleet[i - 2]
     pub run_on: i32,
     pub run_task: Outcome<JobRec>,
+    pub each: crate::each::Runs,
 }
 
 impl Gui {
@@ -399,6 +400,7 @@ impl Gui {
             f_out: String::new(),
             run_on: 0,
             run_task: None,
+            each: Default::default(),
         }
     }
 
@@ -1109,6 +1111,12 @@ impl Gui {
         self.refresh_jobs(ui);
     }
 
+    /// read the records of the jobs now, whatever look at them is on its way
+    pub fn look_at_jobs(&mut self, ui: &mut Ui) {
+        self.jobs_task = None;
+        self.refresh_jobs(ui);
+    }
+
     pub fn open_project(&mut self, dir: String) {
         self.project_error.clear();
         self.project = if plat::file_exists(&plat::fs::join(&dir, bb_main::conf::PROJECT_FILE)) == 1 {
@@ -1141,7 +1149,7 @@ impl Gui {
             return;
         }
         let Some(project) = self.project.clone() else { return };
-        let worker = if self.run_on > 0 { self.fleet.get(self.run_on as usize - 1).map(|v| v.paired.name.clone()).unwrap_or_default() } else { String::new() };
+        let worker = if self.run_on >= crate::each::FIRST_MACHINE { self.fleet.get((self.run_on - crate::each::FIRST_MACHINE) as usize).map(|v| v.paired.name.clone()).unwrap_or_default() } else { String::new() };
         // (urgent: whoever clicks here waits for it, and agents fill the queue with their jobs)
         let req = match &task {
             Some(name) => {
@@ -1155,6 +1163,7 @@ impl Gui {
                     argv: t.argv.clone(),
                     script: t.script.clone(),
                     shell: if t.script.is_empty() { String::new() } else if t.shell.is_empty() { String::from("default") } else { t.shell.clone() },
+                    systems: t.systems.clone(),
                     cwd: t.cwd.clone(),
                     env: t.env.clone(),
                     outputs: t.outputs.clone(),
@@ -1174,6 +1183,11 @@ impl Gui {
                 Request { worker, argv, outputs: bb_main::conf::split_list(&self.f_out), sync: true, urgent: true, ..Request::default() }
             }
         };
+        let mode = crate::each::mode(self.run_on, task.and_then(|n| project.task(&n).ok()).map_or("", |t| t.each));
+        if !mode.is_empty() {
+            crate::each::start(self, ui, project, req, mode);
+            return;
+        }
         let dir = self.main_dir.clone();
         self.run_task = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
@@ -1280,7 +1294,7 @@ impl Gui {
             Page::Jobs if self.ticks % 2 == 1 => self.refresh_jobs(ui),
             _ => {}
         }
-        if self.ticks % 6 == 0 {
+        if self.ticks % 6 == 0 || self.page == Page::Project && self.ticks % 2 == 1 && crate::each::open(self) {
             self.refresh_jobs(ui);
         }
         ui.invalidate();
@@ -1488,6 +1502,7 @@ impl Gui {
                 }
             }
         }
+        crate::each::poll(self, ui);
         if let Some(r) = done(&mut self.run_task) {
             match r {
                 Ok(rec) => {

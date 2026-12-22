@@ -401,6 +401,11 @@ impl WorkerStatus {
         self.since(0, 1, 16)
     }
 
+    /// whether it sets a project up before its first job (JobSpec::setup): a worker from 0.1.16 on
+    pub fn knows_setup(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
     /// 0.1.8 on.  What it can do, not whether it has measured yet (has_load).
     pub fn knows_load(&self) -> bool {
@@ -833,6 +838,9 @@ record! {
         /// the worker neither holds, watches nor ends the program.  Only where the worker's
         /// owner allows it (WorkerStatus::leave_running).  Always light.
         pub leave_running: bool,
+        /// What the project needs on the worker's system, set up there before its first job
+        /// (the worker's setup.rs).  A worker before 0.1.16 does not know it and runs the job.
+        pub setup: Setup,
         /// files to send back: glob patterns inside the workspace
         pub outputs: Vec<String>,
         pub created: i64,
@@ -861,6 +869,23 @@ pub const SHARED_DAYS: i64 = 7;
 /// the project id of commands that run outside a project: they share a folder, but none of them
 /// counts on what another one left there
 pub const ADHOC: &str = "p-adhoc";
+record! {
+    /// A project's [setup] for one system: a script that brings what its jobs need there --
+    /// into the worker's folders, as everything a job writes.
+    pub struct Setup {
+        /// as JobSpec::shell and JobSpec::script ("" as the script: there is nothing to set up)
+        pub shell: String,
+        pub script: String,
+        /// a quick script in the same shell that ends with 0 when all of it is there already
+        pub check: String,
+        /// seconds until the script is stopped (0: SETUP_SECS)
+        pub timeout: u64,
+    }
+}
+
+/// how long a project's setup may take when it names no limit, and its check at most (seconds)
+pub const SETUP_SECS: u64 = 1800;
+pub const SETUP_CHECK_SECS: u64 = 60;
 
 /// light jobs that run at once on a worker, beside the others
 pub const LIGHT_AT_ONCE: usize = 2;
@@ -957,6 +982,7 @@ pub const ORDER_SHELL: &str = "shell";
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet
 pub const ST_QUEUED: &str = "queued"; // the worker has it and waits for room
 pub const ST_SYNCING: &str = "syncing"; // the worker fetches the project's files
+pub const ST_SETUP: &str = "setup"; // the worker sets the project up, before its first job there
 pub const ST_RUNNING: &str = "running";
 pub const ST_COLLECTING: &str = "collecting"; // the worker uploads the outputs
 /// the ends

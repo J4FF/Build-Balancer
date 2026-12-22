@@ -102,7 +102,7 @@ pub fn choose(ctx: &Ctx, project: Option<&Project>, req: &Request, light: bool, 
         return holder(ctx, p, req, slot, needs, views, say).map(Choice::One);
     }
     // (without a command: `bb sync`)
-    if light || req.argv.is_empty() && req.script.is_empty() {
+    if light || req.argv.is_empty() && req.script.is_empty() && req.systems.is_empty() {
         return Ok(Choice::One(String::new()));
     }
     let fit: Vec<(&WorkerView, &WorkerStatus)> = views.iter().filter(|v| fleet::why_not(v, needs, req.cpu, req.ram).is_none()).filter_map(|v| Some((v, v.status.as_ref()?))).collect();
@@ -192,13 +192,16 @@ fn bind(ctx: &Ctx, rec: &mut JobRec, can: &[&WorkerView]) -> Result<(), String> 
 /// a job's record: this worker has it
 pub fn has(ctx: &Ctx, rec: &mut JobRec, by: &str) {
     rec.worker_id = String::from(by);
-    rec.worker = ctx.workers.iter().find(|w| w.id == by).map_or_else(|| String::from("a worker that is no longer paired"), |w| w.name.clone());
+    let w = ctx.workers.iter().find(|w| w.id == by);
+    rec.worker = w.map_or_else(|| String::from("a worker that is no longer paired"), |w| w.name.clone());
+    rec.system = w.map(|w| w.os.clone()).unwrap_or_default();
     rec.detail = String::new();
 }
 
 /// The job into the inbox of each worker, the best one first.  It counts as sent when one of
-/// them got it: that one can run it -> the workers it may not have reached.
-pub fn send(ctx: &Ctx, spec: &JobSpec, offers: &[Offer], views: &mut [WorkerView]) -> Result<Vec<String>, String> {
+/// them got it: that one can run it -> the workers it may not have reached.  `suit` makes a
+/// copy the one for a worker: what runs may depend on its system (each::suit).
+pub fn send(ctx: &Ctx, spec: &JobSpec, offers: &[Offer], suit: &dyn Fn(&mut JobSpec, &WorkerView) -> Result<(), String>, views: &mut [WorkerView]) -> Result<Vec<String>, String> {
     let mut error = String::from("no worker's key can be read; pair them again");
     let mut unsure = Vec::new();
     for o in offers {
@@ -206,7 +209,12 @@ pub fn send(ctx: &Ctx, spec: &JobSpec, offers: &[Offer], views: &mut [WorkerView
             unsure.push(o.worker.id.clone());
             continue;
         };
-        let copy = JobSpec { head: o.head, head_cold: o.head_cold, ..spec.clone() };
+        let mut copy = JobSpec { head: o.head, head_cold: o.head_cold, ..spec.clone() };
+        if let Some(Err(e)) = views.iter().find(|v| v.paired.id == o.worker.id).map(|v| suit(&mut copy, v)) {
+            error = e;
+            unsure.push(o.worker.id.clone());
+            continue;
+        }
         let inbox = proto::inbox(&o.worker.id);
         let sealed = crypt::seal(&key, &crypt::aad(&ctx.main.id, &inbox), j::text(&proto::order(proto::ORDER_SHARED, j::obj([("job", copy.to_json())]))).as_bytes());
         // (twice: the relay may have closed the kept connection, and a copy that arrives
