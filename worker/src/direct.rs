@@ -51,7 +51,7 @@ use netio::http::{Request, Response};
 use netio::server::Wrap;
 use netio::tls::{self, Identity, TlsError, Trust};
 use netio::{Server, ServerConfig, Stream};
-use plat::net::{IpAddr, SocketAddr, TcpStream};
+use plat::net::{IpAddr, NetError, NetErrorKind, NetResult, SocketAddr, TcpStream};
 use plat::sync::{Condvar, Mutex};
 
 use crate::config::{self, Config};
@@ -60,8 +60,10 @@ use crate::store::Store;
 
 /// connections served at once at one address
 const THREADS: usize = 12;
-/// how long a stranger may take over the handshake
-const LOGIN_MS: u32 = 5000;
+/// how long a stranger may take over the handshake, all of it -- and how many of them one
+/// address may have open at a time: the other threads are there for the main machine
+const LOGIN_MS: u64 = 5000;
+const LOGINS_MAX: usize = THREADS - 4;
 /// so many wrong logins from one address, and it is not listened to for BAD_MS
 const BAD_MAX: u32 = 5;
 const BAD_MS: u64 = 600_000;
@@ -73,8 +75,10 @@ const READ_MAX: usize = 4 << 20;
 const WAIT_MAX: u32 = 4;
 /// a channel is read here as long as its reader came back within this time (ms)
 const READER_MS: u64 = 4000;
-/// what waits for a reader at most (bytes): then the writer waits
+/// what waits for a reader at most (bytes): then the writer waits, up to FULL_MS -- a reader that
+/// takes nothing for so long gets all of it from the relay
 const CHANNEL_MAX: usize = 4 << 20;
+const FULL_MS: u64 = 10_000;
 const CHANNELS_MAX: usize = 64;
 /// outputs nobody fetched for so long go to the relay, once the main machine has been quiet for
 /// as long (ms)
@@ -194,10 +198,11 @@ impl Direct {
     fn append(&self, name: &str, body: &[u8]) -> Option<RelayResult<u64>> {
         let c = self.channels.lock().get(name)?.clone();
         let mut st = c.st.lock();
-        while st.read_here() && st.bytes >= CHANNEL_MAX {
+        let end = tick_ms() + FULL_MS;
+        while st.read_here() && st.bytes >= CHANNEL_MAX && tick_ms() < end && !self.closing.load(Relaxed) {
             st = c.wake.wait_timeout(st, Some(200)).0;
         }
-        if !st.read_here() {
+        if !st.read_here() || st.bytes >= CHANNEL_MAX {
             return self.to_far(name, &mut st).err().map(Err);
         }
         st.last += 1;
@@ -456,19 +461,80 @@ fn take_order(w: &Arc<Worker>, inbox: &str, sealed: &[u8]) -> Response {
     Response::json(200, &j::obj([("seq", j::n(near::SEQ))]))
 }
 
+/// A connection that has until `end` (tick_ms) for its login, however it spreads its bytes (0: it
+/// is in, and the server sets its times)
+struct Stranger {
+    tcp: TcpStream,
+    end: Arc<AtomicU64>,
+}
+
+impl Stream for Stranger {
+    fn read(&self, buf: &mut [u8]) -> NetResult<usize> {
+        let end = self.end.load(Relaxed);
+        if end != 0 {
+            let left = end.saturating_sub(tick_ms());
+            if left == 0 {
+                return Err(NetError::new(NetErrorKind::TimedOut, 0));
+            }
+            self.tcp.set_read_timeout(Some(left as u32));
+        }
+        self.tcp.read(buf)
+    }
+    fn write_all(&self, buf: &[u8]) -> NetResult<()> {
+        self.tcp.write_all(buf)
+    }
+    fn set_timeouts(&self, read_ms: Option<u32>, write_ms: Option<u32>) {
+        self.tcp.set_timeouts(read_ms, write_ms);
+    }
+    fn shutdown(&self) {
+        self.tcp.shutdown();
+    }
+    fn wait_readable(&self, ms: u32) -> bool {
+        Stream::wait_readable(&self.tcp, ms)
+    }
+}
+
+/// one of the handshakes that go on at a listener, by the address it comes from
+struct Going<'a>(&'a Mutex<Vec<IpAddr>>, IpAddr);
+
+impl<'a> Going<'a> {
+    fn take(all: &'a Mutex<Vec<IpAddr>>, ip: IpAddr) -> Option<Going<'a>> {
+        let mut g = all.lock();
+        (g.iter().filter(|a| **a == ip).count() < LOGINS_MAX).then(|| {
+            g.push(ip);
+            Going(all, ip)
+        })
+    }
+}
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        if let Some(i) = g.iter().position(|a| *a == self.1) {
+            g.swap_remove(i);
+        }
+    }
+}
+
 /// The handshake: from a private address, and with the main machine's key.
 fn login(d: &Arc<Direct>, id: &Identity, main: [u8; 32]) -> Wrap {
     let cfg = tls::ServerConfig { identity: id.clone(), client_auth: Some(Trust::Any), client_auth_optional: false };
-    let d = d.clone();
+    let (d, going) = (d.clone(), Mutex::new(Vec::new()));
     Arc::new(move |tcp: TcpStream| {
         let ip = tcp.peer_addr().ok()?.ip;
-        if !near::usable(&ip) || d.shut_out(&ip) {
+        if d.closing.load(Relaxed) || !near::usable(&ip) || d.shut_out(&ip) {
             return None;
         }
-        tcp.set_read_timeout(Some(LOGIN_MS));
-        match tls::accept(Box::new(tcp), cfg.clone()) {
+        let _going = Going::take(&going, ip)?;
+        let end = Arc::new(AtomicU64::new(tick_ms() + LOGIN_MS));
+        match tls::accept(Box::new(Stranger { tcp, end: end.clone() }), cfg.clone()) {
             // (that the other side holds the key of its certificate is what the handshake proved)
-            Ok(s) if s.peer_certs().first().is_some_and(|c| crypto::ct_eq(&c.public_key, &main)) => Some((Box::new(s) as Box<dyn Stream>, None)),
+            Ok(s) if s.peer_certs().first().is_some_and(|c| crypto::ct_eq(&c.public_key, &main)) => {
+                end.store(0, Relaxed);
+                // (what somebody else at its address did wrong before is not held against it)
+                d.bad.lock().retain(|b| b.0 != ip);
+                Some((Box::new(s) as Box<dyn Stream>, None))
+            }
             Ok(s) => {
                 s.shutdown();
                 d.wrong(ip);

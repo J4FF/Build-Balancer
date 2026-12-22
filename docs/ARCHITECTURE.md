@@ -632,7 +632,8 @@ Tailscale and its like live), looked at again every 15 seconds, on the port that
 first free one from 7701 to 7709. `WorkerStatus` tells `lan`, `direct_port` and `direct_fp` (the
 certificate's SHA-256). A client has to show the key `HKDF(pair key, "build-balancer/direct/v1")`
 in the TLS 1.3 handshake; a wrong one is counted for its address, and after five the address is
-shut out for ten minutes. Twelve connections for each address, 5 seconds for a handshake, 17 MiB
+shut out for ten minutes; the right one clears the count. Twelve connections for each address,
+eight of them in their handshake for one client address, 5 seconds for all of a handshake, 17 MiB
 for a request. It answers `/v1/info`, `/v1/blobs/has|put|get`, `POST /v1/ch/<its inbox>` and
 `GET`/`DELETE` of its channels, in the relay's words, and nothing else.
 
@@ -663,7 +664,8 @@ folder). A main machine that finds the way gone asks for it at once ("push") and
 from the relay as they come.
 
 **A channel** goes directly while its reader comes back within four seconds. Else the worker
-sends what was not fetched to the relay, in its order, and everything after it. The reader goes
+sends what was not fetched to the relay, in its order, and everything after it; so it does when
+4 MiB wait and nothing of it is taken for ten seconds. The reader goes
 on there; messages it had already are known by their nonce. An order that came directly and
 through the relay is done once, by its nonce, too.
 
