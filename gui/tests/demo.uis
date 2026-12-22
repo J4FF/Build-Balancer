@@ -273,6 +273,7 @@ expect "Auch alle fehlgeschlagenen" exists
 click #213008
 expect "Auch alle fehlgeschlagenen" missing
 click #213008
+wait 500
 shot target/shots/notify.png
 expect #213028 disabled
 expect #213036 missing

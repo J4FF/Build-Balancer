@@ -3,9 +3,10 @@
 
     python tools/hook.py PORT FILE
 
-Each POST becomes one line of JSON in FILE: its path, title, content type and body.  A path that
-ends in /broken is answered 500, one that ends in /gone 404.
+Each POST becomes one line of JSON in FILE: its path, title (decoded, as ntfy does: RFC 2047),
+content type and body.  A path that ends in /broken is answered 500, one that ends in /gone 404.
 """
+import email.header
 import http.server
 import json
 import socketserver
@@ -15,8 +16,11 @@ import sys
 class Hook(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8", "replace")
+        title = self.headers.get("Title")
+        if title:
+            title = str(email.header.make_header(email.header.decode_header(title)))
         with open(sys.argv[2], "a", encoding="utf-8") as f:
-            f.write(json.dumps({"path": self.path, "title": self.headers.get("Title"), "type": self.headers.get("Content-Type"), "body": body}) + "\n")
+            f.write(json.dumps({"path": self.path, "title": title, "type": self.headers.get("Content-Type"), "body": body}) + "\n")
         self.send_response(500 if self.path.endswith("/broken") else 404 if self.path.endswith("/gone") else 200)
         self.send_header("Content-Length", "0")
         self.end_headers()
