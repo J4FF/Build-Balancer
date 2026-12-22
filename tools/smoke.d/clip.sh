@@ -112,8 +112,10 @@ wait real 2500
 expect text:"Zuletzt: 6 Zeichen geholt" exists
 clip expect text
 clip clear
+expect #221184 missing
 click #221186
-expect text:"Nicht eingefügt: In der Zwischenablage hier ist kein Text." exists
+# (the bar that says there is no text to paste)
+expect #221184 exists
 UIS
         before=$(grep -c "pasted a text of" "$log")
         "$bin/BuildBalancer$ext" --config "$BB_CONFIG" --data "$work/clip-app" --script "$work/clip.uis" >"$work/clip-app.out" 2>&1

@@ -192,8 +192,11 @@ clip text "Knopf"
 click #221186
 expect text:"Zuletzt: 5 Zeichen eingefügt" exists
 clip clear
+expect #221184 missing
 click #221186
-expect text:"Nicht eingefügt: In der Zwischenablage hier ist kein Text." exists
+expect #221184 exists
+click #221185
+expect #221184 missing
 expect_nowarn
 # files dropped on the picture go to that machine
 drop 400 400 C:/x/on-the-screen.txt
