@@ -235,6 +235,20 @@ fn header_text(s: &str) -> String {
     words.join(" ")
 }
 
+/// A text that shows in Discord as it is: a name there that looks like a link, or like bold
+/// letters, is none.
+fn as_it_is(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if "\\*_~`|<>[]()#@".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    // (an address becomes a link by itself)
+    out.replace("://", ":\\//")
+}
+
 /// Send one message: one try, at most some seconds.
 pub fn send(t: &Target, title: &str, text: &str) -> Result<(), Unsent> {
     let mut c = Client::new().with_connector(netio::trust::system_connector(Vec::new()));
@@ -243,7 +257,8 @@ pub fn send(t: &Target, title: &str, text: &str) -> Result<(), Unsent> {
     c.max_body = 64 << 10;
     c.user_agent = String::from("BuildBalancer");
     let title = one_line(title, 120);
-    let mut text: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).take(1000).collect();
+    // (Discord takes 2000 characters, and each of these may need a second one)
+    let text: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).take(800).collect();
     let mut h = Headers::new();
     let body = match t.kind {
         Kind::Ntfy => {
@@ -253,8 +268,8 @@ pub fn send(t: &Target, title: &str, text: &str) -> Result<(), Unsent> {
         }
         Kind::Discord => {
             h.set("Content-Type", "application/json");
+            let text = as_it_is(&format!("{}\n{}", title, text));
             // (a project's name with an @ in it calls nobody)
-            text.insert_str(0, &format!("{}\n", title));
             j::text(&j::obj([("content", j::s(&text)), ("allowed_mentions", j::obj([("parse", Value::Array(Vec::new()))]))]))
         }
     };

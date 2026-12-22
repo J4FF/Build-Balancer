@@ -15,6 +15,9 @@ check "... and what bb says does not repeat it" 0 "$(grep -c "smoke-secret-topic
 check "bb notify --test without an address says so" 1 "$(grep -c "there is no address yet" "$work/n.out")"
 "$bb" notify --url "$n_url" >"$work/n.out" 2>&1
 check "bb notify --url" 0 $?
+"$bb" notify --off >/dev/null 2>&1
+echo "$n_url" | "$bb" notify --url - >>"$work/n.out" 2>&1
+check "... from standard input, too" 0 $?
 "$bb" notify --json >>"$work/n.out" 2>&1
 "$bb" notify >>"$work/n.out" 2>&1
 check "... which nothing prints" 0 "$(grep -c "smoke-secret-topic" "$work/n.out")"

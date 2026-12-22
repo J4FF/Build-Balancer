@@ -128,7 +128,7 @@ pub fn pair_poll(ctx: &mut Ctx, p: &Pairing, wait: u32) -> Result<Option<PairedW
     if hello.protocol != bb_core::PROTOCOL {
         return Err(refuse(&format!("the worker speaks protocol {}, this program {}: update the older one", hello.protocol, bb_core::PROTOCOL)));
     }
-    if crypt::key32(&hello.public).is_none() || hello.name.trim().is_empty() {
+    if crypt::key32(&hello.public).is_none() {
         return Err(refuse("the worker's hello is incomplete"));
     }
     if hello.relay_fp != ctx.main.relay_fp {
@@ -137,7 +137,7 @@ pub fn pair_poll(ctx: &mut Ctx, p: &Pairing, wait: u32) -> Result<Option<PairedW
     // Onto this machine's list first: a worker that was welcomed but is on no list could be
     // neither used nor removed.  The list is the file's as it is now -- another pairing may
     // have ended meanwhile.
-    let wanted: String = hello.name.trim().chars().take(60).collect();
+    let wanted = bb_core::names::mended(&hello.name);
     let mut worker = PairedWorker { id: bb_core::util::new_id("w"), name: String::new(), public: hello.public.clone(), os: hello.os.clone(), arch: hello.arch.clone(), host: hello.host.clone(), added: now(), ..PairedWorker::default() };
     ctx.update_workers(&mut |list| {
         // two workers of one name would be told apart by nobody

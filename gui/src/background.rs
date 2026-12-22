@@ -287,7 +287,10 @@ impl Background {
         self.show(&w, t);
         if let Some(o) = &self.watch {
             for m in o.take() {
-                let id = plat::tray::notify(&Note { title: m.title, body: m.text, icon: self.icon.clone() });
+                // (Linux desktops read the text, not the title, as a little HTML: a machine's name
+                // in it becomes no link)
+                let body = if cfg!(target_os = "linux") { m.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") } else { m.text };
+                let id = plat::tray::notify(&Note { title: m.title, body, icon: self.icon.clone() });
                 if id != 0 {
                     self.notes.push((id, m.open));
                 }

@@ -863,6 +863,7 @@ webhook in the settings, or with
 
 ```sh
 bb notify --url https://ntfy.sh/a-topic-nobody-guesses
+bb notify --url -         # asks for it: so it is not in the shell's history
 bb notify --test          # send a message now
 bb notify --off           # forget the address
 bb notify                 # what is told, and where
