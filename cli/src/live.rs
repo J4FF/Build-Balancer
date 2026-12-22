@@ -6,6 +6,8 @@
 //                             another thread: live.next waits)
 //   live.next(wait, look)     the newest frame that came since, and what look(frame, width,
 //                             height, B, G, R, 255 pixels) makes of its picture
+//   live.clips()              what became of the texts pasted and copied (ClipReply), which
+//                             next() does not wait beyond
 //   live.stop()               end the view at the worker, remove its channel
 //
 // The worker sends a frame whenever its screen changed (proto::ORDER_LIVE, LiveFrame).  In a
@@ -32,7 +34,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64};
 use bb_core::client::Relay;
 use bb_core::crypt::{self, DataKey};
 use bb_core::j::{self, Json, Value};
-use bb_core::proto::{self, Input, LiveFrame, LIVE_TILE};
+use bb_core::proto::{self, ClipReply, Input, LiveFrame, LIVE_TILE};
 use bb_core::util::tick_ms;
 use bb_exec::{paint, screen};
 use plat::sync::{Condvar, Mutex, MutexGuard};
@@ -96,6 +98,18 @@ impl LiveOrders {
     /// use the worker's mouse and keyboard (none: only say which frame is here); before the
     /// first frame came they are used by no one
     pub fn send(&self, events: &[Input]) -> Result<(), String> {
+        // (a text to be pasted may fill most of a message: each ends its order)
+        let mut parts = events.split_inclusive(|e| e.kind == "paste").peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                return self.send_part(part);
+            }
+            self.send_part(part)?;
+        }
+        self.send_part(&[])
+    }
+
+    fn send_part(&self, events: &[Input]) -> Result<(), String> {
         let mut fields = j::obj([
             ("session", j::s(&self.session)),
             ("seen", j::n(self.seen.load(Relaxed))),
@@ -148,6 +162,8 @@ fn show(shared: &Shared, f: LiveFrame, picture: MutexGuard<paint::Canvas>) {
 struct State {
     /// the newest frame, until next() takes it
     frame: Option<LiveFrame>,
+    /// what became of texts pasted and copied, until clips() takes them
+    clips: Vec<ClipReply>,
     /// why the view cannot go on
     error: Option<String>,
     /// a frame came that was not answered yet
@@ -163,6 +179,8 @@ pub struct Live {
     orders: LiveOrders,
     /// whether the worker lets the mouse and keyboard be used (its status when the view opened)
     pub control: bool,
+    /// whether it knows how to paste and copy text (Input "paste", "copy")
+    pub clip: bool,
     shared: Arc<Shared>,
 }
 
@@ -222,6 +240,7 @@ impl Live {
             aad: crypt::aad(&worker.id, &channel),
             channel: channel.clone(),
             after: 0,
+            clips_upto: 0,
             orders: orders.clone(),
             shared: shared.clone(),
             tiles: Vec::new(),
@@ -232,7 +251,7 @@ impl Live {
             asked: false,
         };
         // (made before its threads: dropped, it ends them)
-        let live = Live { worker: worker.clone(), relay: ctx.relay.fork(), channel, orders: orders.clone(), control: s.control, shared: shared.clone() };
+        let live = Live { worker: worker.clone(), relay: ctx.relay.fork(), channel, orders: orders.clone(), control: s.control, clip: s.knows_clip(), shared: shared.clone() };
         let no_thread = || String::from("the system gives no thread for the live view");
         plat::thread_spawn(0, Box::new(move || reader.run())).ok_or_else(no_thread)?;
         plat::thread_spawn(0, Box::new(move || answer(&orders, &shared))).ok_or_else(no_thread)?;
@@ -246,7 +265,8 @@ impl Live {
 
     /// Wait up to `wait` seconds for a frame that came since the last one was taken -> the
     /// newest, and what `look` makes of it and its picture: width, height, B, G, R, 255 for each
-    /// pixel (of a frame with an error: the picture before).  None when none came.
+    /// pixel (of a frame with an error: the picture before).  None when none came, or when
+    /// clips() has something first.
     pub fn next<T>(&mut self, wait: u32, look: impl FnOnce(&LiveFrame, u32, u32, &[u8]) -> T) -> Result<Option<(LiveFrame, T)>, String> {
         let end = tick_ms() + wait as u64 * 1000;
         let mut st = self.shared.st.lock();
@@ -255,7 +275,7 @@ impl Live {
                 return Err(e.clone());
             }
             let left = end.saturating_sub(tick_ms());
-            if left == 0 {
+            if left == 0 || !st.clips.is_empty() {
                 return Ok(None);
             }
             st = self.shared.wake.wait_timeout(st, Some(left as u32)).0;
@@ -266,6 +286,11 @@ impl Live {
         let Some(f) = self.shared.st.lock().frame.take() else { return Ok(None) };
         let made = look(&f, p.width, p.height, &p.px);
         Ok(Some((f, made)))
+    }
+
+    /// What became of the texts pasted and copied since this was asked last.
+    pub fn clips(&self) -> Vec<ClipReply> {
+        core::mem::take(&mut self.shared.st.lock().clips)
     }
 
     /// End the view: the worker stops looking at its screen, the channel goes.
@@ -309,6 +334,8 @@ struct Reader {
     aad: Vec<u8>,
     channel: String,
     after: u64,
+    /// the last ClipReply taken (messages may be read again: read())
+    clips_upto: u64,
     orders: LiveOrders,
     shared: Arc<Shared>,
     tiles: Vec<[u8; 32]>,
@@ -377,6 +404,14 @@ impl Reader {
         for (seq, sealed) in msgs {
             read = seq;
             let Some(plain) = crypt::open(&self.key, &self.aad, &sealed) else { continue };
+            if let Some(c) = proto::clip_message_read(&plain) {
+                if c.session == self.orders.session && seq > self.clips_upto {
+                    self.clips_upto = seq;
+                    self.shared.st.lock().clips.push(c);
+                    self.shared.wake.notify_all();
+                }
+                continue;
+            }
             let Some((f, pack)) = proto::live_message_read(&plain) else { continue };
             if f.session != self.orders.session {
                 continue;

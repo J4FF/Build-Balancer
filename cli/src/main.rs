@@ -85,6 +85,8 @@ fn usage() -> String {
          \x20                                     bb-worker config --control); -o: a picture of the screen afterwards\n\
          \x20   click X Y [right|middle] [double]   down|up|move X Y   scroll X Y [NOTCHES, up positive; -3]\n\
          \x20   key KEY (enter, ctrl+s, alt+f4 ...)   type TEXT      X, Y: pixels of bb screenshot's picture\n\
+         \x20   paste TEXT|-     put a text (-: standard input) into its clipboard and paste it\n\
+         \x20   copy             print the text in its clipboard\n\
          bb files WORKER [ls [FOLDER]]         what is in the folder the worker shares (bb-worker config --files)\n\
          \x20   put FILE.. [--to FOLDER]    bring files and folders there    --replace: over what is there already\n\
          \x20   get NAME.. [-o FOLDER]      bring files and folders here     mkdir FOLDER: make one there\n\
@@ -565,7 +567,7 @@ fn files(args: &[String], json: bool) -> CmdResult {
 }
 
 fn input(args: &[String]) -> CmdResult {
-    let usage = "bb input WORKER STEP [-o FILE.png] -- STEP: click X Y [right|middle] [double], down|up|move X Y, scroll X Y [NOTCHES], key KEY, type TEXT";
+    let usage = "bb input WORKER STEP [-o FILE.png] -- STEP: click X Y [right|middle] [double], down|up|move X Y, scroll X Y [NOTCHES], key KEY, type TEXT, paste TEXT|-, copy";
     // (by hand: a step may hold words like -3 that are no options)
     let (mut pos, mut out_file, mut config): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let mut it = args.iter();
@@ -583,6 +585,9 @@ fn input(args: &[String]) -> CmdResult {
     let ctx = Ctx::load(&conf::config_dir(config.as_deref()))?;
     let name = pos.first().ok_or(usage)?;
     let w = ctx.worker(name)?.clone();
+    if matches!(pos.get(1).map(String::as_str), Some("paste" | "copy")) {
+        return clip(&ctx, &w, &pos[1..], out_file.is_some());
+    }
     let mut step = bb_main::live::parse_input(&pos[1..]).map_err(|e| format!("{}\n{}", e, usage))?;
     let mut live = bb_main::live::Live::open(&ctx, &w, true, false)?;
     let r = input_on(&mut live, &mut step, out_file.as_deref());
@@ -595,6 +600,81 @@ fn input(args: &[String]) -> CmdResult {
         text.push_str(&format!("the screen afterwards ({} x {}): {}\n", frame.width, frame.height, f));
     }
     Ok(Reply::ok(text, doc))
+}
+
+/// `bb input WORKER paste [TEXT|-]` and `copy`: a text into the worker's clipboard, and pasted
+/// there; the text that is in it now
+fn clip(ctx: &Ctx, w: &conf::PairedWorker, words: &[String], out: bool) -> CmdResult {
+    let paste = words[0] == "paste";
+    if out || (!paste && words.len() > 1) || (paste && words.len() < 2) {
+        return Err(String::from("bb input WORKER paste TEXT (or -: from standard input), bb input WORKER copy"));
+    }
+    let text = match words.get(1).map(String::as_str) {
+        Some("-") if words.len() == 2 => {
+            let (mut all, mut buf) = (Vec::new(), alloc::vec![0u8; 64 << 10]);
+            while let Ok(n) = plat::read_stdin(&mut buf)
+                && n > 0
+                && all.len() <= bb_core::proto::CLIP_MAX
+            {
+                all.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8(all).map_err(|_| "standard input is no text in UTF-8")?
+        }
+        _ => words[1..].join(" "),
+    }
+    .replace("\r\n", "\n");
+    if paste && text.is_empty() {
+        return Err(String::from("there is no text to paste"));
+    }
+    if !bb_core::proto::clip_fits(&text) {
+        return Err(bb_exec::clip::too_large());
+    }
+    let mut live = bb_main::live::Live::open(ctx, w, true, false)?;
+    let step = bb_core::proto::Input { kind: words[0].clone(), text, id: 1, ..Default::default() };
+    let r = clip_on(&mut live, &step);
+    live.stop();
+    let r = r?;
+    // (what was copied was asked for; what was pasted is not said again)
+    let mut doc = j::obj([("ok", Value::Bool(true)), ("worker", j::s(&w.name)), ("chars", j::n(r.chars))]);
+    if paste {
+        return Ok(Reply::ok(format!("{} characters pasted on \"{}\"\n", r.chars, w.name), doc));
+    }
+    doc.insert("text", j::s(&r.text));
+    let end = if r.text.is_empty() || r.text.ends_with('\n') { "" } else { "\n" };
+    Ok(Reply::ok(format!("{}{}", r.text, end), doc))
+}
+
+/// a paste or a copy in a live view: its first frame, the step, what became of it
+fn clip_on(live: &mut bb_main::live::Live, step: &bb_core::proto::Input) -> Result<bb_core::proto::ClipReply, String> {
+    let name = live.worker.name.clone();
+    if !live.clip {
+        return Err(format!("\"{}\" runs a version that does not paste and copy text yet: `bb update -w {}` first", name, name));
+    }
+    // (before its first frame a worker does not take what it is told to do)
+    let end = bb_core::util::tick_ms() + 60_000;
+    loop {
+        match live.next(5, |_, _, _, _| ())? {
+            Some((f, ())) if f.error.is_empty() => break,
+            Some((f, ())) => return Err(format!("\"{}\" shows no picture of its screen: {}", name, f.error)),
+            None if bb_core::util::tick_ms() > end => return Err(format!("\"{}\" sent no picture of its screen within a minute", name)),
+            None => {}
+        }
+    }
+    live.orders().send(core::slice::from_ref(step))?;
+    let end = bb_core::util::tick_ms() + 30_000;
+    loop {
+        if let Some(r) = live.clips().into_iter().find(|r| r.id == step.id) {
+            return match r {
+                r if !r.error.is_empty() => Err(format!("the clipboard of \"{}\": {}", name, r.error)),
+                r if r.nothing => Err(format!("there is no text in the clipboard of \"{}\"", name)),
+                r => Ok(r),
+            };
+        }
+        if bb_core::util::tick_ms() > end {
+            return Err(format!("\"{}\" did not say what became of the text within half a minute", name));
+        }
+        live.next(1, |_, _, _, _| ())?;
+    }
 }
 
 /// one step in a live view: its first frame, the step, the frame after it (and its picture
