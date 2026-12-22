@@ -54,6 +54,14 @@ else
 fi
 
 if [ -f "$n_app" ]; then
+    # lending was stopped in the symbol's menu: the window that is opened later leaves it so
+    # (else the symbol would go, and with it the way to go on)
+    mkdir -p "$work/paused/worker"
+    cp "$work/worker/worker.json" "$work/paused/worker/"
+    printf '[worker]\nlend=0\npaused=1\nautostart=0\n[update]\ncheck=0\n' >"$work/paused/app.ini"
+    echo "wait real 1000" >"$work/paused/look.uis"
+    "$n_app" --config "$work/paused" --data "$work/paused/worker" --script "$work/paused/look.uis" >"$work/n.out" 2>&1
+    check "a pause made in the symbol's menu outlives the window" "0 1 1" "$? $(grep -cE '^lend *= *0' "$work/paused/app.ini") $(grep -cE '^paused *= *1' "$work/paused/app.ini")"
     n_start() {
         jfgui_TRAY_DRYRUN=1 BB_NOTIFY_STEP_SECS=1 "$n_app" --background --config "$BB_CONFIG" --data "$work/no-worker" --lang en >>"$n_log" 2>&1 &
         n_pid=$!

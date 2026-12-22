@@ -418,6 +418,9 @@ pub fn table(docs: &[Value], absent: &[Absent]) -> String {
             t += &format!("  all of it: bb logs {}\n", job);
         }
     }
+    for d in docs.iter().filter(|d| j::bool_of(d, "ok") && !j::str_of(d, "error").is_empty()) {
+        t += &format!("\n{} on {}: {}\n", j::str_of(d, "job"), j::str_of(d, "worker"), j::str_of(d, "error"));
+    }
     let brought: Vec<(&Value, &str)> = docs.iter().filter_map(|d| Some((d, d.get("outputs")?))).map(|(d, o)| (o, j::str_of(d, "job"))).collect();
     for (o, job) in brought {
         let files = j::u64_of(o, "files");

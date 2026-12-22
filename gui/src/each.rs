@@ -225,10 +225,15 @@ pub fn card(g: &mut Gui, ui: &mut Ui) {
         ui.next_icon(IC_DOWNLOAD);
         if ui.button(id::EACH, t("Ergebnisse holen")) & EV_ACT != 0 {
             g.act(ui, move |ctx| {
-                let mut n = 0;
+                let (mut n, mut wrong) = (0, Vec::new());
                 for id in &waiting {
-                    let mut rec = ctx.find_job(id)?;
-                    n += jobs::fetch(ctx, &mut rec, None)?.len();
+                    match ctx.find_job(id).and_then(|mut rec| jobs::fetch(ctx, &mut rec, None).map_err(|e| format!("{}: {}", rec.worker, e))) {
+                        Ok(files) => n += files.len(),
+                        Err(e) => wrong.push(e),
+                    }
+                }
+                if !wrong.is_empty() {
+                    return Err(tf("{} Dateien geholt, aber nicht alle. {}", &[&format!("{}", n), &wrong.join("; ")]));
                 }
                 Ok(tf("{} Dateien, je System in einem Ordner unter {}", &[&format!("{}", n), each::OUT_DIR]))
             });

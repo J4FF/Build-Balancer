@@ -256,7 +256,38 @@ impl Filter {
 /// The newest jobs a filter lets through, those not finished yet brought up to date on the way
 /// -> they, and how many older ones fit as well (by what their records say)
 pub fn pick(ctx: &Ctx, filter: &Filter) -> (Vec<JobRec>, usize) {
+    pick_of(ctx, &JobList::load(&ctx.dir, None), filter)
+}
+
+/// The newest `count` jobs for the app, and with them, however old: the job it shows (`shown`),
+/// and all jobs of the newest run on several machines of the project it has open -- a run of
+/// which only some are there would look as if it had gone well.
+pub fn pick_shown(ctx: &Ctx, count: usize, shown: &str, project_id: &str) -> Vec<JobRec> {
     let list = JobList::load(&ctx.dir, None);
+    let (mut out, more) = pick_of(ctx, &list, &Filter { project: String::new(), state: String::new(), count });
+    if more == 0 {
+        return out;
+    }
+    let run = out.iter().find(|r| r.project_id == project_id && !r.batch.is_empty()).map_or(String::new(), |r| r.batch.clone());
+    for row in &list.rows {
+        // (the run's id is looked for in the text: 12,000 records are not read for it)
+        let fits = row.id == shown || !run.is_empty() && match &row.from {
+            From::File(r, _) => r.batch == run,
+            From::Cache(a, b) => list.cache[*a..*b].contains(&run),
+        };
+        if !fits || out.iter().any(|r| r.id == row.id) {
+            continue;
+        }
+        let Some(mut rec) = list.record(row).map(|r| ctx.named(r)).filter(|r| r.id == shown || r.batch == run) else { continue };
+        if !proto::is_final(&rec.state) {
+            let _ = jobs::pump(ctx, &mut rec, 0);
+        }
+        out.push(rec);
+    }
+    out
+}
+
+fn pick_of(ctx: &Ctx, list: &JobList, filter: &Filter) -> (Vec<JobRec>, usize) {
     let project = plain(&filter.project);
     let (mut out, mut more) = (Vec::new(), 0);
     // a relay that does not answer is asked once, not once per job

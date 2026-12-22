@@ -227,6 +227,16 @@ fn settle(ctx: &Ctx, rec: &mut JobRec, secs: u64, tail: usize) -> Result<Value, 
     Ok(doc)
 }
 
+/// settle() for a job that was sent just now: whatever fails then, the answer names the job --
+/// who hears of an error only sends it once more
+fn sent(ctx: &Ctx, rec: &mut JobRec, secs: u64, tail: usize) -> Value {
+    settle(ctx, rec, secs, tail).unwrap_or_else(|e| {
+        let mut doc = jobs::job_json(ctx, rec, 0);
+        doc.insert("hint", j::s(&format!("the job was sent, but how it stands could not be asked ({}): call bb_job with this job id, and do not send it again", e)));
+        doc
+    })
+}
+
 /// whether a call is to run on several machines (each.rs; "": on one)
 fn each_of(a: &Value, task: &'static str) -> Result<&'static str, String> {
     let (named, asked) = (!a_str(a, "worker").is_empty(), each::mode(a_str(a, "each"))?);
@@ -247,7 +257,7 @@ fn run_each(ctx: &Ctx, project: Option<&Project>, req: &Request, each: &str, sec
     let end = tick_ms() + secs.min(3600) * 1000;
     let mut docs = Vec::new();
     for r in recs.iter_mut() {
-        docs.push(settle(ctx, r, end.saturating_sub(tick_ms()).div_ceil(1000), 40)?);
+        docs.push(sent(ctx, r, end.saturating_sub(tick_ms()).div_ceil(1000), 40));
     }
     let (over, ok) = each::verdict(&recs, &absent);
     Ok(j::obj([("ok", Value::Bool(ok)), ("finished", Value::Bool(over)), ("jobs", Value::Array(docs)), ("absent", each::absent_json(&absent)), ("notes", j::strs(&notes))]))
@@ -303,7 +313,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
             let mut views = fleet::fleet(&ctx)?;
             let mut notes = Vec::new();
             let mut rec = jobs::submit(&ctx, project.as_ref(), &req, &mut views, &mut |m| notes.push(String::from(m)))?;
-            let mut doc = settle(&ctx, &mut rec, a_u64(a, "wait_seconds"), 40)?;
+            let mut doc = sent(&ctx, &mut rec, a_u64(a, "wait_seconds"), 40);
             doc.insert("sync", j::strs(&notes));
             Ok(doc)
         }
@@ -336,7 +346,7 @@ fn call(dir: &str, name: &str, a: &Value) -> Result<Value, String> {
             }
             let mut views = fleet::fleet(&ctx)?;
             let mut rec = jobs::submit(&ctx, Some(&project), &req, &mut views, &mut |_| {})?;
-            settle(&ctx, &mut rec, a_u64(a, "wait_seconds"), 40)
+            Ok(sent(&ctx, &mut rec, a_u64(a, "wait_seconds"), 40))
         }
         "bb_tasks" => {
             let project = project(a).ok_or_else(no_project)?;

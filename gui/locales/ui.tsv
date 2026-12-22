@@ -210,6 +210,7 @@ Ausgabe	Output
 Exit-Code {}	Exit code {}
 nicht gelaufen	not run
 ausgelassen	left out
+{} Dateien geholt, aber nicht alle. {}	{} files fetched, but not all of them. {}
 {} Dateien, je System in einem Ordner unter {}	{} files, in a folder per system below {}
 Was das Projekt braucht, richtet jedes Gerät einmal selbst ein, bevor dort der erste Auftrag läuft ([setup] in buildbalancer.ini, für {}).	Every machine sets up what the project needs by itself, once, before the first job runs there ([setup] in buildbalancer.ini, for {}).
 wird eingerichtet	being set up

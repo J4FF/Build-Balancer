@@ -422,8 +422,13 @@ impl Gui {
         };
         let prefs = base::Ini::load(&plat::fs::join(&self.main_dir, "app.ini"));
         if self.wcfg.is_some() {
-            // (as the owner left it: a switch that was turned off stays off)
-            self.set_lending(prefs.get("worker", "lend") != Some("0"));
+            // (as the owner left it: a switch that was turned off stays off, and a pause of the
+            // symbol's menu stays one -- the menu offers to go on)
+            let lend = prefs.get("worker", "lend") != Some("0");
+            self.set_lending(lend);
+            if !lend && prefs.get("worker", "paused") == Some("1") {
+                self.save_pref("worker", "paused", "1");
+            }
             self.ensure_autostart(ui);
         }
         if let Some(d) = prefs.get("project", "dir").filter(|d| plat::file_exists(d) == 2) {
@@ -934,9 +939,10 @@ impl Gui {
             return;
         }
         let (dir, sel) = (self.main_dir.clone(), self.job_sel.clone());
+        let project = self.project.as_ref().map_or(String::new(), |p| p.id.clone());
         self.jobs_task = Some(ui.spawn(spawn_blocking(move || {
             let ctx = Ctx::load(&dir)?;
-            let (all, _) = records::pick(&ctx, &records::Filter { project: String::new(), state: String::new(), count: 60 });
+            let all = records::pick_shown(&ctx, 60, &sel, &project);
             let log = all.iter().find(|r| r.id == sel).map(|r| bb_main::jobs::log_tail(&ctx, r, 400)).unwrap_or_default();
             records::tidy(&dir);
             Ok((all, log))
@@ -1530,6 +1536,7 @@ impl Gui {
                 Ok(msg) => ui.toast(IB_SUCCESS, t("Erledigt"), &msg, 0),
                 Err(e) => ui.toast(IB_ERROR, t("Das hat nicht geklappt"), &e, 12_000),
             };
+            self.keep.tried(&self.main_dir);
             // (a list that was asked for before does not know of it yet)
             self.fleet_task = None;
             self.refresh_fleet(ui);
@@ -1552,7 +1559,8 @@ impl Gui {
                     self.job_sel = rec.id.clone();
                     self.job_log.clear();
                     self.go(Page::Jobs);
-                    self.refresh_jobs(ui);
+                    // (a look already on its way would bring the log of the one before)
+                    self.look_at_jobs(ui);
                 }
                 Err(e) => {
                     ui.toast(IB_ERROR, t("Nicht gestartet"), &e, 15_000);

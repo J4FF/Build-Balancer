@@ -551,7 +551,8 @@ impl Terminal {
             return;
         }
         // marking
-        let top = self.top.unwrap_or(self.end_top());
+        // (as it is drawn: the oldest lines may be gone since it was scrolled there)
+        let top = self.top.unwrap_or(self.end_top()).max(self.vt.dropped());
         let place = (top + y as u64, x);
         if pressed & (1 << BTN_LEFT) != 0 && ev & EV_HOVER != 0 {
             if ev & EV_DOUBLE != 0 {

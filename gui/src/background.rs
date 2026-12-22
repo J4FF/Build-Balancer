@@ -113,6 +113,8 @@ struct Background {
     /// how the engine ended last: its code, when, and app.ini's time then
     ended: Option<(i32, u64, i64)>,
     after: After,
+    /// it ends without waiting for the jobs that run
+    at_once: bool,
     status: Option<LocalStatus>,
     status_time: i64,
     watch: Option<Arc<watch::Out>>,
@@ -155,6 +157,7 @@ pub fn run(args: &base::Args) -> i32 {
         engine: None,
         ended: None,
         after: After::Nothing,
+        at_once: false,
         status: None,
         status_time: 0,
         watch: None,
@@ -239,7 +242,13 @@ impl Background {
         let done = self.engine.as_ref().and_then(|e| e.lock().take());
         if let Some(code) = done {
             self.engine = None;
-            if code == engine::EXIT_RESTART {
+            if code == engine::EXIT_RESTART && self.after != After::Nothing {
+                // Newer programs are there, but this one was asked to end or to pause meanwhile.
+                // The jobs that run need an engine for that: once more this one, which hears the
+                // same word.  The newer one comes with the next start.
+                engine::defer_restarts(600_000);
+                self.start_engine();
+            } else if code == engine::EXIT_RESTART {
                 // newer programs: the new one takes the worker's place and this one's, so the
                 // symbol and the lock have to be free
                 self.let_go();
@@ -251,6 +260,10 @@ impl Background {
             } else {
                 self.engine_ended(code);
             }
+        }
+        // (an engine that starts takes away a request to stop: it is asked again)
+        if self.at_once && self.engine.is_some() && plat::file_exists(&engine::stop_request(&self.dir)) == 0 {
+            bb_core::util::put_file(&engine::stop_request(&self.dir), b"1");
         }
         let w = self.wants();
         self.unasked.0 = if w.tell { 0 } else { self.unasked.0 + 1 };
@@ -400,6 +413,7 @@ impl Background {
 
     fn end(&mut self, later: bool) {
         self.after = After::Quit;
+        self.at_once = !later;
         if self.engine.is_some() {
             if later {
                 engine::drain(true);

@@ -337,24 +337,29 @@ impl Watch {
         }
         self.dir_written = m;
         for id in self.ids() {
-            if !self.known.contains(&id) {
-                self.look_at(&id);
+            if self.known.contains(&id) {
+                continue;
+            }
+            if self.look_at(&id) || written(&self.job_file(&id)).is_none_or(|t| t < (now() - 60) * 1_000_000_000) {
                 self.known.insert(id);
+            } else {
+                // (it is being written right now: the next look begins with it again)
+                self.dir_written = 0;
             }
         }
     }
 
-    /// Read a job's record: it is open, or it ended.
-    fn look_at(&mut self, id: &str) {
+    /// Read a job's record: it is open, or it ended.  -> whether it could be read
+    fn look_at(&mut self, id: &str) -> bool {
         let path = self.job_file(id);
         let Some(m) = written(&path) else {
             self.changed |= self.open.remove(id).is_some();
-            return;
+            return false;
         };
         if self.open.get(id).is_some_and(|o| o.written == m) {
-            return;
+            return true;
         }
-        let Some(rec) = bb_core::j::load::<JobRec>(&path).filter(|r| r.id == id) else { return };
+        let Some(rec) = bb_core::j::load::<JobRec>(&path).filter(|r| r.id == id) else { return false };
         if !proto::is_final(&rec.state) {
             let was = self.open.remove(id);
             self.changed |= was.is_none();
@@ -362,11 +367,11 @@ impl Watch {
             // (one that waits in the shared queue gets its worker later)
             let lost = was.lost && was.worker == rec.worker_id;
             self.open.insert(String::from(id), Open { worker: rec.worker_id, notify: rec.notify, created: rec.created, written: m, lost, ..was });
-            return;
+            return true;
         }
         let alive = self.open.remove(id).is_some_and(|o| o.alive);
         if self.memory.told.iter().any(|x| x == id) {
-            return;
+            return true;
         }
         // told or passed over: done with either way
         self.changed = true;
@@ -378,6 +383,7 @@ impl Watch {
         if news && self.wanted(&rec) && !self.looked_at(id) {
             self.ended.push(rec);
         }
+        true
     }
 
     fn wanted(&self, r: &JobRec) -> bool {

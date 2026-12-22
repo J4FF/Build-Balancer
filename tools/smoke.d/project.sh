@@ -137,6 +137,9 @@ check "bb-out is no part of the project" 0 "$("$bb" run -q --sh "$([ "$win" = 1 
 # (the pairing says which system a worker runs that has not reported yet)
 py_os() { sed "/\"name\": \"smoke-away\"/,/}/s/\"os\": \"[a-z]*\"/\"os\": \"$other\"/" "$BB_CONFIG/workers.json"; }
 py_os >"$work/workers.json" && cp "$work/workers.json" "$BB_CONFIG/workers.json"
+: >"$work/a-file"
+"$bb" run --needs os="$here" --each os --out who.txt --to "$work/a-file" --sh "$who" >"$work/each.out" 2>&1
+check "a run whose outputs cannot be brought here says why" "1 1" "$? $(grep -c "the outputs could not be fetched" "$work/each.out")"
 "$bb" run -q --each os --json --sh "exit 0" >"$work/each.json" 2>/dev/null
 check "a system whose machines are not there makes the run fail, and is named" "1 1" "$? $(grep -A4 "\"system\": \"$other\"" "$work/each.json" | grep -c '"missing": true')"
 printf '\n[task.fails]\neach = os\nneeds = os=%s\nsh = echo the-reason && exit 5\n' "$here" >>"$ini"

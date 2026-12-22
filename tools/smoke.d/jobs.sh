@@ -100,3 +100,20 @@ nothing_left() { mbb jobs >/dev/null; [ "$(files_of 99) $(files_of 12) $(files_o
 check "... with their logs and locks, and what a job without a record left" yes "$(wait_for 180 nothing_left)"
 check "bb forget --done drops the finished ones" "1 2" "$(mbb forget --done --json | grep -c '"dropped": 3') $(listed)"
 rm -rf "$many_main"
+
+# the app's list holds the newest 60: one that is opened there, as a click on a notification
+# does, shows however old it is
+if [ -x "$bin/BuildBalancer$ext" ]; then
+    many_main="$work/many-app" many_jobs="$work/many-app/jobs"
+    mkdir -p "$many_jobs"
+    cp "$work/main/main.json" "$work/main/workers.json" "$many_main/"
+    mbb jobs --keep-days 0 >/dev/null
+    made 1 1 done 1767200000 w-nobody
+    made 2 90 done 1767300000 w-nobody
+    printf 'size 1200 1600\nwait real 5000\nexpect #4005 text "output of j-made00001"\n' >"$work/many.uis"
+    "$bin/BuildBalancer$ext" --config "$many_main" --data "$work/many-worker" --open jobs:j-made00001 --script "$work/many.uis" >"$work/many.out" 2>&1
+    r=$?
+    check "the app shows a job that is older than its list goes back" 0 $r
+    [ "$r" = 0 ] || sed 's/^/      | /' "$work/many.out"
+    rm -rf "$many_main"
+fi

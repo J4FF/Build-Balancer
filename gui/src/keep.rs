@@ -29,6 +29,11 @@ impl State {
         self.saved = records::keep_days(config) as i32;
         self.edit = self.saved;
     }
+
+    /// after a try to change it: what holds, and what the card shows stays
+    pub fn tried(&mut self, config: &str) {
+        self.saved = records::keep_days(config) as i32;
+    }
 }
 
 pub fn card(g: &mut Gui, ui: &mut Ui) {
@@ -45,9 +50,6 @@ pub fn card(g: &mut Gui, ui: &mut Ui) {
     }
     if ui.button(id::KEEP + 1, t("Übernehmen")) & EV_ACT != 0 && !same {
         let days = g.keep.edit.max(0) as u32;
-        if !g.demo {
-            g.keep.saved = g.keep.edit;
-        }
         g.act(ui, move |ctx| {
             records::set_keep_days(&ctx.dir, days)?;
             Ok(if days == 0 { String::from(t("Fertige Aufträge bleiben, bis du sie aus der Liste nimmst.")) } else { tf("Fertige Aufträge gehen von jetzt an nach {} Tagen.", &[&alloc::format!("{}", days)]) })
