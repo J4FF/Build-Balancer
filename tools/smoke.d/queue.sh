@@ -30,9 +30,12 @@ q_c_pid=$q_pid q_c_win=$(winpid "$q_pid")
 if [ "$win" = 1 ]; then
     q_note=">> \"$work/ran-%BB_WORKER%.txt\" echo %BB_JOB_ID%"
     q_say() { echo "echo $1>> \"$work/turns.txt\""; }
+    # (long enough for a busy machine: each of them is cancelled in the end)
+    q_slow='ping -n 400 127.0.0.1 >nul'
 else
     q_note="echo \"\$BB_JOB_ID\" >> '$work'/ran-\"\$BB_WORKER\".txt"
     q_say() { echo "echo $1 >> '$work/turns.txt'"; }
+    q_slow='sleep 400'
 fi
 q_ran() { cat "$work"/ran-*.txt 2>/dev/null | tr -d '\r ' | sort; }
 q_waiting() { "$bb" workers --json | tr -d ' \r\n' | grep -o '"queued":\[[^]]*\]' | grep -c '"id"'; }
@@ -61,12 +64,12 @@ check "no copy stays behind at the other workers" yes "$(wait_for 45 q_none_wait
 check "--no-sync finds the worker that holds the project" kept "$("$bb" run -q --no-sync --slot follow --sh "$([ "$win" = 1 ] && echo type || echo cat) left.txt" 2>/dev/null | tr -d '\r ')"
 
 # all are busy: a job waits for the first free one, and can be cancelled before anyone has it
-q_b_job=$("$bb" run -d --json -w q-b --slot busy --sh "$slow" | job_of)
-q_c_job=$("$bb" run -d --json -w q-c --slot busy --sh "$slow" | job_of)
-q_a_job=$("$bb" run -d --json -w smoke-worker --slot busy --sh "$slow" | job_of)
+q_b_job=$("$bb" run -d --json -w q-b --slot busy --sh "$q_slow" | job_of)
+q_c_job=$("$bb" run -d --json -w q-c --slot busy --sh "$q_slow" | job_of)
+q_a_job=$("$bb" run -d --json -w smoke-worker --slot busy --sh "$q_slow" | job_of)
 for q_j in $q_a_job $q_b_job $q_c_job; do wait_for 30 in_state "$q_j" running >/dev/null || die "a long job did not get to run" "$work/worker.out"; done
 q_gone=$("$bb" run -d --json --slot q0 --sh "$q_note" | job_of)
-check "bb status says what a job waits for" 1 "$("$bb" status "$q_gone" | grep -c "waits for the first free of: .*,.*,")"
+check "bb status says what a job waits for" 1 "$("$bb" status "$q_gone" | head -1 | grep -c "waits for the first free of: .*,.*,")"
 "$bb" cancel "$q_gone" >/dev/null 2>&1
 check "a job nobody has yet is cancelled at once" cancelled "$(state_of "$q_gone")"
 check "... and no worker keeps a copy" yes "$(wait_for 45 q_none_waits)"
@@ -86,6 +89,7 @@ q_dropped() { [ -e "$work/q-c/jobs/$q_late" ] || echo yes; }
 check "a worker that was away drops its copy when it is back" yes "$(wait_for 45 q_dropped)"
 check "... and the job ran once" 1 "$(q_ran | grep -c "$q_late")"
 "$bb" cancel "$q_c_job" >/dev/null 2>&1
+"$bb" wait "$q_c_job" --timeout 1m >/dev/null 2>&1
 
 # whose turn it is: urgent jobs first, then the project that waited longest for a start
 mkdir -p "$work/qproj"
