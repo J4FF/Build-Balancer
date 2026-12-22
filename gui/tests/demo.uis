@@ -275,10 +275,11 @@ expect "Auch alle fehlgeschlagenen" missing
 click #213008
 shot target/shots/notify.png
 expect #213028 disabled
+expect #213036 missing
 click #213025
 type "https://ntfy.sh"
 click #213028
-expect text:"Diese Adresse geht nicht" exists
+expect #213036 exists
 click #213025
 type "/my-topic"
 click #213028

@@ -359,7 +359,9 @@ impl Watch {
             let was = self.open.remove(id);
             self.changed |= was.is_none();
             let was = was.unwrap_or(Open { worker: String::new(), notify: false, created: 0, written: 0, alive: false, missing: 0, asked: 0, lost: false });
-            self.open.insert(String::from(id), Open { worker: rec.worker_id, notify: rec.notify, created: rec.created, written: m, ..was });
+            // (one that waits in the shared queue gets its worker later)
+            let lost = was.lost && was.worker == rec.worker_id;
+            self.open.insert(String::from(id), Open { worker: rec.worker_id, notify: rec.notify, created: rec.created, written: m, lost, ..was });
             return;
         }
         let alive = self.open.remove(id).is_some_and(|o| o.alive);
@@ -449,6 +451,9 @@ impl Watch {
         let waited: Vec<String> = self.open.iter().filter(|(_, o)| self.waited_for(o)).map(|(id, _)| id.clone()).collect();
         for id in waited {
             let Some(o) = self.open.get_mut(&id) else { continue };
+            if o.worker.is_empty() {
+                continue; // nobody has it yet: its record says who took it, or how it ended
+            }
             let Some(v) = views.iter().find(|v| v.paired.id == o.worker) else {
                 o.lost = true;
                 continue;
@@ -559,11 +564,11 @@ impl Watch {
 
     /// the jobs that ended: one by itself, or all of the last half minute together
     fn tell_ended(&mut self) {
-        let t = tick_ms();
-        if self.ended.is_empty() || self.told_at.is_some_and(|at| t < at + self.apart) {
+        let at = tick_ms();
+        if self.ended.is_empty() || self.told_at.is_some_and(|last| at < last + self.apart) {
             return;
         }
-        self.told_at = Some(t);
+        self.told_at = Some(at);
         let all = core::mem::take(&mut self.ended);
         if let [rec] = all.as_slice() {
             let title = match rec.state.as_str() {
@@ -572,7 +577,8 @@ impl Watch {
                 proto::ST_CANCELLED => tf("Abgebrochen: {}", &[&job_name(rec)]),
                 _ => tf("Fehlgeschlagen: {}", &[&job_name(rec)]),
             };
-            let mut text = tf("auf {}, nach {}", &[&rec.worker, &dur_text(rec.duration_ms)]);
+            // (a job of the shared queue may end before any machine took it)
+            let mut text = if rec.worker.is_empty() { String::from(t("bevor ein Gerät ihn nahm")) } else { tf("auf {}, nach {}", &[&rec.worker, &dur_text(rec.duration_ms)]) };
             if rec.state == proto::ST_FAILED {
                 text += &tf(", Exit-Code {}", &[&format!("{}", rec.exit)]);
             }

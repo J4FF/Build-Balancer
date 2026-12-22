@@ -131,6 +131,8 @@ impl Gui {
         let quit = background::quit_request(&self.main_dir);
         if plat::file_exists(&quit) == 1 {
             plat::delete(&quit);
+            // (and none is started again on the way out)
+            self.notify.launched = u64::MAX;
             self.close_anyway(ui);
             return;
         }
@@ -303,7 +305,8 @@ fn phone(g: &mut Gui, ui: &mut Ui, set: &Settings) {
         ui.next_size(420, 0);
         ui.segmented(ID + 8, &mut g.notify.kind, &[t("An der Adresse erkennen"), "ntfy", "Discord"]);
         ui.gridbox_end();
-        if !g.notify.error.is_empty() && ui.infobar(ID + 3, IB_WARNING, t("Diese Adresse geht nicht"), &g.notify.error.clone()) & EV_ACT != 0 {
+        // (its button to close it has the id after it)
+        if !g.notify.error.is_empty() && ui.infobar(ID + 12, IB_WARNING, t("Diese Adresse geht nicht"), &g.notify.error.clone()) & EV_ACT != 0 {
             g.notify.error.clear();
         }
         ui.box_begin(0, BOX_H, 0);
@@ -325,7 +328,7 @@ fn phone(g: &mut Gui, ui: &mut Ui, set: &Settings) {
             ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, t("Geschickt wird erst, wenn der Schalter oben an ist."));
         }
         if !g.notify.phone_error.is_empty() {
-            ui.infobar(ID + 5, IB_WARNING, t("Die letzte Nachricht kam nicht an"), &g.notify.phone_error.clone());
+            ui.infobar(ID + 14, IB_WARNING, t("Die letzte Nachricht kam nicht an"), &g.notify.phone_error.clone());
         }
         ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
         if g.notify.test.is_some() {

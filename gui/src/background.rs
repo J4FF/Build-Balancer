@@ -122,8 +122,14 @@ struct Background {
     notes: Vec<(u32, String)>,
     icon: Option<TrayIcon>,
     look_at_program: u64,
+    /// looks in a row at which the files asked for no watching, and for nothing at all
+    unasked: (u32, u32),
     over: Option<i32>,
 }
+
+/// So many looks have to agree that something is not wanted any more: a settings file that is
+/// replaced at this moment does not open, and reads like one that is not there.
+const SURE: u32 = 3;
 
 pub fn run(args: &base::Args) -> i32 {
     bb_update::at_start();
@@ -157,6 +163,7 @@ pub fn run(args: &base::Args) -> i32 {
         notes: Vec::new(),
         icon: icon(),
         look_at_program: 0,
+        unasked: (0, 0),
         over: None,
     };
     // (the window's switches were turned off, or this machine has no role: nothing to do)
@@ -191,6 +198,10 @@ pub fn run(args: &base::Args) -> i32 {
             if matches!(e.typ, plat::E_SESSION_END | plat::E_CLOSE) {
                 b.end(false);
             }
+        }
+        // (the same word, where the system sends it as a signal)
+        if plat::service::stop_requested() && b.after != After::Quit {
+            b.end(false);
         }
         for e in plat::tray::tray_take() {
             b.event(e);
@@ -242,21 +253,25 @@ impl Background {
             }
         }
         let w = self.wants();
+        self.unasked.0 = if w.tell { 0 } else { self.unasked.0 + 1 };
+        self.unasked.1 = if w.tell || w.paused || w.lend { 0 } else { self.unasked.1 + 1 };
         let t = tick_ms();
         if w.lend && self.engine.is_none() && self.after != After::Quit && self.may_start(t) {
             self.start_engine();
         }
         match &self.watch {
             None if w.tell && self.after != After::Quit => self.watch = Some(watch::start(&self.main_dir)),
-            Some(o) if !w.tell => {
+            Some(o) if self.unasked.0 >= SURE => {
                 o.stop(0);
                 self.watch = None;
             }
             _ => {}
         }
         if self.engine.is_none() {
-            if self.after == After::Quit || (!w.paused && !w.tell) {
-                self.over = Some(if self.after == After::Quit { 0 } else { self.ended.map_or(0, |e| e.0) });
+            // (an engine that could not start is not waited for where nothing else is to do)
+            let failed = self.ended.filter(|e| e.0 != 0 && !w.paused && !w.tell);
+            if self.after == After::Quit || self.unasked.1 >= SURE || failed.is_some() {
+                self.over = Some(if self.after == After::Quit { 0 } else { failed.map_or(0, |e| e.0) });
                 return;
             }
             // (an engine sees to it by itself that newer programs are started)
@@ -284,13 +299,15 @@ impl Background {
 
     // ---------------------------------------------------------------- lending
 
-    /// Whether the engine may be started: the first time, and after it ended only when the
-    /// settings changed since -- or a minute after it could not start (another worker held the
-    /// data folder) and nobody lends there now.
+    /// Whether the engine may be started: the first time, and after it ended when the settings
+    /// changed since.  Else soon after it was asked to stop, where they say to lend all the same
+    /// (switched off and on again within a moment), and a minute after it could not start
+    /// (another worker held the data folder) once nobody lends there.
     fn may_start(&self, t: u64) -> bool {
         match self.ended {
             None => true,
-            Some((code, at, ini)) => self.ini_time() != ini || (code != 0 && t >= at + 60_000 && !engine::lends(&self.dir)),
+            Some((0, at, ini)) => self.ini_time() != ini || t >= at + 4000,
+            Some((_, at, ini)) => self.ini_time() != ini || (t >= at + 60_000 && !engine::lends(&self.dir)),
         }
     }
 

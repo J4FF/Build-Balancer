@@ -21,7 +21,8 @@ check "... which nothing prints" 0 "$(grep -c "smoke-secret-topic" "$work/n.out"
 check "... but that it is set" 1 "$(grep -c '"set": true' "$work/n.out")"
 # (its file is its owner's alone, as main.json is)
 [ "$win" = 1 ] || check "... in a file only its owner reads" "$(ls -l "$BB_CONFIG/main.json" | cut -c1-10)" "$(ls -l "$BB_CONFIG/notify.json" | cut -c1-10)"
-"$bb" run -d --notify --no-sync --sh "echo x" >"$work/n.out" 2>&1
+# (said before anything is sent; no job comes of it, which the app would tell of further down)
+"$bb" run -d -w no-such-worker --notify --no-sync --sh "echo x" >"$work/n.out" 2>&1
 check "bb run --notify says when nobody would tell" 1 "$(grep -c "nobody tells you" "$work/n.out")"
 
 # (a python that runs: on Windows "python3" can be the store's stand-in)
@@ -30,7 +31,9 @@ for p in python3 python py; do
     [ -z "$n_py" ] && "$p" -c "import http.server" >/dev/null 2>&1 && n_py=$p
 done
 if [ -n "$n_py" ]; then
-    "$n_py" "$root/tools/hook.py" "$n_port" "$n_got" >/dev/null 2>&1 &
+    n_script="$root/tools/hook.py"
+    [ "$win" = 1 ] && n_script=$(cygpath -m "$n_script")
+    "$n_py" "$n_script" "$n_port" "$n_got" >/dev/null 2>&1 &
     n_hook=$!
     n_hookwin=$(winpid "$n_hook")
     # (also where the test is ended in the middle; the app ends by itself once its folder is gone)
@@ -75,12 +78,12 @@ if [ -f "$n_app" ]; then
     check "... once: a second start ends" 0 "$(grep -c "tray:" "$work/n.out")"
     n_quiet=$("$bb" run -d --json --no-sync --label not-asked-for --sh "echo x" | job_of)
     "$bb" run -d --notify --no-sync --label asked-for --sh "echo smoke-secret-output" >/dev/null 2>&1
-    n_told "notify 1 title=Done: smoke . asked-for" "a job sent with --notify is told when it ended, though no bb waits for it"
+    n_told "notify 1 title=Done: smoke .*asked-for" "a job sent with --notify is told when it ended, though no bb waits for it"
     wait_for 30 in_state "$n_quiet" done >/dev/null
     n_click "note 1"
     n_told "open jobs:j-" "a click on the message opens the app at that job"
     "$bb" run --notify --no-sync --label breaks --sh "exit 3" >/dev/null 2>&1
-    n_told "title=Failed: smoke . breaks body=.*exit code 3" "one that failed says so"
+    n_told "title=Failed: smoke .*breaks body=.*exit code 3" "one that failed says so"
     # (the window says which job it shows while it has the keyboard)
     n_nap='sleep 3'
     [ "$win" = 1 ] && n_nap='ping -n 4 127.0.0.1 >nul'

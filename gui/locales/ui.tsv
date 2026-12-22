@@ -252,6 +252,7 @@ Am Limit beendet: {}	Stopped by a limit: {}
 Abgebrochen: {}	Cancelled: {}
 Fehlgeschlagen: {}	Failed: {}
 auf {}, nach {}	on {}, after {}
+bevor ein Gerät ihn nahm	before any machine took it
 , Exit-Code {}	, exit code {}
 {} Aufträge fertig	{} jobs done
 {} Aufträge fehlgeschlagen	{} jobs failed

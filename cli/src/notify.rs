@@ -82,7 +82,16 @@ pub fn window_file(dir: &str) -> String {
 }
 
 pub fn load(dir: &str) -> Settings {
-    j::load(&file(dir)).unwrap_or_default()
+    let path = file(dir);
+    // (a file that is replaced at this moment does not open for an instant)
+    for _ in 0..4 {
+        match j::load(&path) {
+            Some(s) => return s,
+            None if plat::file_exists(&path) == 0 => break,
+            None => plat::sleep_ms(20),
+        }
+    }
+    Settings::default()
 }
 
 /// Change the settings as the file holds them now (`bb`, the window and the symbol's menu all
