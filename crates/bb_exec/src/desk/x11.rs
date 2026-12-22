@@ -69,6 +69,12 @@ pub struct X11 {
     adopted: u8,
     /// the spare keycodes this put a character on, and the keysym (the last used last)
     spares: Vec<(u8, u32)>,
+    /// the first of the ids the server gives this connection for what it makes
+    ids: u32,
+    /// the clipboard's connection (clip.rs): the events the server sent, kept for events(); an
+    /// error of a request that wanted no answer is none then (it is about a window of another
+    /// program, which may be gone)
+    kept: Option<Vec<[u8; 32]>>,
 }
 
 /// how many spare keycodes hold characters at most
@@ -182,7 +188,7 @@ impl X11 {
         setup.extend_from_slice(&data);
         pad4(&mut setup);
         unix::send(&sock, &setup, &[])?;
-        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), class: 4, min_kc: 8, max_kc: 255, xtest: 0, xinerama: 0, kpk: 0, map: Vec::new(), held: 0, adopted: 0, spares: Vec::new() };
+        let mut x = X11 { sock, seq: 0, inbuf: Vec::new(), root: 0, width: 0, height: 0, bpp: 32, msb: false, masks: (0, 0, 0), class: 4, min_kc: 8, max_kc: 255, xtest: 0, xinerama: 0, kpk: 0, map: Vec::new(), held: 0, adopted: 0, spares: Vec::new(), ids: 0, kept: None };
         let end = bb_core::util::tick_ms() + 5_000;
         x.fill_to(8, end)?;
         let extra = u16_at(&x.inbuf, 6) as usize * 4;
@@ -198,6 +204,7 @@ impl X11 {
         }
         let (vendor, screens, formats) = (u16_at(&r, 24) as usize, r[28] as usize, r[29] as usize);
         x.msb = r[30] == 1;
+        x.ids = u32_at(&r, 12);
         (x.min_kc, x.max_kc) = (r[34], r[35]);
         let fmts = 40 + ((vendor + 3) & !3);
         let mut at = fmts + formats * 8;
@@ -244,6 +251,11 @@ impl X11 {
 
     /// QueryExtension -> its major opcode (0: the display has it not)
     fn extension(&mut self, name: &str) -> Result<u8, String> {
+        self.extension_events(name).map(|e| e.0)
+    }
+
+    /// as extension(), with the number of its first event
+    pub(super) fn extension_events(&mut self, name: &str) -> Result<(u8, u8), String> {
         let mut q = alloc::vec![98, 0];
         q.extend_from_slice(&(2 + (name.len() as u16).div_ceil(4)).to_le_bytes());
         q.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -251,7 +263,45 @@ impl X11 {
         q.extend_from_slice(name.as_bytes());
         pad4(&mut q);
         let rep = self.request(&q, true)?.unwrap_or_default();
-        Ok(if rep.get(8) == Some(&1) { rep.get(9).copied().unwrap_or(0) } else { 0 })
+        Ok(if rep.get(8) == Some(&1) { (rep.get(9).copied().unwrap_or(0), rep.get(10).copied().unwrap_or(0)) } else { (0, 0) })
+    }
+
+    /// a connection for the clipboard: the events that come are kept for events() -> it, the
+    /// root window, and the first id for what it makes
+    pub(super) fn open_for_events() -> Result<(X11, u32, u32), String> {
+        let mut x = X11::open()?;
+        x.kept = Some(Vec::new());
+        let (root, ids) = (x.root, x.ids);
+        Ok((x, root, ids))
+    }
+
+    /// its socket, to wait on beside others (events() reads what came)
+    pub(super) fn fd(&self) -> i32 {
+        self.sock.raw()
+    }
+
+    /// the events that came by now, without waiting
+    pub(super) fn events(&mut self) -> Result<Vec<[u8; 32]>, String> {
+        let end = bb_core::util::tick_ms() + 5_000;
+        while !self.inbuf.is_empty() || unix::ready(&[self.sock.raw()], 0)? != 0 {
+            self.fill_to(32, end)?;
+            // (an answer nobody waits for any more, a GenericEvent: read past)
+            let len = 32 + if matches!(self.inbuf[0] & 0x7f, 1 | 35) { u32_at(&self.inbuf, 4) as usize * 4 } else { 0 };
+            self.fill_to(len, end)?;
+            self.event();
+            self.inbuf.drain(..len);
+        }
+        Ok(self.kept.as_mut().map(core::mem::take).unwrap_or_default())
+    }
+
+    /// keep the event at the start of inbuf, if events are kept
+    fn event(&mut self) {
+        if let Some(k) = self.kept.as_mut()
+            && !matches!(self.inbuf[0] & 0x7f, 0 | 1 | 35)
+            && let Ok(e) = self.inbuf[..32].try_into()
+        {
+            k.push(e);
+        }
     }
 
     /// XineramaQueryScreens: where each screen lies in the root window (none where there is one,
@@ -299,7 +349,7 @@ impl X11 {
 
     /// Send a request; with `reply`, wait for its answer -- an error the server sent for it, or
     /// for one before it that wanted none, is Err (the first of them; all are read).
-    fn request(&mut self, req: &[u8], reply: bool) -> Result<Option<Vec<u8>>, String> {
+    pub(super) fn request(&mut self, req: &[u8], reply: bool) -> Result<Option<Vec<u8>>, String> {
         unix::send(&self.sock, req, &[])?;
         self.seq = self.seq.wrapping_add(1);
         if !reply {
@@ -318,7 +368,9 @@ impl X11 {
                     if seq == want {
                         return Err(earlier.unwrap_or(e));
                     }
-                    earlier.get_or_insert(e);
+                    if self.kept.is_none() {
+                        earlier.get_or_insert(e);
+                    }
                 }
                 1 => {
                     let len = 32 + u32_at(&self.inbuf, 4) as usize * 4;
@@ -342,6 +394,7 @@ impl X11 {
                     if code == 34 && self.inbuf[4] == 1 {
                         self.map.clear();
                     }
+                    self.event();
                     self.inbuf.drain(..32);
                 }
             }
@@ -349,7 +402,7 @@ impl X11 {
     }
 
     /// GetInputFocus as a roundtrip: everything before it is done (or refused)
-    fn sync(&mut self) -> Result<(), String> {
+    pub(super) fn sync(&mut self) -> Result<(), String> {
         self.request(&[43, 0, 1, 0], true).map(|_| ())
     }
 

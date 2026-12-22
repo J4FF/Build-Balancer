@@ -13,6 +13,7 @@
 //   Shot            a picture of a worker's screen, asked for by the main machine (its status)
 //   Input           the mouse and keyboard on a worker's screen, main machine -> worker
 //   LiveFrame       the live view of a worker's screen, worker -> main machine
+//   ClipReply       what became of a text pasted or copied in it, worker -> main machine
 //   FilesReply      the folder a worker shares: what is in it, files brought and taken
 //   Event           what happens to a job, worker -> main machine (the job's channel)
 //
@@ -394,6 +395,12 @@ impl WorkerStatus {
         self.since(0, 1, 16)
     }
 
+    /// whether text is pasted and copied in its live view (Input "paste", "copy"): a worker
+    /// from 0.1.16 on
+    pub fn knows_clip(&self) -> bool {
+        self.since(0, 1, 16)
+    }
+
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
     /// 0.1.8 on.  What it can do, not whether it has measured yet (has_load).
     pub fn knows_load(&self) -> bool {
@@ -493,7 +500,8 @@ record! {
     /// place is a pixel of the picture the main machine got (LiveFrame), `w` x `h` its size
     /// (0: the screen's own pixels, as in a full picture); the worker maps it onto its screen.
     pub struct Input {
-        /// "move", "down", "up", "click" (down and up), "wheel", "key", "text"
+        /// "move", "down", "up", "click" (down and up), "wheel", "key", "text" -- and "paste",
+        /// "copy" (ClipReply; to a worker that knows them only: WorkerStatus::knows_clip)
         pub kind: String,
         pub x: i32,
         pub y: i32,
@@ -510,8 +518,14 @@ record! {
         pub key: String,
         /// "ctrl", "shift", "alt", "super" (the Windows key, Command on a Mac)
         pub mods: Vec<String>,
-        /// "text": what to type
+        /// "text": what to type; "paste": what to paste
         pub text: String,
+        /// "paste", "copy": counted by the main machine, named again in the ClipReply
+        pub id: u64,
+        /// "paste": the text may be this old (ms: so long nobody can have copied anything at the
+        /// main machine).  What was copied on the worker's screen since is newer and is pasted
+        /// instead.  0: the text in any case
+        pub age: u64,
         /// the screen whose picture the place is in (LiveFrame::screen; 0: all of them, as a
         /// main machine before 0.1.13 has it): the worker maps it with that picture
         pub screen: u32,
@@ -536,6 +550,57 @@ pub fn key_known(key: &str) -> bool {
 pub const MODS: &[&str] = &["ctrl", "shift", "alt", "super"];
 /// the most characters one Input may type
 pub const INPUT_TEXT_MAX: usize = 4096;
+
+record! {
+    /// What became of a text that was to go from one clipboard into the other (Input "paste",
+    /// "copy"), as a message of its own among those of the live view (clip_message).  Nothing
+    /// tells of a clipboard that was not asked for this way.
+    ///   "paste"  `text` goes into the worker's clipboard, then the keys (`key`, `mods`; none:
+    ///            those its system pastes with) are pressed -- they are not when it could not
+    ///   "copy"   the keys are pressed, and what they put into the worker's clipboard comes
+    ///            back; without keys what is in it now
+    pub struct ClipReply {
+        pub session: String,
+        /// Input::id and Input::kind of what it answers
+        pub id: u64,
+        pub kind: String,
+        /// how many characters went over
+        pub chars: u64,
+        /// "copy": the text, its lines ended by \n
+        pub text: String,
+        /// "paste": the worker's clipboard had something newer (Input::age), which was pasted
+        pub kept: bool,
+        /// "copy": the keys copied nothing (or there is nothing in the clipboard), or nothing
+        /// that is text; "paste": there was no text to paste
+        pub nothing: bool,
+        /// why it was not done ("": it was)
+        pub error: String,
+    }
+}
+
+/// the most text that goes from one clipboard to the other at once (bytes of UTF-8)
+pub const CLIP_MAX: usize = 256 << 10;
+
+/// Whether `text` is small enough to go over: CLIP_MAX, and room in a message for what JSON
+/// makes of it (a control character is six there; the relay takes 1 MiB).
+pub fn clip_fits(text: &str) -> bool {
+    text.len() <= CLIP_MAX && text.bytes().map(|b| if b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t') { 6 } else { 2 }).sum::<usize>() <= 3 * CLIP_MAX
+}
+
+/// what a ClipReply's message begins with (a LiveFrame's begins with "{")
+const CLIP_MARK: u8 = b'c';
+
+pub fn clip_message(r: &ClipReply) -> Vec<u8> {
+    let mut m = alloc::vec![CLIP_MARK];
+    m.extend_from_slice(j::text(&r.to_json()).as_bytes());
+    m
+}
+
+/// a message of the live view (opened) as a ClipReply (None: it is a frame, or damaged)
+pub fn clip_message_read(m: &[u8]) -> Option<ClipReply> {
+    let (&CLIP_MARK, text) = m.split_first()? else { return None };
+    j::parse(text).and_then(|v| ClipReply::from_json(&v))
+}
 
 record! {
     /// One of a worker's screens (monitors) in the live view: where it lies in the picture of

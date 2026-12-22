@@ -8,6 +8,7 @@
 //   release()                     the desktop's session ends (the live view is over)
 //   close()                       the session of a single picture ends
 //   desktop_files()               what this leaves on the machine (cleanup.rs)
+//   clip::                        the desktop's clipboard (clip.rs), on a connection of its own
 //
 //   GNOME on Wayland   Mutter's remote desktop and screen cast (gnome.rs; the pictures by
 //                      PipeWire's own protocol, pw.rs)
@@ -27,6 +28,7 @@
 // unix.rs holds the system calls, dbus.rs the session bus, keys.rs the names of keys, xkb.rs
 // the keyboard layout a Wayland desktop gives its programs.
 
+pub mod clip;
 pub mod dbus;
 pub mod gnome;
 pub mod keys;

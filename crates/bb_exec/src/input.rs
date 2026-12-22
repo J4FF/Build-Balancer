@@ -108,6 +108,10 @@ pub fn deliver(acts: &[Act], pic: (u32, u32), place: Place) -> Result<(), String
     if acts.is_empty() {
         return Ok(());
     }
+    #[cfg(bb_fake_desk)]
+    if let Some(d) = crate::fake::dir() {
+        return crate::fake::input(&d, acts);
+    }
     // (a picture of one screen of several: its places lie in the picture of all of them)
     let shifted: Vec<Act>;
     let (acts, pic) = match place.full {

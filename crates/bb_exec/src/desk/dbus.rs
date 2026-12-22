@@ -407,6 +407,11 @@ fn sockets_of(address: &str) -> Vec<String> {
 }
 
 impl Bus {
+    /// its socket, to wait on beside others (drain() reads what came)
+    pub fn fd(&self) -> i32 {
+        self.fd.raw()
+    }
+
     /// the session bus of whoever is logged in on this display: the first of the sockets its
     /// address names that answers (none named: the one in the runtime folder)
     pub fn session() -> Result<Bus, String> {

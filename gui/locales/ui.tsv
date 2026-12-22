@@ -404,6 +404,24 @@ Ein Gerät nimmt höchstens {} Zeichen auf einmal: bitte kürzen oder in Teilen 
 Nach dem Text die Eingabetaste drücken – so führt ein Terminal den Befehl aus.	Press Enter after the text – that is how a terminal runs the command.
 Senden	Send
 Strg+C	Ctrl+C
+Text einfügen	Paste text
+Den Text aus der Zwischenablage hier dort einfügen, wie mit Strg+V. In einem Terminal: Strg+Umschalt+V über dem Bild.	Paste the text in the clipboard here over there, as with Ctrl+V. In a terminal: Ctrl+Shift+V over the picture.
+Text holen	Get text
+Den Text, der dort in der Zwischenablage ist, in die Zwischenablage hier holen – zum Beispiel, was dort mit der Maus kopiert wurde.	Get the text in the clipboard over there into the clipboard here – what was copied there with the mouse, for example.
+Erst ab Version 0.1.16: vorher dort das Update einspielen.	From version 0.1.16 on: install the update there first.
+Zwischenablage	Clipboard
+Nicht eingefügt: Der Text hat {}, auf einmal gehen höchstens {}.	Not pasted: the text has {}, and {} at most go at once.
+Nicht eingefügt: In der Zwischenablage hier ist kein Text.	Not pasted: there is no text in the clipboard here.
+Nicht eingefügt: {}	Not pasted: {}
+Nicht geholt: {}	Not fetched: {}
+Nicht geholt: Die Zwischenablage hier ist gerade belegt.	Not fetched: the clipboard here is in use just now.
+Das Gerät hat nicht gesagt, was aus dem Text geworden ist.	The machine did not say what became of the text.
+dort ist kein Text in der Zwischenablage	there is no text in the clipboard over there
+{} – kein Text kopiert	{} – no text copied
+{} Zeichen geholt	{} characters fetched
+{} Zeichen eingefügt	{} characters pasted
+eingefügt, was dort zuletzt kopiert wurde	pasted what was copied there last
+Text vom anderen Bildschirm	Text from the other screen
 # "Dateien": the folder a device shares
 {} Dateien und Ordner	{} files and folders
 Erst ab Version 0.1.14: vorher dort das Update einspielen.	From version 0.1.14 on: install the update there first.

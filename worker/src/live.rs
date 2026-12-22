@@ -16,6 +16,7 @@
 // after them comes at once.  They are used once: only by the run of the view the order names
 // (an order read again after a restart names one that is gone), each step while the view is
 // held (none after its stop), and a button the view holds down is let go at its end.
+// Text to be pasted and copied comes among them (clip.rs).
 // A fluid view (the order says "fluid": someone watches) goes another way: paint.rs makes of
 // each picture the pieces that changed, as good as the line carries them, and outbox.rs sends
 // them on a thread of its own while the next picture is taken (fluid_step).
@@ -37,6 +38,7 @@ use bb_exec::input::Act;
 use bb_exec::paint::{self, Painter};
 use bb_exec::screen::{self, Grab, Place, Shown};
 
+use crate::clip::{self, Clip};
 use crate::engine::Worker;
 use crate::outbox::Outbox;
 
@@ -231,6 +233,7 @@ fn run(w: &Arc<Worker>) {
     plat::mkdir(&shots);
     let scratch = plat::fs::join(&shots, "live.png");
     let mut s = Sent::default();
+    let mut clip = Clip::default();
     // a button whose release did not go out keeps this thread until then (tick_ms; 0: none)
     let mut retry_until = 0u64;
     // whether this thread served a view before the one it serves now
@@ -267,6 +270,13 @@ fn run(w: &Arc<Worker>) {
                     }
                     plat::log_warn("worker", "a mouse button the main machine pressed here is still held down: it is let go when the next live view starts");
                 }
+                // (a text pasted just now stays until the program has read it)
+                if clip.stays() && !w.stopping() {
+                    drop(v);
+                    wait(w, 200);
+                    continue;
+                }
+                clip.end();
                 // (the desktop's session for the view ends: GNOME's sharing sign goes, and
                 // GNOME and KDE let go of what it still held)
                 screen::release();
@@ -289,6 +299,7 @@ fn run(w: &Arc<Worker>) {
             }
             served = true;
             s = Sent { session: session.clone(), owed: true, busy_at: tick_ms(), ..Sent::default() };
+            clip.begin();
             let control = !w.cfg.lock().no_control;
             plat::log_info("worker", if control { "the main machine watches this screen live, and may use its mouse and keyboard (bb-worker config --control no stops that)" } else { "the main machine watches this screen live" });
         }
@@ -323,19 +334,22 @@ fn run(w: &Arc<Worker>) {
                     s.said_refused = true;
                     plat::log_info("worker", "the main machine wanted to use the mouse and keyboard here, and was refused: that is switched off here");
                 }
+                clip.refuse(w, &session, &events, &s.input_error);
             } else {
+                clip.steps(&events);
                 // (no picture yet: one, for the places to be mapped onto)
                 let pictured = match s.pictures.is_empty() {
                     false => Ok(()),
                     true => screen::grab_screen(&scratch, screen).map(|shown| noted(&mut s, &shown)),
                 };
-                match pictured.and_then(|()| take_steps(w, &session, &mut s, &events, inline)) {
+                match pictured.and_then(|()| take_steps(w, &session, &mut s, &mut clip, &events, inline)) {
                     Ok(()) => s.input_error.clear(),
                     Err(e) => {
                         if !s.said_failed {
                             s.said_failed = true;
                             plat::log_warn("worker", &format!("the main machine's mouse and keyboard did nothing here: {}", e));
                         }
+                        clip.refuse(w, &session, &events, &e);
                         s.input_error = e;
                     }
                 }
@@ -347,6 +361,9 @@ fn run(w: &Arc<Worker>) {
             }
         }
         if fluid {
+            if !no_control {
+                clip.tick();
+            }
             if s.again != again {
                 s.again = again;
                 s.painter.again();
@@ -526,8 +543,15 @@ fn send(w: &Worker, relay: &bb_core::client::Relay, channel: &str, aad: &[u8], f
 /// ends where it went, not on another screen).  `told`: the main machine names the screen of
 /// each step (it asked for the tiles inline, from 0.1.13 on) -- one before names none, and its
 /// steps are mapped with the picture shown last.
-fn take_steps(w: &Worker, session: &str, s: &mut Sent, events: &[Input], told: bool) -> Result<(), String> {
+fn take_steps(w: &Arc<Worker>, session: &str, s: &mut Sent, clip: &mut Clip, events: &[Input], told: bool) -> Result<(), String> {
     for e in events {
+        if clip::is(e) {
+            let (pic, place) = (s.pic, s.place);
+            if !clip.step(w, session, e, |k| deliver(w, session, s, &bb_exec::input::acts(core::slice::from_ref(k), pic)?, pic, place)) {
+                return Ok(());
+            }
+            continue;
+        }
         let pointer = !matches!(e.kind.as_str(), "key" | "text");
         let made_on = if !pointer {
             None

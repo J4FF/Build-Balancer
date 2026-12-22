@@ -240,7 +240,7 @@ mod imp {
     }
 
     /// whether this process runs in session 0, the system services' (it has no screen)
-    fn in_service_session() -> bool {
+    pub fn in_service_session() -> bool {
         let mut session = 0u32;
         // SAFETY: values and a live u32.
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) != 0 && session == 0 }
@@ -2202,6 +2202,12 @@ pub fn landlock(folders: &[String]) -> Result<u32, String> {
 #[cfg(windows)]
 pub fn screen(part: Option<[i32; 4]>) -> Result<(u32, u32, Vec<u8>), String> {
     imp::screen(part)
+}
+
+/// Windows: whether this process runs in session 0, the system services'
+#[cfg(windows)]
+pub fn in_service_session() -> bool {
+    imp::in_service_session()
 }
 
 /// Windows: the live view is over, what was kept for its pictures goes

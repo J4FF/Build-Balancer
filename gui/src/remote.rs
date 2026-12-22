@@ -12,7 +12,8 @@
 // shows the screen.  Above the picture: how many frames come a second, a button for each of
 // the machine's screens where it has several (and one for all of them, where its pictures
 // hold them together), and the keyboard row -- a line of text sent as a whole, with Enter
-// after it if wanted, and the keys a terminal needs most.
+// after it if wanted, and the keys a terminal needs most.  Text pasted and copied there goes
+// between the two clipboards: clip.rs.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -81,7 +82,9 @@ pub struct Remote {
     down: u32,
     focused: bool,
     /// a step was taken in this pass: the window is built once more to show it
-    pushed: bool,
+    pub pushed: bool,
+    /// text pasted and copied (clip.rs)
+    pub clip: crate::clip::State,
     /// what was typed in a row (for people), and when last (ui.now)
     typed: (u64, String),
     /// the line of text to send (the keyboard row), and whether Enter follows it
@@ -121,6 +124,7 @@ impl Remote {
             down: 0,
             focused: false,
             pushed: false,
+            clip: Default::default(),
             typed: (0, String::new()),
             line: String::new(),
             with_enter: 1,
@@ -164,7 +168,7 @@ impl Remote {
     /// one before still waits (proto::INPUT_TEXT_MAX characters at most: what a worker takes),
     /// and a release finds room where nothing else does -- one for each button -- so that no
     /// press is left held at the worker.
-    fn push(&mut self, e: Input, said: String) -> bool {
+    pub fn push(&mut self, e: Input, said: String) -> bool {
         let room = self.queue.len() < QUEUE_MAX || (e.kind == "up" && self.queue.len() < QUEUE_MAX + 3);
         let queued = match self.queue.last_mut() {
             Some(last) if last.kind == "text" && e.kind == "text" && last.text.chars().count() + e.text.chars().count() <= proto::INPUT_TEXT_MAX => {
@@ -185,6 +189,11 @@ impl Remote {
         self.last = said;
         self.pushed = true;
         queued
+    }
+
+    /// how much text waits to go (bytes)
+    pub fn waiting_text(&self) -> usize {
+        self.queue.iter().map(|e| e.text.len()).sum()
     }
 }
 
@@ -222,6 +231,7 @@ impl Gui {
             r.ver = 1;
             r.control = true;
             r.live = true;
+            r.clip.known = true;
             // (two screens side by side: the buttons for them show)
             let half = |x: i32, name: &str, primary: bool| LiveScreen { x, y: 0, width: 800, height: 900, name: String::from(name), primary };
             r.frame = LiveFrame { n: 1, time: now(), width: 1600, height: 900, screens: alloc::vec![half(0, "DISPLAY1", true), half(800, "DISPLAY2", false)], ..LiveFrame::default() };
@@ -274,6 +284,7 @@ impl Gui {
                 Ok(live) => match self.remote.as_mut().filter(|r| r.worker.id == live.worker.id && !r.live) {
                     Some(rm) => {
                         rm.control = live.control;
+                        rm.clip.known = live.clip;
                         rm.orders = Some(live.orders());
                         rm.live = true;
                         rm.error.clear();
@@ -292,6 +303,7 @@ impl Gui {
             match r {
                 Ok((live, frame, sf)) => match self.remote.as_mut().filter(|r| r.worker.id == live.worker.id && r.live) {
                     Some(rm) => {
+                        rm.clip_answers(ui, live.clips());
                         if let Some(f) = frame {
                             if f.error.is_empty() {
                                 if let Some(sf) = sf {
@@ -377,7 +389,8 @@ impl Gui {
         }
         let Some(rm) = self.remote.as_mut().filter(|r| !r.queue.is_empty() || r.want_screen.is_some()) else { return };
         if self.demo {
-            rm.queue.clear();
+            let events = core::mem::take(&mut rm.queue);
+            rm.clip_demo(ui, &events);
             if let Some(n) = rm.want_screen.take() {
                 rm.frame.screen = n;
             }
@@ -533,6 +546,7 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
             ui.infobar(id::REMOTE + 5, IB_INFO, t("Nur ansehen"), t("Wer an diesem Gerät sitzt, hat Maus und Tastatur für das Hauptgerät ausgeschaltet."));
         }
         if r.live && r.control {
+            r.clip_bar(ui);
             keyboard_row(ui, r);
         }
         // the screen, and over it what takes the mouse and keyboard
@@ -570,6 +584,8 @@ pub fn window(g: &mut Gui, ui: &mut Ui) {
                     (wx, wy) = (0, 0);
                     ui.repass();
                 }
+                // (the line of text has the keyboard: something may be copied out of it)
+                r.clip_here(ui.window_state(id::REMOTE) & UWS_ACTIVE != 0 && ui.focused() != id::REMOTE + 30);
                 if r.control && r.live {
                     take_input(ui, r, &sf, full, ev, x, y, pressed, released, held, wx, wy);
                     if core::mem::take(&mut r.pushed) {
@@ -637,6 +653,7 @@ fn keyboard_row(ui: &mut Ui, r: &mut Remote) {
             r.push(Input { kind: String::from("key"), key: String::from(key), mods: names, ..Input::default() }, said);
         }
     }
+    r.clip_buttons(ui);
     ui.box_end();
     if long {
         let max = format!("{}", proto::INPUT_TEXT_MAX);
@@ -732,7 +749,9 @@ fn take_input(ui: &mut Ui, r: &mut Remote, sf: &gfx::Surface, area: [i32; 4], ev
                 }
             }
             let said = key_text(&key, &names);
-            r.push(Input { kind: String::from("key"), key, mods: names, ..Input::default() }, said);
+            if !r.clip_keys(ui, vk, mods, &key, &names, &said) {
+                r.push(Input { kind: String::from("key"), key, mods: names, ..Input::default() }, said);
+            }
         }
         let text: String = ui.text_take(1024).into_iter().filter_map(char::from_u32).filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
         if !text.is_empty() {

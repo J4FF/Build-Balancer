@@ -11,6 +11,7 @@
 //   recv(fd, buf, fds)       what is there (0: the other end closed), descriptors appended
 //   ready(fds, ms)           which of them can be read (bit n: fds[n]), after ms at most
 //   read, pread              read(2) once; pread(2) from a place (a file others read, too)
+//   put, take                all of some bytes into a pipe, all a pipe brings: both with an end
 //   pipe(), eventfd_*        a pipe; an eventfd counted down and up
 //   Map::new(fd, at, len)    a shared mapping; its words read and written, and copied out
 //   readlink, uid, owner    a link's target, the user, the user a file belongs to
@@ -277,6 +278,53 @@ pub fn read(fd: &Fd, buf: &mut [u8]) -> Result<usize, String> {
             continue;
         }
         return if r < 0 { Err(err("reading", r)) } else { Ok(r as usize) };
+    }
+}
+
+/// Write all of `data` into the pipe `fd`; an other end that does not read is waited for until
+/// `ms` are over.
+pub fn put(fd: &Fd, data: &[u8], ms: u64) -> Result<(), String> {
+    let end = bb_core::util::tick_ms() + ms;
+    let mut at = 0usize;
+    while at < data.len() {
+        let left = end.saturating_sub(bb_core::util::tick_ms());
+        if left == 0 || poll(&[(fd.0, POLLOUT)], left as i32)? == 0 {
+            return Err(String::from("the other end does not read"));
+        }
+        // (a pipe that is ready takes PIPE_BUF bytes without waiting)
+        let part = &data[at..data.len().min(at + 4096)];
+        // SAFETY: part lives during the call.
+        let r = unsafe { syscall6(SYS_WRITE, fd.0 as usize, part.as_ptr() as usize, part.len(), 0, 0, 0) };
+        if r == EINTR || r == EAGAIN {
+            continue;
+        }
+        if r < 0 {
+            return Err(err("writing", r));
+        }
+        at += r as usize;
+    }
+    Ok(())
+}
+
+/// All the pipe `fd` brings until its other end is closed, within `ms` -> None when it is more
+/// than `max` bytes.
+pub fn take(fd: &Fd, max: usize, ms: u64) -> Result<Option<Vec<u8>>, String> {
+    let end = bb_core::util::tick_ms() + ms;
+    let mut out = Vec::new();
+    let mut buf = alloc::vec![0u8; 64 << 10];
+    loop {
+        let left = end.saturating_sub(bb_core::util::tick_ms());
+        if left == 0 || ready(&[fd.0], left as i32)? == 0 {
+            return Err(String::from("the other end did not send all of it in time"));
+        }
+        let n = read(fd, &mut buf)?;
+        if n == 0 {
+            return Ok(Some(out));
+        }
+        if out.len() + n > max {
+            return Ok(None);
+        }
+        out.extend_from_slice(&buf[..n]);
     }
 }
 
