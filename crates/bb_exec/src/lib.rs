@@ -1,8 +1,10 @@
 // bb_exec -- running a job on a machine, under the limits its owner set
 //
 //   sys     processors a process may use, priority, free memory, processor load, the process
-//           list (with dir.rs and desk/unix.rs the files with `unsafe`: system calls JFLib's platform
-//           layer has no use for)
+//           list (with dir, pty, console and desk/unix.rs the files with `unsafe`: system calls
+//           JFLib's platform layer has no use for)
+//   pty     a shell on a terminal of its own, for the main machine's terminal here
+//   console the terminal this program runs in, while it shows another machine's
 //   desk    Linux: the screen and its mouse and keyboard through the desktop's own ways
 //           (GNOME's remote desktop with PipeWire, KWin, X11)
 //   dir     the files of a folder with size and time, in one go (Windows: `unsafe` too)
@@ -21,6 +23,7 @@
 extern crate alloc;
 
 pub mod confine;
+pub mod console;
 #[cfg(target_os = "linux")]
 pub mod desk;
 pub mod dir;
@@ -28,6 +31,7 @@ pub mod input;
 pub mod load;
 pub mod run;
 pub mod paint;
+pub mod pty;
 pub mod screen;
 pub mod svc;
 pub mod sys;

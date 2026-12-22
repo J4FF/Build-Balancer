@@ -223,6 +223,8 @@ pub fn view_json(v: &WorkerView) -> Value {
     o.insert("files", j::s(&s.files));
     // whether `bb input` can use its mouse and keyboard (false: too old, or its owner said no)
     o.insert("control", Value::Bool(s.knows_live() && s.shots && s.control));
+    // whether `bb shell` can open a terminal there (false: too old, or its owner did not allow it)
+    o.insert("terminal", Value::Bool(s.knows_terminal() && s.terminal));
     o.insert("running", jobs(&s.running));
     o.insert("queued", jobs(&s.queued));
     // (more jobs wait there than its status names)

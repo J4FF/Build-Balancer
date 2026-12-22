@@ -26,7 +26,9 @@ mod pages;
 mod remote;
 mod rename;
 mod state;
+mod term;
 mod tr;
+mod vt;
 
 use ui::*;
 
@@ -70,6 +72,11 @@ pub mod id {
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     /// another name for a device: the pencil in its card, and 0x800 on the field, + 1 per device
     pub const RENAME: u32 = 0x37000;
+    /// the terminals: the buttons in the cards, + 1 per device, the switch on "Dieses Gerät",
+    /// and the windows (term.rs)
+    pub const TERM: u32 = 0x33000;
+    pub const TERM_SWITCH: u32 = 0x337FF;
+    pub const TERM_WINDOW: u32 = 0x33800;
     pub const FILEDLG: u32 = 0x10000;
     /// after how many days finished jobs go: a card of the settings
     pub const KEEP: u32 = 0x30000;
@@ -108,6 +115,7 @@ impl App for Gui {
         files::dialogs(self, ui);
         remote::window(self, ui);
         files::window(self, ui);
+        term::windows(self, ui);
     }
 
     fn command(&mut self, ui: &mut Ui, id: u32, arg: u32) -> bool {

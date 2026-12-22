@@ -10,6 +10,7 @@
 //                                 --auto yes: it lends by itself what the machine has free
 //   bb top WORKER [-f]            the worker's machine as a task manager shows it
 //   bb screenshot WORKER [-o FILE]  a picture of the worker's screen, as a PNG file here
+//   bb shell WORKER               a terminal there, or commands from standard input
 //   bb files WORKER [ls|put|get|mkdir]   the folder a worker shares: files there and back
 //   bb init                       make the current folder a project (writes buildbalancer.ini)
 //   bb run [options] COMMAND..    send the project to a worker, run COMMAND there, bring the outputs back
@@ -36,6 +37,7 @@ extern crate alloc;
 mod guide;
 mod mcp;
 mod run;
+mod terminal;
 
 use alloc::format;
 use alloc::string::String;
@@ -88,6 +90,9 @@ fn usage() -> String {
          \x20                                     bb-worker config --control); -o: a picture of the screen afterwards\n\
          \x20   click X Y [right|middle] [double]   down|up|move X Y   scroll X Y [NOTCHES, up positive; -3]\n\
          \x20   key KEY (enter, ctrl+s, alt+f4 ...)   type TEXT      X, Y: pixels of bb screenshot's picture\n\
+         bb shell WORKER                       a terminal on the worker, as its user (where its owner allows it:\n\
+         \x20                                     bb-worker config --terminal yes); commands also from a pipe:\n\
+         \x20                                     echo uptime | bb shell WORKER\n\
          bb files WORKER [ls [FOLDER]]         what is in the folder the worker shares (bb-worker config --files)\n\
          \x20   put FILE.. [--to FOLDER]    bring files and folders there    --replace: over what is there already\n\
          \x20   get NAME.. [-o FOLDER]      bring files and folders here     mkdir FOLDER: make one there\n\
@@ -177,6 +182,12 @@ fn main_cmd() -> i32 {
         "forget" => run::forget(rest),
         "clean" => run::clean(rest),
         "update" => update(rest),
+        "shell" => {
+            return terminal::shell(rest).unwrap_or_else(|e| {
+                err(&format!("bb: {}\n", e));
+                255
+            });
+        }
         "mcp" => {
             return match Cli::parse(rest, &["--config"], &[], false) {
                 Ok(c) => mcp::serve(&conf::config_dir(c.value("--config"))),

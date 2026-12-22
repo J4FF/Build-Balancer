@@ -5,6 +5,7 @@
 //   crypt    device keys, pair keys, sealed messages, the pairing code, encrypted blobs
 //   names    what a machine of the fleet may be called, and whose name for it counts
 //   proto    the records that travel: pairing, device lists, a worker's status, jobs, events
+//   shell    the main machine's terminal on a worker: its orders and what comes back
 //   client   the relay's HTTP interface from a program's side (TLS pinned to the relay's
 //            certificate, bearer token, long polls, blob packs)
 //   taken    who has a job that was offered to several workers
@@ -22,6 +23,7 @@ pub mod j;
 pub mod names;
 pub mod proto;
 pub mod taken;
+pub mod shell;
 pub mod util;
 
 pub use j::{Field, Json, Value};

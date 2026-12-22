@@ -46,8 +46,8 @@ use bb_worker::engine::not_paired;
 use bb_worker::settle::{self, SERVICE};
 use bb_worker::{cleanup, config, engine, host, join, load};
 
-const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files"];
-const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--files", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
+const VALUED: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files"];
+const KNOWN: &[&str] = &["--data", "--name", "--cpu", "--ram", "--disk", "--store", "--leave-running", "--main-may-set", "--auto", "--write-anywhere", "--screenshots", "--control", "--terminal", "--files", "--jobs", "--priority", "--keep-days", "--tags", "--tools", "--user", "--force", "--service", "--all", "--purge", "--no-run", "--as-root", "--check"];
 
 /// A command that did not work: said to the person who typed it, with its line breaks (the
 /// log has one line for a message).
@@ -71,6 +71,7 @@ fn usage() -> i32 {
          \x20                [--write-anywhere yes|no] may jobs write outside their folders (no: on Linux and macOS they cannot)\n\
          \x20                [--screenshots yes|no] may the main machine take a picture of this screen\n\
          \x20                [--control yes|no] may the main machine use its mouse and keyboard (live view)\n\
+         \x20                [--terminal yes|no] may the main machine open a terminal here (bb shell; no)\n\
          \x20                [--files FOLDER|yes|all|no] the folder the main machine may bring files to and\n\
          \x20                                  take them from (yes: \"Build Balancer\" in the downloads)\n\
          bb-worker status\n\

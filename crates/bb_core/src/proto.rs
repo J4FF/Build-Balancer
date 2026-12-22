@@ -294,6 +294,9 @@ record! {
         /// the main machine may use its mouse and keyboard in the live view (ORDER_LIVE; false:
         /// its owner switched that off, or a worker before 0.1.11)
         pub control: bool,
+        /// the main machine may open a terminal there (ORDER_SHELL; false: its owner did not
+        /// switch that on, or a worker before 0.1.16)
+        pub terminal: bool,
         /// the folder it shares with the main machine (ORDER_FILES): its path, "all" (every
         /// drive), or "" (none: its owner switched it off, or a worker before 0.1.14)
         pub files: String,
@@ -384,6 +387,11 @@ impl WorkerStatus {
         // (those it does not name: like the ones it does)
         let more = if self.queued.is_empty() { 0 } else { self.queued_more as u64 * queued / self.queued.len() as u64 };
         self.running.len() as u64 * 1000 + queued + more
+    }
+
+    /// whether it can give the main machine a terminal (ORDER_SHELL): a worker from 0.1.16 on
+    pub fn knows_terminal(&self) -> bool {
+        self.since(0, 1, 16)
     }
 
     /// Whether it knows the load of its machine and how to lend by itself: a worker from
@@ -876,6 +884,9 @@ pub const ORDER_LIVE: &str = "screen.live";
 ///   "stop"                     the order `id` is given up
 /// Known from 0.1.14 on.
 pub const ORDER_FILES: &str = "files";
+/// The main machine's terminal on the worker, where its owner switched that on
+/// (WorkerStatus::terminal): a shell::ShellOrder.  Known from 0.1.16 on.
+pub const ORDER_SHELL: &str = "shell";
 
 /// a job's states, in the order it passes through them
 pub const ST_SUBMITTED: &str = "submitted"; // sent to the relay, the worker has not answered yet

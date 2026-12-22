@@ -18,7 +18,8 @@
 //   input(&[Act], picture)            Windows, macOS: the mouse and keyboard (Linux: desk/,
 //                                     or input.rs runs ydotool)
 //
-// With dir.rs, desk/unix.rs and bb_sync's place.rs the only file of Build Balancer with `unsafe`:
+// With dir.rs, pty.rs, console.rs, desk/unix.rs and bb_sync's place.rs the only file of Build
+// Balancer with `unsafe`:
 // Windows calls through raw-dylib imports (no import libraries), Linux through the system calls
 // of rt::os and the files of /proc, macOS through libSystem.
 #![allow(unsafe_code)]
@@ -2181,6 +2182,12 @@ pub fn landlock_version() -> u32 {
     return imp::landlock_version();
     #[cfg(not(target_os = "linux"))]
     0
+}
+
+/// Linux: a file of /proc, or another small one whose size need not be known (1 MiB at most)
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc_file(path: &str) -> Option<Vec<u8>> {
+    imp::read_proc(path)
 }
 
 /// Linux: give up writing anywhere but below `folders`, for this thread and all it starts

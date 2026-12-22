@@ -116,7 +116,7 @@ pub struct Stuck {
 }
 
 /// a new LiveFrame::run: random, not 0 (none), and exact in any JSON reader
-fn new_run() -> u64 {
+pub fn new_run() -> u64 {
     let mut b = [0u8; 8];
     plat::fill_random(&mut b);
     (u64::from_le_bytes(b) & ((1 << 53) - 1)).max(1)
