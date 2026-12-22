@@ -245,6 +245,8 @@ pub struct Gui {
     pub act_task: Outcome<String>,
     pub ask_unpair: Shared<i32>,
     pub unpair_name: String,
+    /// another name for a device, being typed in its card (rename.rs)
+    pub rename: Option<crate::rename::Edit>,
     /// what another machine lends, being changed in its card
     pub offer_edit: Option<OfferEdit>,
     offer_task: Outcome<OfferSent>,
@@ -354,6 +356,7 @@ impl Gui {
             act_task: None,
             ask_unpair: Shared::new(0),
             unpair_name: String::new(),
+            rename: None,
             offer_edit: None,
             offer_task: None,
             offer_sent: Vec::new(),
@@ -719,7 +722,14 @@ impl Gui {
         // a drive that was switched off and holds nothing any more is forgotten
         cleanup::forget_given_up(c);
         // (never in the middle of the running worker's own change: config::lock)
-        if let Err(e) = config::lock(&self.worker_dir).and_then(|_held| config::save(&self.worker_dir, c)) {
+        let written = config::lock(&self.worker_dir).and_then(|_held| {
+            // (this page does not set the name: one the main machine gave meanwhile stays)
+            if let Some(there) = config::load(&self.worker_dir) {
+                c.name = there.name;
+            }
+            config::save(&self.worker_dir, c)
+        });
+        if let Err(e) = written {
             ui.toast(IB_ERROR, t("Nicht gespeichert"), &e, 0);
             return;
         }
@@ -1453,6 +1463,8 @@ impl Gui {
                 Ok(msg) => ui.toast(IB_SUCCESS, t("Erledigt"), &msg, 0),
                 Err(e) => ui.toast(IB_ERROR, t("Das hat nicht geklappt"), &e, 12_000),
             };
+            // (a list that was asked for before does not know of it yet)
+            self.fleet_task = None;
             self.refresh_fleet(ui);
             self.jobs_task = None;
             self.refresh_jobs(ui);

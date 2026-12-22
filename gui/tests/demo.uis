@@ -258,3 +258,37 @@ theme dark
 scale 150
 click #20
 shot target/shots/this-machine-dark-150.png
+
+# another name for a machine (0x37000 + its row: the pencil, 0x800 on: the field): Enter takes
+# it, Esc leaves it, and one that another machine has is refused
+theme light
+scale 100
+size 1040 960
+click #21
+click #225281
+expect #227329 focused
+shot target/shots/machine-rename.png
+type "Werkstatt PC"
+key enter
+expect text:"Werkstatt PC" exists
+expect text:"tower" missing
+expect #227329 missing
+click #225280
+type "anders"
+key esc
+expect #227328 missing
+expect text:"laptop" exists
+expect text:"anders" missing
+click #225282
+type "WERKSTATT pc"
+key enter
+expect #227330 exists
+key ctrl+a
+type " "
+key enter
+expect text:"a name needs more than blanks" exists
+expect #227330 exists
+click "Aktualisieren"
+expect #227330 missing
+expect text:"mini" exists
+expect_nowarn

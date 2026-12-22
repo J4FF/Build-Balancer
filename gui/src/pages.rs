@@ -746,6 +746,7 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
         worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v);
     }
     g.fleet = views;
+    g.rename_taken(ui);
 }
 
 fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
@@ -762,7 +763,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
         (BADGE_NEUTRAL, tf("offline seit {}", &[&dur_text(v.idle_secs as u64 * 1000)]))
     };
     ui.status_dot(kind);
-    ui.text(TS_SUBTITLE, &v.paired.name);
+    crate::rename::name(g, ui, (base - id::FLEET_ROW) / 64, &v.paired);
     ui.badge(kind, &label);
     ui.spacer(-1);
     let model = v.status.as_ref().map(|s| s.cpu_model.as_str()).filter(|m| !m.is_empty()).unwrap_or("");
@@ -1319,8 +1320,11 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
 /// the task needs is on none of the machines.
 fn task_warning(task: &Task, fleet: &[WorkerView]) -> Option<String> {
     let needs = Needs::parse(&task.needs).ok()?;
-    let named = |v: &&WorkerView| task.worker.is_empty() || task.worker == "auto" || v.paired.id == task.worker || v.paired.name.eq_ignore_ascii_case(&task.worker);
+    let named = |v: &&WorkerView| task.worker.is_empty() || task.worker == "auto" || v.paired.called(&task.worker);
     let asked: Vec<&WorkerView> = fleet.iter().filter(named).collect();
+    if let (true, Some(v)) = (asked.is_empty(), fleet.iter().find(|v| v.paired.before.iter().any(|b| bb_core::names::same(b, &task.worker)))) {
+        return Some(tf("„{}“ heißt jetzt „{}“ – in buildbalancer.ini so eintragen.", &[&task.worker, &v.paired.name]));
+    }
     if asked.is_empty() || asked.iter().any(|v| fleet::why_not(v, &needs, task.cpu, task.ram).is_none()) {
         return None;
     }

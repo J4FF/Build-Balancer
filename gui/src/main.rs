@@ -23,6 +23,7 @@ extern crate alloc;
 mod files;
 mod pages;
 mod remote;
+mod rename;
 mod state;
 mod tr;
 
@@ -64,6 +65,8 @@ pub mod id {
     pub const FILES_FAILED: u32 = 0x2C000;
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
+    /// another name for a device: the pencil in its card, and 0x800 on the field, + 1 per device
+    pub const RENAME: u32 = 0x37000;
     pub const FILEDLG: u32 = 0x10000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;

@@ -4,6 +4,7 @@
 //   bb pair                       add a worker: prints the command to run there, with a one-time code
 //   bb workers                    what every worker is, lends and does right now
 //   bb unpair WORKER
+//   bb rename WORKER NEW-NAME     what a worker is called here (it is told, and shows the same)
 //   bb limits WORKER [--cpu N] [--ram SIZE] [--disk SIZE] [--store DRIVE=SIZE] [--jobs N] [--priority P]
 //                                 what a worker lends, set from here (where its owner lets this machine);
 //                                 --auto yes: it lends by itself what the machine has free
@@ -72,6 +73,7 @@ fn usage() -> String {
          bb pair [--minutes N]                 add a worker (prints the command for that machine)\n\
          bb workers                            what the workers are, lend and do\n\
          bb unpair WORKER\n\
+         bb rename WORKER NEW-NAME             call a worker something else (blanks: in quotes)\n\
          bb limits WORKER [options]            what a worker lends; change it from here (where its owner lets you):\n\
          \x20   --cpu N|P%  --ram SIZE|P%  --disk SIZE|P% (in its data folder)  --jobs N  --priority low|normal\n\
          \x20   --store DRIVE=SIZE|off    a drive of its own   --no-wait   --timeout 30s\n\
@@ -148,6 +150,7 @@ fn main_cmd() -> i32 {
         "pair" => pair(rest, json),
         "workers" | "ls" => workers(rest),
         "unpair" => unpair(rest),
+        "rename" => rename(rest),
         "limits" => limits(rest),
         "top" => top(rest, json),
         "screenshot" | "screen" => screenshot(rest),
@@ -649,6 +652,28 @@ fn unpair(args: &[String]) -> CmdResult {
     let name = cli.pos.first().ok_or("bb unpair WORKER")?;
     let w = ops::unpair(&mut ctx, name)?;
     Ok(Reply::ok(format!("\"{}\" is removed: the relay no longer admits it.  (`bb-worker leave --purge` there removes what it kept.)\n", w.name), j::obj([("ok", Value::Bool(true)), ("removed", j::s(&w.name))])))
+}
+
+/// bb rename WORKER NEW-NAME: the name counts here at once; the worker is told where it can be
+fn rename(args: &[String]) -> CmdResult {
+    use bb_main::rename::Told;
+    let cli = parse(args, &[], &[], &[], false)?;
+    let mut ctx = ctx(&cli)?;
+    let [worker, new] = cli.pos.as_slice() else {
+        return Err(String::from("bb rename WORKER NEW-NAME   (a name with blanks in quotes: bb rename tower \"Office PC\")"));
+    };
+    let r = bb_main::rename::rename(&mut ctx, worker, new)?;
+    let name = &r.worker.name;
+    let mut text = if r.before == *name { format!("\"{}\" is its name already.  ", name) } else { format!("\"{}\" is called \"{}\" now.  ", r.before, name) };
+    text += &match &r.told {
+        Told::Now => String::from("It is told, and shows the same there.\n"),
+        Told::Later => String::from("It is offline and hears it when it is back.\n"),
+        Told::TooOld(v) => format!("That counts on this machine only: it runs version {}, which cannot be told a name yet.\n", v),
+        Told::Locked => String::from("That counts on this machine only: its owner keeps its settings to itself.\n"),
+        Told::Not(e) => format!("That counts on this machine, but the worker could not be told ({}).  Tell it again later:  bb rename \"{}\" \"{}\"\n", e, name, name),
+    };
+    let told = matches!(r.told, Told::Now | Told::Later);
+    Ok(Reply::ok(text, j::obj([("ok", Value::Bool(true)), ("id", j::s(&r.worker.id)), ("name", j::s(name)), ("before", j::s(&r.before)), ("told", Value::Bool(told))])))
 }
 
 fn init(args: &[String]) -> CmdResult {

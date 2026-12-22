@@ -313,6 +313,9 @@ fn config_cmd(cli: &Cli, dir: &str) -> i32 {
                 return fail(&e);
             }
             out(&format!("\"{}\" now lends:\n{}(a running worker takes this over within a few seconds)\n", c.name, config::offer_text(&c)));
+            if cli.value("--name").is_some() {
+                out(&format!("The name counts on this machine.  \"{}\" goes on calling it by the name it has there: `bb rename` there changes that one.\n", c.main_name));
+            }
             0
         }
         Ok(false) => {

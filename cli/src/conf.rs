@@ -4,7 +4,7 @@
 // --config DIR or the variable BB_CONFIG names another):
 //
 //   main.json          this machine's identity: relay, token, secret key, the fleet's data key
-//   workers.json       the paired workers with their public keys
+//   workers.json       the paired workers with their public keys, and what each is called here
 //   jobs/<id>.json     a job's record;  jobs/<id>.log  its output
 //   projects/<id>/known   what the last scan of a project hashed (so unchanged files are not read again)
 //
@@ -48,7 +48,11 @@ record! {
 record! {
     pub struct PairedWorker {
         pub id: String,
+        /// what it is called here, whatever it calls itself (bb_core::names)
         pub name: String,
+        /// the names it had here before, the newest first (rename::NAMES_KEPT): whoever still
+        /// uses one is told the new one
+        pub before: Vec<String>,
         /// its X25519 public key (hex)
         pub public: String,
         pub os: String,
@@ -205,10 +209,7 @@ impl Ctx {
 
     /// a paired worker by name or id (names compare without case)
     pub fn worker(&self, name: &str) -> Result<&PairedWorker, String> {
-        self.workers.iter().find(|w| w.id == name || w.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
-            let names: Vec<&str> = self.workers.iter().map(|w| w.name.as_str()).collect();
-            if names.is_empty() { String::from("no worker is paired yet: bb pair") } else { format!("no worker \"{}\"; paired: {}", name, names.join(", ")) }
-        })
+        self.workers.iter().find(|w| w.called(name)).ok_or_else(|| if self.workers.is_empty() { String::from("no worker is paired yet: bb pair") } else { crate::rename::unknown(self.workers.iter(), name) })
     }
 
     pub fn jobs_dir(&self) -> String {
@@ -224,7 +225,12 @@ impl Ctx {
     }
 
     pub fn load_job(&self, id: &str) -> Option<JobRec> {
-        bb_core::j::load::<JobRec>(&self.job_path(id, "json")).filter(|r| !r.id.is_empty())
+        let mut r = bb_core::j::load::<JobRec>(&self.job_path(id, "json")).filter(|r| !r.id.is_empty())?;
+        // (a worker that got another name since: the job says the one it can be found by now)
+        if let Some(w) = self.workers.iter().find(|w| w.id == r.worker_id) {
+            r.worker = w.name.clone();
+        }
+        Some(r)
     }
 
     /// every job record, newest first
