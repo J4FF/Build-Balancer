@@ -18,14 +18,14 @@ use crate::id;
 use crate::state::{self, Gui, Page};
 use crate::tr::{t, tf};
 
-fn card_begin(ui: &mut Ui, title: &str) {
+pub fn card_begin(ui: &mut Ui, title: &str) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
     if !title.is_empty() {
         ui.heading(2, TS_BODY_STRONG, title);
     }
 }
 
-fn card_end(ui: &mut Ui) {
+pub fn card_end(ui: &mut Ui) {
     ui.box_end();
     ui.spacer(12);
 }
@@ -1432,6 +1432,7 @@ pub fn settings(g: &mut Gui, ui: &mut Ui) {
     card_end(ui);
 
     if g.is_main() {
+        crate::notify::card(g, ui);
         card_begin(ui, t("Die anderen Geräte"));
         ui.text(TS_BODY | TX_SECONDARY | TX_WRAP, t("Unter „Geräte“ steht bei jedem Gerät seine Version. „Update einspielen“ dort lässt es die neue Version selbst holen und neu starten – ohne dass jemand hingehen muss."));
         card_end(ui);

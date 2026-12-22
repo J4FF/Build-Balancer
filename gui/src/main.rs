@@ -6,6 +6,8 @@
 //   BuildBalancer --demo                with made-up machines and jobs, nothing is contacted
 //   BuildBalancer --config DIR          the main machine's config folder (as `bb --config`)
 //   BuildBalancer --data DIR            the worker's data folder (as `bb-worker --data`)
+//   BuildBalancer --background          without a window: lend, show the symbol, tell (background.rs)
+//   BuildBalancer --open PAGE           at a page: jobs, jobs:<id>, fleet, settings
 //   BuildBalancer --shot FILE.png, --script FILE.uis ...   JFLib's test options (headless)
 //
 // Pages: "This machine" (what it lends, what runs, the projects kept here with one click to
@@ -20,11 +22,14 @@
 
 extern crate alloc;
 
+mod background;
 mod files;
+mod notify;
 mod pages;
 mod remote;
 mod state;
 mod tr;
+mod watch;
 
 use ui::*;
 
@@ -65,6 +70,8 @@ pub mod id {
     /// another folder for the main machine's files ("Dieses Gerät")
     pub const SHARE_FILEDLG: u32 = 0x1C000;
     pub const FILEDLG: u32 = 0x10000;
+    /// what is told (notify.rs): the card on the settings page
+    pub const NOTIFY: u32 = 0x34000;
     /// "Speichern unter …" of a picture of a worker's screen
     pub const SHOT_FILEDLG: u32 = 0x14000;
     /// the tick that refreshes what the pages show
@@ -112,6 +119,16 @@ impl App for Gui {
             UIC_DROP => {
                 self.files_dropped(ui);
                 true
+            }
+            // a later start handed its words over: a click on a message, on the symbol's menu
+            UIC_OPEN => {
+                self.open_asked(ui);
+                true
+            }
+            UIC_ACTIVE => {
+                self.notify.active = arg != 0;
+                self.say_window();
+                false
             }
             // a worker with running jobs is not closed by a slip of the hand
             UIC_CLOSE => self.close_asked(),
@@ -167,32 +184,12 @@ fn run() -> i32 {
     }
     tr::install();
     let args = base::Args(plat::args());
-    // Lending without a window: at login (autostart), or started by a window -- the worker of
-    // this machine, which goes on when the window closes.  After an update it starts itself
-    // again with the new version and takes its running jobs over.
+    // Without a window: at login (autostart), or started by a window -- the worker of this
+    // machine, which goes on when the window closes, the symbol in the notification area, and
+    // what tells the person at the main machine.  After an update it starts itself again with
+    // the new version and takes its running jobs over.
     if args.flag("--background") {
-        bb_update::at_start();
-        let dir = bb_core::util::abs_path(&args.value("--data").map(alloc::string::String::from).unwrap_or_else(bb_worker::config::default_dir));
-        let main_dir = bb_main::conf::config_dir(args.value("--config"));
-        // (the window's switch was turned off, or this machine lends nothing: nothing to do)
-        if base::Ini::load(&plat::fs::join(&main_dir, "app.ini")).get("worker", "lend") == Some("0") || bb_worker::config::load(&dir).is_none() {
-            return 0;
-        }
-        plat::log_levels(plat::LOG_INFO, plat::LOG_INFO);
-        // Lending starts at login from now on -- unless the owner switched that off in the
-        // window (or this runs on other folders than the machine's own: a test).
-        let own_folders = args.value("--data").is_none() && args.value("--config").is_none();
-        let wanted = base::Ini::load(&plat::fs::join(&main_dir, "app.ini")).get("worker", "autostart") != Some("0");
-        let exe = plat::current_exe().unwrap_or_default();
-        let entry_right = plat::autostart::autostart_get() && plat::autostart::autostart_entry().is_some_and(|e| e.contains(&exe) && e.contains("--background"));
-        if own_folders && wanted && !entry_right
-            && let Err(e) = plat::autostart::autostart_set(true, &["--background"])
-        {
-            plat::log_warn("worker", &alloc::format!("lending at login could not be set up: {}", e));
-        }
-        let again: alloc::vec::Vec<alloc::string::String> = plat::args().iter().skip(1).cloned().collect();
-        bb_worker::engine::follow_switch(&plat::fs::join(&main_dir, "app.ini"));
-        return bb_worker::engine::run_again(&dir, &again);
+        return background::run(&args);
     }
     // Started by the app itself after an update: the window that started this one is closing.
     // It holds the worker's data folder (and the claim to be the only window) until it is gone.
@@ -207,6 +204,8 @@ fn run() -> i32 {
     bb_update::at_start();
     let mut g = Gui::new(args.value("--config"), args.value("--data"), args.flag("--demo"));
     g.updated = updated.is_some();
+    g.notify.open = args.value("--open").map(alloc::string::String::from).unwrap_or_default();
+    g.notify.dry = args.flag("--script") || args.flag("--shot");
     ui::launch(&DESC.translated(), g, &style::STYLE)
 }
 

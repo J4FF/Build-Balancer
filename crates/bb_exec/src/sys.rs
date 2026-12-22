@@ -1223,6 +1223,30 @@ mod imp {
         fn signal(sig: c_int, handler: usize) -> usize;
         fn mach_timebase_info(info: *mut [u32; 2]) -> c_int;
         fn kill(pid: c_int, sig: c_int) -> c_int;
+        // (the Objective-C runtime: JFLib's plat links it for its windows)
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    /// NSApplicationActivationPolicyAccessory: no Dock icon, no menu bar of its own
+    const ACCESSORY: isize = 1;
+
+    pub fn no_dock_icon() {
+        // SAFETY: the main thread's NSApplication, which exists already; objc_msgSend is called
+        // with the types of the two methods: +sharedApplication, -setActivationPolicy:(NSInteger).
+        unsafe {
+            let class = objc_getClass(c"NSApplication".as_ptr());
+            if class.is_null() {
+                return;
+            }
+            let get: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = core::mem::transmute(objc_msgSend as *const c_void);
+            let app = get(class, sel_registerName(c"sharedApplication".as_ptr()));
+            if !app.is_null() {
+                let set: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> bool = core::mem::transmute(objc_msgSend as *const c_void);
+                set(app, sel_registerName(c"setActivationPolicy:".as_ptr()), ACCESSORY);
+            }
+        }
     }
 
     /// struct sigaction of <sys/signal.h> as the kernel takes it (handler, mask, flags)
@@ -2120,6 +2144,13 @@ pub fn restore_priority(old: u32) {
 /// for each thing it makes.  For threads that are busy for moments only.
 pub fn urgent() {
     imp::urgent()
+}
+
+/// Take this process's icon out of the Dock again (macOS: showing a symbol in the menu bar makes
+/// a process an application, which gets one).  On the main thread, after the symbol is there.
+pub fn no_dock_icon() {
+    #[cfg(target_os = "macos")]
+    imp::no_dock_icon();
 }
 
 /// memory programs can still get without swapping (0: unknown -- or none: mem_free() tells
