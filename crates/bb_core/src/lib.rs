@@ -7,6 +7,7 @@
 //   proto    the records that travel: pairing, device lists, a worker's status, jobs, events
 //   client   the relay's HTTP interface from a program's side (TLS pinned to the relay's
 //            certificate, bearer token, long polls, blob packs)
+//   taken    who has a job that was offered to several workers
 //
 // The relay never sees a key: everything it stores and passes on is sealed between the
 // machines that paired (docs/ARCHITECTURE.md).
@@ -20,6 +21,7 @@ pub mod crypt;
 pub mod j;
 pub mod names;
 pub mod proto;
+pub mod taken;
 pub mod util;
 
 pub use j::{Field, Json, Value};

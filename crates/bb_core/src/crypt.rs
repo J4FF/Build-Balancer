@@ -173,6 +173,11 @@ impl DataKey {
         }
     }
 
+    /// the key of short messages every machine of the fleet may read and write (taken.rs)
+    pub fn fleet_key(&self) -> [u8; 32] {
+        blake3::derive_key("build-balancer 2026 fleet message", &self.id_key)
+    }
+
     /// the id of a piece of content: keyed, so the relay cannot test a guess of a file against it
     pub fn id(&self, plain: &[u8]) -> [u8; 32] {
         blake3::keyed_hash(&self.id_key, plain)

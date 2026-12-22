@@ -7,6 +7,7 @@
 //   jobs    submit, follow, fetch, cancel
 //   rename  another name for a worker, and who is meant by a name
 //   records  the job records as a list that opens only what is new; old ones go by themselves
+//   shared  a job for the first of several workers that has room for it, and urgent ones
 //   ops     setup, pairing, unpairing, projects, cleaning up on workers, what they lend
 //   files   the folder a worker shares: files brought there and taken from there
 //   live    the live view of a worker's screen, with its mouse and keyboard
@@ -23,3 +24,4 @@ pub mod live;
 pub mod ops;
 pub mod rename;
 pub mod records;
+pub mod shared;

@@ -4,6 +4,8 @@
 //   config    the data folder: pairing, what is lent, workspaces
 //   join      pair with a main machine by a one-time code
 //   engine    Engine: the inbox, the scheduler, the limits, the status
+//   turns     which of the waiting jobs starts next
+//   shared    jobs offered to several workers: the first that has room for one runs it
 //   job       one job from sync to result
 //   host      a job's own process: starts it, holds it to its folders, outlives the worker
 //   load      the machine as a task manager shows it, and what it can lend by itself
@@ -29,6 +31,8 @@ mod outbox;
 pub mod load;
 mod rename;
 pub mod settle;
+pub mod shared;
 pub mod shot;
+pub mod turns;
 
 pub use engine::{Engine, Running, Sched, Worker};

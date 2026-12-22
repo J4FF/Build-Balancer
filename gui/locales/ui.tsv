@@ -39,6 +39,13 @@ Nicht gekoppelt	Not paired
 Erledigt	Done
 Auftrag unterwegs	Job on its way
 {} läuft auf {}.	{} runs on {}.
+{} geht an das erste freie von: {}.	{} goes to the first free of: {}.
+wartet auf das erste freie von: {}	waits for the first free of: {}
+kein Gerät	no machine
+vorgezogen	ahead of the others
+vorgezogen: kommt vor allen wartenden Aufträgen, die nicht eilig sind	urgent: goes before every waiting job that is not
+Vorziehen	Move ahead
+{} kommt jetzt vor allen wartenden Aufträgen, die nicht eilig sind.	{} now goes before every waiting job that is not urgent.
 Nicht gestartet	Not started
 noch nie	never
 gerade eben	just now

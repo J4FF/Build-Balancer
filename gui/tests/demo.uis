@@ -306,3 +306,11 @@ key enter
 expect #196609 enabled
 click #196609
 expect text:"In der Demo wird nichts verändert." exists
+
+# a job that waits for the first free of two devices, and the button that moves it ahead
+theme light
+scale 100
+click #22
+click #4100
+expect text:"wartet auf das erste freie von: laptop, tower" exists
+expect "Vorziehen" exists
