@@ -72,6 +72,13 @@ if [ -f "$n_app" ]; then
 
     # (the switch in the app's settings; the address stays)
     sed 's/"background": false/"background": true/' "$BB_CONFIG/notify.json" >"$work/n.json" && cat "$work/n.json" >"$BB_CONFIG/notify.json"
+    # (two machines: a job that names none waits at both, and its record does not say who took it)
+    join_as smoke-tell
+    "$bin/bb-worker$ext" run --data "$work/smoke-tell" >>"$work/smoke-tell.out" 2>&1 &
+    n_second=$!
+    n_both() { [ "$(online | grep -c .)" = 2 ] && echo yes; }
+    check "... beside a second worker" yes "$(wait_for 30 n_both)"
+    n_secondwin=$(winpid "$n_second")
     n_start
     n_told "set icon=.*No jobs on their way" "with it, it shows its symbol and what goes on"
     jfgui_TRAY_DRYRUN=1 "$n_app" --background --config "$BB_CONFIG" --data "$work/no-worker" >"$work/n.out" 2>&1
@@ -116,6 +123,11 @@ if [ -f "$n_app" ]; then
     check "started again, it tells nothing twice" 2 "$(n_count "tray: notify")"
     n_click "menu 6"
     wait_for 20 n_ended >/dev/null || stop "$n_pid" "$n_winpid"
+    exec 3>&2 2>/dev/null
+    stop "$n_second" "$n_secondwin"
+    wait "$n_second"
+    exec 2>&3 3>&-
+    "$bb" unpair smoke-tell >/dev/null 2>&1
 else
     echo "      (no $n_app: the app is not looked at)"
 fi

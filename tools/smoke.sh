@@ -147,6 +147,13 @@ else
     script='if [ -e ignored ]; then echo ignored-was-sent; else cat src/in.txt > out.txt; fi'
     slow='sleep 30'
 fi
+join_as() { # name, more options: pair another worker, in "$work/NAME"
+    "$bb" pair >"$work/pair-$1.out" 2>&1 &
+    pairing=$!
+    code=$(wait_for 20 sed -n 's/.*bb-worker join [^ ]* \([^ ]*\).*/\1/p' "$work/pair-$1.out") || die "bb pair printed no code" "$work/pair-$1.out"
+    "$bin/bb-worker$ext" join "127.0.0.1:$port" "$code" --data "$work/$1" --name "$1" --cpu 1 --ram 1G --disk 1G --priority normal --no-run >"$work/$1.out" 2>&1
+    wait "$pairing" 2>/dev/null
+}
 # The parts in tools/smoke.d: checks of one feature each, read into this script (so they have its
 # functions and this fleet: smoke-main, one worker smoke-worker, the project in "$work/proj").
 # A part leaves the fleet as it found it.

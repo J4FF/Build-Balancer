@@ -90,13 +90,6 @@ cp "$work/project.ini" "$ini"
 
 # ---- one command on several machines: a second worker, and one of another system that is never there
 
-join_as() { # name, more options: pair another worker, in "$work/NAME"
-    "$bb" pair >"$work/pair-$1.out" 2>&1 &
-    pairing=$!
-    code=$(wait_for 20 sed -n 's/.*bb-worker join [^ ]* \([^ ]*\).*/\1/p' "$work/pair-$1.out") || die "bb pair printed no code" "$work/pair-$1.out"
-    "$bin/bb-worker$ext" join "127.0.0.1:$port" "$code" --data "$work/$1" --name "$1" --cpu 1 --ram 1G --disk 1G --priority normal --no-run >"$work/$1.out" 2>&1
-    wait "$pairing" 2>/dev/null
-}
 join_as smoke-two
 "$bin/bb-worker$ext" run --data "$work/smoke-two" >>"$work/smoke-two.out" 2>&1 &
 two_pid=$!
