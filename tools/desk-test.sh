@@ -3,7 +3,9 @@
 # shows a desktop that runs here without a screen -- X11 (Xvfb), GNOME (Mutter) and KDE
 # (KWin) -- with an empty PATH, so that only the desktop's own way (crates/bb_exec/src/desk/)
 # can work: a picture of the screen, the pointer moved, a click, the wheel, keys and text, and
-# the desktop's session gone again when the view ends.
+# the desktop's session gone again when the view ends.  And text through the desktop's clipboard:
+# a second worker on the same desktop is the other program that finds what the first pasted, and
+# that copies what the app's remote control window (BuildBalancer, without a display) then has.
 #
 #   BB_DESK_TEST=1 tools/desk-test.sh FOLDER_WITH_THE_PROGRAMS
 #
@@ -171,6 +173,82 @@ steps() { # label, worker, the screen's size, whether the picture shows the poin
     ok "$1: a key with ctrl" "$bb" input "$2" key ctrl+a
 }
 
+# A second worker on the same desktop, beside worker_in's: another program there.
+second_in() { # name, the session's variables...
+    first_pid=$worker_pid
+    worker_in "$@"
+    second_pid=$worker_pid
+    worker_pid=$first_pid
+}
+second_ends() {
+    kill -9 "$second_pid" 2>/dev/null
+    wait "$second_pid" 2>/dev/null
+}
+# Text through the desktop's clipboard, from one program to another (crates/bb_exec/src/desk/
+# clip.rs both ways).  A pasted text stays in there for a few seconds only (worker/src/clip.rs):
+# the other one looks a little later with each try.
+handed_over() { # worker, the other one, a file with the text -> yes once the other one had it
+    for later in 0 1 1 2 2 3 3; do
+        "$bb" input "$1" paste - <"$3" >"$work/paste.out" 2>&1 &
+        paste_pid=$!
+        sleep "$later"
+        "$bb" input "$2" copy >"$work/copy.out" 2>"$work/copy.err"
+        wait "$paste_pid" || return 1
+        if cmp -s "$3" "$work/copy.out"; then
+            echo yes
+            return 0
+        fi
+    done
+    return 1
+}
+said() { tail -n 5 "$work/paste.out" "$work/copy.err" 2>/dev/null | sed 's/^/      | /'; }
+clips() { # label, worker, the other one
+    empty() { "$bb" input "$1" copy 2>&1 | grep "there is no text in the clipboard"; }
+    check "$1: an empty clipboard is read as one" 1 "$(empty "$2" | grep -c .)"
+    printf 'Gr\303\274\303\237e,\n1 + 1 = 2 \342\202\254\n' >"$work/text"
+    check "$1: a text is pasted, and another program finds it" yes "$(handed_over "$2" "$3" "$work/text")"
+    said
+    # (more than one message of the desktop's holds: X11 hands it over in parts)
+    awk 'BEGIN { for (i = 0; i < 3400; i++) printf "%06d 0123456789012345678901234567890123456789012345678901234567890\n", i }' >"$work/text-large"
+    check "$1: ... and one of 230 KB" yes "$(handed_over "$2" "$3" "$work/text-large")"
+    said
+    check "$1: ... and it is gone once the view is over" 1 "$(wait_for 15 empty "$3" | grep -c .)"
+    # Copied there, in the clipboard here: the app presses Ctrl+C in the view of the first
+    # worker while the other one puts another text into the clipboard, as the program with the
+    # keyboard would.  (The app's clipboard is its script's own: it runs without a display.)
+    [ -x "$bin/BuildBalancer" ] || {
+        skip "$1: copying in the remote control window (the app is not there)"
+        return
+    }
+    row=$((1100 + 64 * ($("$bb" workers --json | grep '"name"' | grep -n "\"$2\"" | cut -d: -f1) - 1)))
+    {
+        echo "size 1040 2400"
+        echo "wait real 2500"
+        echo "click #21"
+        echo "wait real 3000"
+        echo "click #$((row + 34))"
+        echo "wait real 6000"
+        echo "window 9000"
+        echo "click #9011"
+        for _ in 1 2 3 4 5 6 7 8; do
+            echo "key ctrl+c"
+            echo "wait real 2200"
+        done
+        echo "clip expect text"
+        echo "click #9030"
+        echo "key ctrl+v"
+        echo "expect #9030 text \"copied there\""
+    } >"$work/$2.uis"
+    (while [ ! -e "$work/$2.done" ]; do "$bb" input "$3" paste "copied there" >/dev/null 2>&1; done) &
+    copies_pid=$!
+    started "$copies_pid"
+    "$bin/BuildBalancer" --config "$BB_CONFIG" --data "$work/app" --script "$work/$2.uis" >"$work/app.out" 2>&1
+    check "$1: a text copied there is in the clipboard here" 0 $?
+    : >"$work/$2.done"
+    wait "$copies_pid" 2>/dev/null
+    [ "$fails" = 0 ] || tail -n 15 "$work/app.out" "$work/$2/logs/worker.log" | sed 's/^/      | /'
+}
+
 # --- X11: Xvfb with a cookie of its own (MIT-MAGIC-COOKIE-1), what reaches its root window
 # as xev tells it
 x11() {
@@ -203,6 +281,15 @@ x11() {
     # (H and ! with Shift; é is not on the keyboard's map: it is put on a spare key)
     check "X11: ... with Shift where the layout needs it" "yes yes" "$(wait_for 5 saw "keysym 0x48, H)") $(wait_for 5 saw "keysym 0x21, exclam)")"
     check "X11: ... and a character the layout has not" yes "$(wait_for 5 saw "keysym 0xe9, eacute)")"
+    second_in desk-x11-2 DISPLAY=:91 XAUTHORITY="$work/xauth" XDG_SESSION_TYPE=x11
+    clips X11 desk-x11 desk-x11-2
+    check "X11: the keys that paste reached the screen" yes "$(wait_for 5 saw "keysym 0x76, v)")"
+    # (and with a program that is not ours, where one is there)
+    if has xclip; then
+        printf 'from xclip' | on_x timeout 60 xclip -selection clipboard
+        check "X11: a text of xclip's" "from xclip" "$("$bb" input desk-x11 copy 2>&1)"
+    fi
+    second_ends
     worker_ends
 }
 
@@ -242,6 +329,9 @@ gnome() {
     else
         skip "GNOME: what reaches a window (wev is not installed, or its window did not come)" "$work/wev-gnome.out"
     fi
+    second_in desk-gnome-2 DBUS_SESSION_BUS_ADDRESS="$bus" WAYLAND_DISPLAY="$(display)" XDG_SESSION_TYPE=wayland
+    clips GNOME desk-gnome desk-gnome-2
+    second_ends
     # the view is over: its remote desktop session ends with it (the sharing sign goes) -- only
     # an answer of Mutter's counts
     sessions() {
@@ -298,6 +388,14 @@ kde() {
     else
         skip "KDE: what reaches a window (wev is not installed, or its window did not come)" "$work/wev-kde.out"
     fi
+    # shellcheck disable=SC2086
+    second_in desk-kde-2 WAYLAND_DISPLAY=wayland-desk $kde_vars
+    clips KDE desk-kde desk-kde-2
+    if has wl-copy; then
+        printf 'from wl-copy' | env -i HOME="$work/home" PATH="$PATH" XDG_RUNTIME_DIR="$run" WAYLAND_DISPLAY=wayland-desk timeout 60 wl-copy
+        check "KDE: a text of wl-copy's" "from wl-copy" "$("$bb" input desk-kde copy 2>&1)"
+    fi
+    second_ends
     if [ "$fails" != 0 ]; then
         echo "      what the worker, KWin and the window said:"
         tail -n 30 "$work/desk-kde.out" "$work/kwin.out" "$work/wev-kde.out" 2>/dev/null | sed 's/^/      | /'

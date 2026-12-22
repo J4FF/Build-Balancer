@@ -171,6 +171,30 @@ expect #9006 disabled
 click #9007
 expect #9006 enabled
 expect_nowarn
+# text pasted there with the keys, and what is copied there comes into the clipboard here (the
+# script's own: a run without a display leaves the machine's alone)
+clip text "Grüße"
+click #9011
+key ctrl+v
+expect text:"Zuletzt: 5 Zeichen eingefügt" exists
+key ctrl+c
+expect text:"Zuletzt: 27 Zeichen geholt" exists
+click #9030
+key ctrl+a
+key ctrl+v
+expect #9030 text "Text vom anderen Bildschirm"
+key ctrl+a
+key delete
+# ... and with the two buttons beside the keys
+click #221187
+expect text:"Zuletzt: 27 Zeichen geholt" exists
+clip text "Knopf"
+click #221186
+expect text:"Zuletzt: 5 Zeichen eingefügt" exists
+clip clear
+click #221186
+expect text:"Nicht eingefügt: In der Zwischenablage hier ist kein Text." exists
+expect_nowarn
 # files dropped on the picture go to that machine
 drop 400 400 C:/x/on-the-screen.txt
 close window 9000
