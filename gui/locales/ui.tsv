@@ -433,9 +433,9 @@ Anderer Ordner …	Another folder …
 Dafür wartet dieses Gerät an seinen privaten Adressen auf Port {} (TCP), nur auf „{}“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen.	For that this machine listens at its private addresses on port {} (TCP), for “{}” only. The system's firewall may ask about it once: allow it for private networks.
 direkt	direct
 über das Relay	through the relay
-Dateien gehen ohne Umweg über das Relay hin und zurück ({}).	Files go there and back without the detour through the relay ({}).
-Das Gerät erlaubt die direkte Verbindung, ist aber von hier nicht zu erreichen: Es ist in einem anderen Netzwerk, oder seine Firewall lässt sie nicht zu.	The machine allows the direct connection, but cannot be reached from here: it is in another network, or its firewall does not let it in.
-Im selben Netzwerk geht es direkt, wenn das Gerät es erlaubt: dort unter „Dieses Gerät“.	In the same network it goes directly if the machine allows it: there, under “This machine”.
+Dateien gehen ohne Umweg hin und zurück ({})	files go straight there and back ({})
+erlaubt es direkt, antwortet aber nicht an {}: Lässt die Firewall dort Verbindungen zu?	allows it directly, but does not answer at {}: does the firewall there let connections in?
+im selben Netzwerk: direkt geht es, wenn du es dort unter „Dieses Gerät“ erlaubst	in the same network: it goes directly once you allow it there under “This machine”
 Dieser Ordner geht nicht	This folder cannot be used
 Wieder die Downloads	Back to the downloads
 Dateien unterwegs	Files on their way

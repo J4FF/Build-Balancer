@@ -258,3 +258,19 @@ theme dark
 scale 150
 click #20
 shot target/shots/this-machine-dark-150.png
+
+# the direct way (0x38000): off until somebody wants it, and what it means is said once it is
+# on
+theme light
+scale 100
+click #20
+expect text:"Dafür wartet dieses Gerät an seinen privaten Adressen auf Port 7701 (TCP), nur auf „werkbank“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen." missing
+click #229376
+expect text:"Dafür wartet dieses Gerät an seinen privaten Adressen auf Port 7701 (TCP), nur auf „werkbank“. Die Firewall des Systems fragt vielleicht einmal danach: für private Netzwerke zulassen." exists
+shot target/shots/direct-switch.png
+click #229376
+# ... and on each machine's card which way files go there
+click #21
+expect text:"direkt" exists
+expect text:"über das Relay" exists
+shot target/shots/direct-way.png

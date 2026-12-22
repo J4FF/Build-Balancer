@@ -1,7 +1,7 @@
 // direct -- the way to a worker in the same network, without the relay (its side: the worker's
 // direct.rs)
 //
-//   look(ctx, views, fresh)      which workers can be reached that way (WorkerView::direct)
+//   look(ctx, views, fresh)      which workers can be reached that way (WorkerView::way)
 //   Soon::ask(ctx, view)         find the way to one while something else is done, and
 //   soon.end() -> Option<Relay>  ... the client that uses it: blobs and channels go straight to
 //                                the worker, and through the relay whatever does not
@@ -186,17 +186,35 @@ fn at(r: &Relay) -> String {
     String::from(r.address().trim_start_matches("https://"))
 }
 
-/// Say of each worker whether it is reached directly (WorkerView::direct: its address).  `fresh`:
-/// ask now; else what was found a moment ago counts.
+/// which way files go to a worker, as look() found it
+#[derive(Clone, Default, PartialEq)]
+pub struct Way {
+    /// where it is reached without the relay ("192.168.1.5:7701"; "": it is not)
+    pub at: String,
+    /// what its owner could do about that.  Only where it looks as if it would help: it is
+    /// online, and in this machine's network
+    pub help: Option<Help>,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Help {
+    /// allow the main machine to connect there
+    Allow,
+    /// it listens at this address and does not answer: something in between does not let it in
+    Blocked(String),
+}
+
+/// Find out which way files go to each worker (WorkerView::way).  `fresh`: ask now; else what
+/// was found a moment ago counts.
 pub fn look(ctx: &Ctx, views: &mut [WorkerView], fresh: bool) {
     let mut asked: Vec<(usize, Arc<Mutex<Option<Option<String>>>>)> = Vec::new();
     for (i, v) in views.iter_mut().enumerate() {
-        v.direct = String::new();
+        v.way = Way::default();
         let Some(a) = v.status.as_ref().filter(|_| v.online && v.admitted).and_then(|s| Ask::new(ctx, &v.paired, s)) else { continue };
         if !fresh {
             let seen = SEEN.lock().get(&a.worker).filter(|s| s.0 == a.key && tick_ms().saturating_sub(s.1) < if s.2.is_empty() { MISSED_SECS as u64 * 1000 } else { SEEN_MS }).map(|s| s.2.clone());
             if let Some(there) = seen {
-                v.direct = there;
+                v.way.at = there;
                 continue;
             }
         }
@@ -211,8 +229,18 @@ pub fn look(ctx: &Ctx, views: &mut [WorkerView], fresh: bool) {
         while out.lock().is_none() && tick_ms() < end {
             plat::sleep_ms(5);
         }
-        views[i].direct = out.lock().take().flatten().unwrap_or_default();
+        views[i].way.at = out.lock().take().flatten().unwrap_or_default();
     }
+    let mine = near::lan_addrs();
+    for v in views {
+        v.way.help = help(v, &mine);
+    }
+}
+
+fn help(v: &WorkerView, mine: &[IpAddr]) -> Option<Help> {
+    let s = v.status.as_ref().filter(|s| v.online && v.way.at.is_empty() && s.knows_direct())?;
+    let there = s.lan.iter().filter_map(|a| IpAddr::parse(a)).find(|a| mine.iter().any(|m| near::neighbours(a, m) && m != a))?;
+    Some(if s.direct_port == 0 { Help::Allow } else { Help::Blocked(format!("{}:{}", there, s.direct_port)) })
 }
 
 /// a way that is being looked for
@@ -328,16 +356,11 @@ fn to_relay(ctx: &Ctx, worker: &PairedWorker, tree: &TreeRef, job: &str, on: &mu
     }
 }
 
-/// What the owner of a worker could do so that files go straight there.  Only where it looks as
-/// if it would help: it is online, and in this machine's network.
+/// what to do so that files go straight to a worker, in words (Way::help)
 pub fn hint(v: &WorkerView) -> Option<String> {
-    let s = v.status.as_ref().filter(|s| v.online && v.direct.is_empty() && s.knows_direct())?;
-    let mine = near::lan_addrs();
-    let there = s.lan.iter().filter_map(|a| IpAddr::parse(a)).find(|a| mine.iter().any(|m| near::neighbours(a, m) && m != a))?;
-    Some(if s.direct_port == 0 {
-        String::from("in the same network as this machine: files would not go through the relay with `bb-worker config --direct yes` there (or the switch in the app)")
-    } else {
-        format!("listens at {}:{}, but does not answer there: is TCP port {} open in its firewall?  Everything goes through the relay meanwhile", there, s.direct_port, s.direct_port)
+    Some(match v.way.help.as_ref()? {
+        Help::Allow => String::from("in the same network as this machine: files would not go through the relay with `bb-worker config --direct yes` there (or the switch in the app)"),
+        Help::Blocked(at) => format!("listens at {}, but does not answer there: does its firewall let TCP connections to that port in?  Everything goes through the relay meanwhile", at),
     })
 }
 

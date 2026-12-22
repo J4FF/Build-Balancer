@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use bb_core::proto::{self, WorkerStatus};
 use bb_core::util::{ago_text, dur_text, now, size_text};
 use bb_main::conf::{JobRec, MainConfig, PairedWorker, Project, Task};
+use bb_main::direct::{Help, Way};
 use bb_main::fleet::{self, Needs, WorkerView};
 use bb_main::ops::{self, Pairing};
 use bb_worker::cleanup;
@@ -756,32 +757,29 @@ pub fn fleet(g: &mut Gui, ui: &mut Ui) {
     }
     let views: Vec<WorkerView> = core::mem::take(&mut g.fleet);
     for (i, v) in views.iter().enumerate() {
-        worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v, id::DIRECT_WAY + i as u32);
+        worker_card(g, ui, id::FLEET_ROW + i as u32 * 64, v);
     }
     g.fleet = views;
 }
 
-/// which way files go to a machine and back
-fn way_badge(ui: &mut Ui, id: u32, v: &WorkerView, s: &WorkerStatus) {
+/// which way files go to a machine and back, and what could be done about it
+fn way_text(ui: &mut Ui, v: &WorkerView, s: &WorkerStatus) {
     if !v.online || !s.knows_direct() {
         return;
     }
-    ui.box_begin(id, BOX_H, 0);
-    if !v.direct.is_empty() {
-        ui.badge(BADGE_OK, t("direkt"));
-        ui.tooltip(&tf("Dateien gehen ohne Umweg über das Relay hin und zurück ({}).", &[&v.direct]));
-    } else {
-        ui.badge(BADGE_NEUTRAL, t("über das Relay"));
-        ui.tooltip(if s.direct_port != 0 {
-            t("Das Gerät erlaubt die direkte Verbindung, ist aber von hier nicht zu erreichen: Es ist in einem anderen Netzwerk, oder seine Firewall lässt sie nicht zu.")
-        } else {
-            t("Im selben Netzwerk geht es direkt, wenn das Gerät es erlaubt: dort unter „Dieses Gerät“.")
-        });
-    }
-    ui.box_end();
+    let direct = !v.way.at.is_empty();
+    ui.badge(if direct { BADGE_OK } else { BADGE_NEUTRAL }, if direct { t("direkt") } else { t("über das Relay") });
+    let more = match &v.way.help {
+        _ if direct => tf("Dateien gehen ohne Umweg hin und zurück ({})", &[&v.way.at]),
+        Some(Help::Allow) => String::from(t("im selben Netzwerk: direkt geht es, wenn du es dort unter „Dieses Gerät“ erlaubst")),
+        Some(Help::Blocked(at)) => tf("erlaubt es direkt, antwortet aber nicht an {}: Lässt die Firewall dort Verbindungen zu?", &[at]),
+        None => return,
+    };
+    ui.next_size(-1, 0);
+    ui.text(TS_CAPTION | TX_SECONDARY | TX_ELLIPSIS, &more);
 }
 
-fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, way: u32) {
+fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
     let card = ui.box_rect();
     ui.box_begin(0, BOX_H | BOX_XCENTER, 8);
@@ -806,7 +804,7 @@ fn worker_card(g: &mut Gui, ui: &mut Ui, base: u32, v: &WorkerView, way: u32) {
     if let Some(s) = v.status.as_ref().filter(|s| !s.version.is_empty()) {
         ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
         ui.text(TS_CAPTION | TX_SECONDARY, &tf("Version {}", &[&s.version]));
-        way_badge(ui, way, v, s);
+        way_text(ui, v, s);
         if bb_update::newer(bb_core::VERSION, &s.version) && !bb_update::can_update_itself(&s.version) {
             // it would take the word and do nothing: only from 0.1.2 on a program knows it
             ui.text(TS_CAPTION | TX_SECONDARY, t("kann sich noch nicht selbst aktualisieren – dort einmal die Installationszeile ausführen"));
@@ -1621,9 +1619,9 @@ pub fn demo(g: &mut Gui) {
     tower.drives.push(proto::DriveOffer { path: String::from("E:/"), lent: 100 << 30, used: 0, free: 812 << 30, total: 931 << 30, there: true });
     tower.offer.disk += 100 << 30;
     g.fleet = alloc::vec![
-        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me), direct: String::new() },
-        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower), direct: String::from("192.168.1.20:7701") },
-        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None, direct: String::new() },
+        WorkerView { paired: paired("laptop", "linux"), admitted: true, online: true, idle_secs: 2, status: Some(me), way: Way { help: Some(Help::Allow), ..Way::default() } },
+        WorkerView { paired: paired("tower", "windows"), admitted: true, online: true, idle_secs: 4, status: Some(tower), way: Way { at: String::from("192.168.1.20:7701"), help: None } },
+        WorkerView { paired: paired("mini", "linux"), admitted: true, online: false, idle_secs: 5400, status: None, way: Way::default() },
     ];
     g.fleet_loaded = true;
     let job = |id: &str, worker: &str, state: &str, label: &str, cmd: &str, age: i64, ms: u64, exit: i64| JobRec {
