@@ -174,6 +174,27 @@ Einrichten schreibt eine Datei hinein, buildbalancer.ini – sonst nichts. Darin
 Als Projekt einrichten	Set up as a project
 Nicht eingerichtet	Not set up
 Automatisch	Automatic
+Auf allen Systemen	On every system
+Je ein passendes Gerät von jedem System, alle zugleich. Was zurückkommt, liegt danach je System in einem Ordner unter {}.	One fitting machine of every system, all at once. What comes back is then in a folder per system below {}.
+Auf allen Systemen: {}	On every system: {}
+Auf allen Geräten: {}	On every machine: {}
+Es läuft noch.	Still running.
+Überall geschafft.	Succeeded everywhere.
+Nicht überall geschafft.	Did not succeed everywhere.
+Aufträge unterwegs	Jobs on their way
+Auf {} Geräten zugleich; wie es läuft, steht hier auf der Seite.	On {} machines at once; how it goes is shown here on this page.
+passt gerade nicht oder ist nicht da	does not fit right now or is not there
+Kein Gerät mit diesem System ist gerade online und geeignet.	No machine with this system is online and suitable right now.
+Die Aufgabe hat keinen Befehl für dieses System.	The task has no command for this system.
+   ·   {} Dateien in {}	   ·   {} files in {}
+   ·   {} Dateien liegen am Relay	   ·   {} files are at the relay
+Ausgabe	Output
+Exit-Code {}	Exit code {}
+nicht gelaufen	not run
+ausgelassen	left out
+{} Dateien, je System in einem Ordner unter {}	{} files, in a folder per system below {}
+Was das Projekt braucht, richtet jedes Gerät einmal selbst ein, bevor dort der erste Auftrag läuft ([setup] in buildbalancer.ini, für {}).	Every machine sets up what the project needs by itself, once, before the first job runs there ([setup] in buildbalancer.ini, for {}).
+wird eingerichtet	being set up
 Ausführen auf	Run on
 Aufgaben von „{}“	Tasks of “{}”
 Noch keine. In buildbalancer.ini einen Abschnitt [task.NAME] mit „run = BEFEHL“ anlegen – oder unten einen Befehl direkt ausführen.	None yet. Add a section [task.NAME] with “run = COMMAND” to buildbalancer.ini – or run a command directly below.

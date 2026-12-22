@@ -10,7 +10,7 @@
 //
 // Pages: "This machine" (what it lends, what runs, the projects kept here with one click to
 // remove them), "Machines" (the workers of the main machine, adding one with a code), "Jobs",
-// "Project" (run a project's tasks), "Connect" (pair this machine or make it the main machine),
+// "Project" (run a project's tasks, on one machine or on one of every system), "Connect" (pair this machine or make it the main machine),
 // "Settings" (look for a newer version, install it with one click: the app starts again by
 // itself and the worker in it reconnects).
 // Texts are German in the source and English through locales/ui.tsv, as JFLib's apps do it.
@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod each;
 mod files;
 mod pages;
 mod remote;
@@ -47,6 +48,8 @@ pub mod id {
     pub const JOB_ROW: u32 = 4100; // one per job
     pub const PROJECT: u32 = 6000;
     pub const TASK_ROW: u32 = 6100; // + 2 per task
+    /// the last run on all systems: "Ergebnisse holen", + 1 per job
+    pub const EACH: u32 = 0x35000;
     pub const DIALOG: u32 = 7000;
     pub const SETTINGS: u32 = 8000;
     /// the window of the live view of a worker's screen ("Fernsteuern")

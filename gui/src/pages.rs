@@ -8,24 +8,25 @@ use alloc::vec::Vec;
 use bb_core::proto::{self, WorkerStatus};
 use bb_core::util::{ago_text, dur_text, now, size_text};
 use bb_main::conf::{JobRec, MainConfig, PairedWorker, Project, Task};
-use bb_main::fleet::{self, Needs, WorkerView};
+use bb_main::fleet::{self, WorkerView};
 use bb_main::ops::{self, Pairing};
 use bb_worker::cleanup;
 use bb_worker::config::{self, Config, Store};
 use ui::*;
 
+use crate::each;
 use crate::id;
 use crate::state::{self, Gui, Page};
 use crate::tr::{t, tf};
 
-fn card_begin(ui: &mut Ui, title: &str) {
+pub fn card_begin(ui: &mut Ui, title: &str) {
     ui.box_begin(0, BOX_V | BOX_CARD | PAD_16, 10);
     if !title.is_empty() {
         ui.heading(2, TS_BODY_STRONG, title);
     }
 }
 
-fn card_end(ui: &mut Ui) {
+pub fn card_end(ui: &mut Ui) {
     ui.box_end();
     ui.spacer(12);
 }
@@ -97,7 +98,7 @@ pub fn ago(time: i64) -> String {
     }
 }
 
-fn state_badge(state: &str) -> (u32, &'static str) {
+pub fn state_badge(state: &str) -> (u32, &'static str) {
     match state {
         proto::ST_DONE => (BADGE_OK, t("fertig")),
         proto::ST_FAILED => (BADGE_CRIT, t("fehlgeschlagen")),
@@ -106,6 +107,7 @@ fn state_badge(state: &str) -> (u32, &'static str) {
         proto::ST_CANCELLED => (BADGE_NEUTRAL, t("abgebrochen")),
         proto::ST_RUNNING => (BADGE_ACCENT, t("läuft")),
         proto::ST_SYNCING => (BADGE_INFO, t("Dateien kommen an")),
+        proto::ST_SETUP => (BADGE_INFO, t("wird eingerichtet")),
         proto::ST_COLLECTING => (BADGE_INFO, t("Ergebnisse gehen zurück")),
         proto::ST_QUEUED => (BADGE_NEUTRAL, t("wartet")),
         _ => (BADGE_NEUTRAL, t("abgeschickt")),
@@ -1266,7 +1268,7 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     };
 
     // where it runs
-    let mut names: Vec<String> = alloc::vec![String::from(t("Automatisch"))];
+    let mut names: Vec<String> = alloc::vec![String::from(t("Automatisch")), String::from(t("Auf allen Systemen"))];
     names.extend(g.fleet.iter().map(|v| v.paired.name.clone()));
     let items: Vec<&str> = names.iter().map(String::as_str).collect();
     ui.box_begin(0, BOX_H | BOX_XCENTER, 10);
@@ -1276,8 +1278,16 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     }
     ui.segmented(id::PROJECT + 10, &mut g.run_on, &items);
     ui.box_end();
+    if g.run_on == each::ALL {
+        ui.spacer(6);
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Je ein passendes Gerät von jedem System, alle zugleich. Was zurückkommt, liegt danach je System in einem Ordner unter {}.", &[bb_main::each::OUT_DIR]));
+    }
     ui.spacer(12);
-    let busy = g.run_task.is_some();
+    let busy = g.run_task.is_some() || g.each.busy();
+    let fresh = each::fresh(g);
+    if fresh {
+        each::card(g, ui);
+    }
 
     card_begin(ui, &tf("Aufgaben von „{}“", &[&p.name]));
     if p.tasks.is_empty() {
@@ -1285,7 +1295,10 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     }
     let mut start: Option<String> = None;
     for (i, task) in p.tasks.iter().enumerate() {
-        task_row(ui, id::TASK_ROW + i as u32 * 2, task, task_warning(task, &g.fleet), busy, &mut start);
+        task_row(ui, id::TASK_ROW + i as u32 * 2, task, task_warning(&p, task, &g.fleet), busy, &mut start);
+    }
+    if let Some(systems) = each::setup_systems(&p) {
+        ui.text(TS_CAPTION | TX_SECONDARY | TX_WRAP, &tf("Was das Projekt braucht, richtet jedes Gerät einmal selbst ein, bevor dort der erste Auftrag läuft ([setup] in buildbalancer.ini, für {}).", &[&systems]));
     }
     if busy {
         busy_row(ui, id::PROJECT + 11, t("Dateien werden verglichen und geschickt …"));
@@ -1293,6 +1306,9 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
     card_end(ui);
     if let Some(name) = start {
         g.run(ui, Some(name));
+    }
+    if !fresh {
+        each::card(g, ui);
     }
 
     card_begin(ui, t("Einen Befehl ausführen"));
@@ -1317,15 +1333,16 @@ pub fn project(g: &mut Gui, ui: &mut Ui) {
 /// What stands in a task's way before it is started: no machine can take it right now (None:
 /// one can, or the machines are not known yet).  The usual reason gets its own words -- a tool
 /// the task needs is on none of the machines.
-fn task_warning(task: &Task, fleet: &[WorkerView]) -> Option<String> {
-    let needs = Needs::parse(&task.needs).ok()?;
+fn task_warning(p: &Project, task: &Task, fleet: &[WorkerView]) -> Option<String> {
+    let needs = bb_main::each::needs(Some(p), &task.needs, !task.argv.is_empty() || !task.script.is_empty(), &task.systems).ok()?;
     let named = |v: &&WorkerView| task.worker.is_empty() || task.worker == "auto" || v.paired.id == task.worker || v.paired.name.eq_ignore_ascii_case(&task.worker);
     let asked: Vec<&WorkerView> = fleet.iter().filter(named).collect();
     if asked.is_empty() || asked.iter().any(|v| fleet::why_not(v, &needs, task.cpu, task.ram).is_none()) {
         return None;
     }
     let known: Vec<&WorkerStatus> = asked.iter().filter_map(|v| v.status.as_ref()).collect();
-    if let Some(tool) = needs.tools.iter().find(|tool| !known.is_empty() && !known.iter().any(|s| s.has_tool(tool))) {
+    if needs.setup.is_empty()
+        && let Some(tool) = needs.tools.iter().find(|tool| !known.is_empty() && !known.iter().any(|s| s.has_tool(tool))) {
         return Some(tf("Kein Gerät hat „{}“. Dort installieren – die Geräte finden es danach von selbst.", &[tool]));
     }
     Some(String::from(t("Gerade kann kein Gerät diese Aufgabe übernehmen – unter „Geräte“ steht, was fehlt.")))
@@ -1336,8 +1353,12 @@ fn task_row(ui: &mut Ui, base: u32, task: &Task, warning: Option<String>, busy: 
     ui.next_size(-1, 0);
     ui.box_begin(0, BOX_V, 2);
     ui.text(TS_BODY_STRONG, &task.name);
-    let cmd = if task.script.is_empty() { task.argv.join(" ") } else { task.script.clone() };
-    let mut line = cmd;
+    let text = |argv: &[String], script: &str| if script.is_empty() { argv.join(" ") } else { String::from(script) };
+    let mut line = text(&task.argv, &task.script);
+    for c in &task.systems {
+        // (what a system runs instead of it)
+        line += &format!("{}{}: {}", if line.is_empty() { "" } else { "   ·   " }, each::system_name(&c.os), text(&c.argv, &c.script));
+    }
     if !task.needs.is_empty() {
         line += &tf("   ·   braucht {}", &[&task.needs]);
     }
@@ -1604,13 +1625,22 @@ pub fn demo(g: &mut Gui) {
         exit,
         ..JobRec::default()
     };
+    // the tests on every system at once: Linux went well, Windows did not, and no Mac is there
+    let of_run = |mut r: JobRec, system: &str| {
+        (r.system, r.each, r.batch, r.project_id) = (String::from(system), String::from(bb_main::each::OS), String::from("b-demo000001"), String::from("p-kritzel0001"));
+        r.absent = alloc::vec![bb_main::conf::Absent { system: String::from("macos"), worker: String::new(), why: String::from("no machine for it: mac offline for 3h"), missing: true }];
+        r
+    };
+    g.each = each::Runs::with_tail("j-7wn4c8x2ks", "test canvas::undo_after_resize ... FAILED\n\nfailures:\n    canvas::undo_after_resize\n\ntest result: FAILED. 212 passed; 1 failed; 0 ignored");
     g.jobs = alloc::vec![
         job("j-k7m2x9pq4d", "laptop", proto::ST_RUNNING, "linux-release", "cargo build --release", 95, 0, -1),
         job("j-4tq8hw2mzc", "tower", proto::ST_DONE, "windows-release", "cargo build --release", 900, 221_000, 0),
         job("j-9dfx3k7vbn", "laptop", proto::ST_FAILED, "tests", "cargo test --workspace", 4200, 512_000, 101),
+        of_run(job("j-7wn4c8x2ks", "tower", proto::ST_FAILED, "tests", "cargo test --workspace", 7500, 187_000, 101), "windows"),
+        of_run(job("j-3fz9p6t5rb", "laptop", proto::ST_DONE, "tests", "cargo test --workspace", 7500, 96_000, 0), "linux"),
         job("j-2c5m8r6jpa", "tower", proto::ST_KILLED, "", "python tools/big_bake.py", 90_000, 61_000, 1),
     ];
-    g.jobs[3].error = String::from("memory limit: the jobs held 17.2 GiB of the 16.0 GiB this worker lends");
+    g.jobs[5].error = String::from("memory limit: the jobs held 17.2 GiB of the 16.0 GiB this worker lends");
     g.job_sel = String::from("j-4tq8hw2mzc");
     g.job_log = String::from(DEMO_LOG);
     g.project_dir = String::from("C:/Projekte/kritzel");
@@ -1624,6 +1654,7 @@ pub fn demo(g: &mut Gui) {
             task("windows-release", "cargo build --release", "os=windows tool=cargo", "target/release/kritzel.exe"),
             task("tests", "cargo test --workspace", "cpu>=4", "")
         ],
+        setup: ["windows", "linux"].map(|os| (String::from(os), proto::Setup { script: String::from("sh tools/setup.sh"), ..Default::default() })).to_vec(),
         ..Project::default()
     });
     let _ = ago_text;
