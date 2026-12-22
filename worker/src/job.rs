@@ -718,8 +718,9 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
         env.push((k, Some(v)));
     }
     // held to the job's folders where this machine can do that and its owner did not let jobs
-    // write anywhere: the workspace (its temporary files in it), the tool cache, the job's folder
-    let writable = if anywhere || bb_exec::confine::kind().is_empty() { Vec::new() } else { alloc::vec![wsd.clone(), cache.clone(), String::from(jd)] };
+    // write anywhere: the workspace (its temporary files in it), the tool cache -- and the job's
+    // folder, once the project's setup is through (setup.rs, step)
+    let mut writable = if anywhere || bb_exec::confine::kind().is_empty() { Vec::new() } else { alloc::vec![wsd.clone(), cache.clone()] };
     // what the project needs here, before its first job
     let at = setup::At { w, r, em, jd, place, wsd: &wsd, tree: &tree_dir, cache: &cache, env: &env, low_priority, writable: &writable };
     let (tools, (out_len, relayed)) = match setup::ensure(&at, done)? {
@@ -727,6 +728,9 @@ fn execute(w: &Worker, r: &Running, em: &Emitter, jd: &str, place: &Place, done:
         setup::Ready::Over => return Ok(Flow::Ended),
         setup::Ready::HandedOver => return Ok(Flow::HandedOver),
     };
+    if !writable.is_empty() {
+        writable.push(String::from(jd));
+    }
     for (k, v) in setup::variables(&cache, tools) {
         env.retain(|(x, _)| *x != k);
         env.push((k, Some(v)));

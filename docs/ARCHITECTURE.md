@@ -409,7 +409,7 @@ A job's folder on the worker (`<worker data>/jobs/<job id>/`) says where the job
 | `offer.json` | when a copy of a shared job arrives | nobody's yet; `spec.json` takes its place when this worker has it |
 | `spec.json` | when the worker accepts the job, before it is queued | the job is this worker's; an order delivered twice is recognised by it |
 | `started` | when the job gets its processors | from here on it cannot simply be run again |
-| `setup/` | while the project is set up | the host files of the setup, as those of the job; `going` marks one in progress |
+| `setup/` | while the project is set up | the host files of the setup, as those of the job, in a folder for each step (`1` the check, `2` the script, `3` the check again); `going` marks one in progress |
 | `out.log` | while it runs | all of its output (the relay gets it in pieces, 32 MiB at most) |
 | `host.json`, `host.pid`, `child.pid`, `stream.bin`, `exit` | by the worker and the job's host | the command in its host (above) |
 | `running.json` | while the command runs, every few seconds | where the worker stands with it: processors, memory, time limit, how far the output was read and sent, a stop it asked for (`job::RunInfo`) |
@@ -567,7 +567,9 @@ caches") and is never busy while no job runs.
 **A project's `[setup]`** travels with every job (`JobSpec::setup`: shell, script, check,
 timeout -- the one for the worker's system). The worker (`worker/src/setup.rs`) runs it before
 the job's command, on the job's processors, through a host process like a job's, with the same
-limits and folders and 30 minutes of its own unless it names a limit (`SETUP_SECS`; the check 5).
+limits and 30 minutes of its own unless it names a limit (`SETUP_SECS`; the check 5). It may write
+where a job may but for the job's folder, of which each step has a part of its own: what one
+leaves running cannot change what the next host is told to start.
 The check goes first: where it ends with 0, nothing runs. After the script it runs again, and a
 setup that did not bring what it looks for ends the job as `error`. That a setup ran is written
 in two places, `<slot>/setup.json` and `c-tools/shared/setup/<project id>.json`, with a hash of
