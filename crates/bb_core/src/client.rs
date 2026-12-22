@@ -120,12 +120,24 @@ pub struct Relay {
     base: Url,
     pin: Option<[u8; 32]>,
     auth: String,
-    session: Mutex<Session>,
+    session: Mutex<Kept>,
     seen: Arc<Mutex<Option<[u8; 32]>>>,
     /// a worker's own server: how this side signs in there
     who: Option<Identity>,
     near: Option<Box<dyn Near>>,
 }
+
+/// the kept-alive connection, and when it was last used (tick_ms)
+struct Kept {
+    client: Client,
+    session: Session,
+    used: u64,
+}
+
+/// A connection that rested this long (ms) is not used again.  The relay closes one after 20 s
+/// without a request, and what was sent into it then is lost; a message is not sent twice, since
+/// it may have arrived.  (One rests while the files of a job go directly to the worker, say.)
+const REST_MS: u64 = 10_000;
 
 /// how long a worker's server in the same network may take for the connection, and for any read
 /// or write (ms): the relay is there as well, so nobody waits long
@@ -179,7 +191,8 @@ impl Relay {
         (client.connect_ms, client.timeout_ms) = if who.is_some() { (NEAR_CONNECT_MS, NEAR_TIMEOUT_MS) } else { (8000, 90_000) };
         client.max_body = 96 << 20;
         client.user_agent = format!("build-balancer/{}", crate::VERSION);
-        Relay { session: Mutex::new(Session::new(client, base.clone())), base, pin, auth, seen, who, near: None }
+        let kept = Kept { session: Session::new(client.clone(), base.clone()), client, used: 0 };
+        Relay { session: Mutex::new(kept), base, pin, auth, seen, who, near: None }
     }
 
     /// The relay's info for a first contact (setup, pairing).  A relay that does not answer
@@ -217,7 +230,14 @@ impl Relay {
         if !body.is_empty() {
             h.set("Content-Type", if json { "application/json" } else { "application/octet-stream" });
         }
-        let r = match self.session.lock().request(method, target, &h, body, 96 << 20) {
+        let mut kept = self.session.lock();
+        if crate::util::tick_ms().saturating_sub(kept.used) > REST_MS {
+            kept.session = Session::new(kept.client.clone(), self.base.clone());
+        }
+        let r = kept.session.request(method, target, &h, body, 96 << 20);
+        kept.used = crate::util::tick_ms();
+        drop(kept);
+        let r = match r {
             Ok(r) => r,
             Err(e) => return fail(0, format!("{}", e)),
         };

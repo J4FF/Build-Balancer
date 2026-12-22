@@ -60,6 +60,8 @@ use crate::store::Store;
 
 /// connections served at once at one address
 const THREADS: usize = 12;
+/// TLS's name for a message that does not belong there (RFC 8446 6.2)
+const UNEXPECTED_MESSAGE: u8 = 10;
 /// how long a stranger may take over the handshake
 const LOGIN_MS: u32 = 5000;
 /// so many wrong logins from one address, and it is not listened to for BAD_MS
@@ -468,9 +470,11 @@ fn login(d: &Arc<Direct>, id: &Identity, main: [u8; 32]) -> Wrap {
                 d.wrong(ip);
                 None
             }
-            // (no certificate, or no TLS at all; one that went away, or that does not know this
-            // worker's certificate any more, did nothing wrong)
-            Err(TlsError::Alert(..)) => {
+            // (no certificate, or no TLS at all.  One that went away did nothing wrong, nor did one
+            // that does not know this worker's certificate -- a main machine that looks for another
+            // worker at this address, say: it ends the handshake with an alert in the clear, which
+            // is an UNEXPECTED_MESSAGE here)
+            Err(TlsError::Alert(a, _)) if a != UNEXPECTED_MESSAGE => {
                 d.wrong(ip);
                 None
             }
