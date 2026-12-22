@@ -3,14 +3,14 @@
 
 ini="$work/proj/buildbalancer.ini"
 cp "$ini" "$work/project.ini"
-# the setup of these checks writes a little program into the tools' cache, and a line into a
-# file there for every time it runs; NUMBER makes it another setup, SECONDS lets it take a while
+# the setup of these checks writes a little program into the tools' cache, and into a file there
+# a line when it starts and one when it ends; NUMBER makes it another setup, SECONDS lets it take a while
 setup_ini() { # number, seconds [, more lines of the section]
     cp "$work/project.ini" "$ini"
     if [ "$win" = 1 ]; then
-        printf '\n[setup]\nsh = ping -n %s 127.0.0.1 >nul && echo @echo set-up-%s>"%%BB_CACHE%%\\bin\\bbhello.cmd" && echo run-%s>>"%%BB_CACHE%%\\ran.txt"\n' "$(($2 + 1))" "$1" "$1" >>"$ini"
+        printf '\n[setup]\nsh = echo start-%s>>"%%BB_CACHE%%\\ran.txt" && ping -n %s 127.0.0.1 >nul && echo @echo set-up-%s>"%%BB_CACHE%%\\bin\\bbhello.cmd" && echo run-%s>>"%%BB_CACHE%%\\ran.txt"\n' "$1" "$(($2 + 1))" "$1" "$1" >>"$ini"
     else
-        printf '\n[setup]\nsh = sleep %s; printf "#!/bin/sh\\necho set-up-%s\\n" >"$BB_CACHE/bin/bbhello"; chmod +x "$BB_CACHE/bin/bbhello"; echo run-%s >>"$BB_CACHE/ran.txt"\n' "$2" "$1" "$1" >>"$ini"
+        printf '\n[setup]\nsh = echo start-%s >>"$BB_CACHE/ran.txt"; sleep %s; printf "#!/bin/sh\\necho set-up-%s\\n" >"$BB_CACHE/bin/bbhello"; chmod +x "$BB_CACHE/bin/bbhello"; echo run-%s >>"$BB_CACHE/ran.txt"\n' "$1" "$2" "$1" "$1" >>"$ini"
     fi
     [ -z "${3:-}" ] || printf '%s\n' "$3" >>"$ini"
 }
@@ -50,7 +50,7 @@ printf '\n[setup]\nsh = echo no-such-luck && exit 3\n' >>"$ini"
 "$bb" run -q --json --sh "echo the-job-ran" >"$work/setup.json" 2>/dev/null
 check "a setup that fails ends the job with an error" 1 $?
 check "the error names the setup and its exit code" 1 "$(grep -c '"error": "the project.s setup failed on this machine (exit code 3)' "$work/setup.json")"
-check "its output is in the job's log, the job's own is not there" "1 0" "$(grep -c 'no-such-luck\\' "$work/setup.json") $(grep '"log_tail"' "$work/setup.json" | grep -c the-job-ran)"
+check "its output is in the job's log, the job's own is not there" "1 0" "$(grep -c 'no-such-luck *["\\]' "$work/setup.json") $(grep '"log_tail"' "$work/setup.json" | grep -c the-job-ran)"
 
 # a check that still finds nothing afterwards is an error
 setup_ini 4 0 "check = exit 1"
@@ -84,7 +84,8 @@ sleep 1
 start_worker
 "$bb" wait "$a" --timeout 1m >/dev/null 2>&1
 check "a job whose setup was cut off runs after all" "0 1" "$? $(says "$a" '^set-up-6')"
-check "the setup that was cut off did not run on beside the new one" 1 "$(ran 6)"
+# (on a slow machine the first one may have come to its end before the worker was back)
+check "the setup that was cut off did not run on beside the new one" 0 "$(tr -d ' \r' <"$cache/ran.txt" | tr '\n' ' ' | grep -c 'start-6 start-6 run-6 run-6')"
 cp "$work/project.ini" "$ini"
 
 # ---- one command on several machines: a second worker, and one of another system that is never there
@@ -93,7 +94,7 @@ join_as() { # name, more options: pair another worker, in "$work/NAME"
     "$bb" pair >"$work/pair-$1.out" 2>&1 &
     pairing=$!
     code=$(wait_for 20 sed -n 's/.*bb-worker join [^ ]* \([^ ]*\).*/\1/p' "$work/pair-$1.out") || die "bb pair printed no code" "$work/pair-$1.out"
-    "$bin/bb-worker$ext" join "127.0.0.1:$port" "$code" --data "$work/$1" --name "$1" --cpu 1 --ram 1G --disk 1G --no-run >"$work/$1.out" 2>&1
+    "$bin/bb-worker$ext" join "127.0.0.1:$port" "$code" --data "$work/$1" --name "$1" --cpu 1 --ram 1G --disk 1G --priority normal --no-run >"$work/$1.out" 2>&1
     wait "$pairing" 2>/dev/null
 }
 join_as smoke-two
@@ -128,8 +129,10 @@ check "-d says how to wait for them" 1 "$(grep -c "bb wait $a" "$work/each.out")
 "$bb" wait "$a" last --timeout 1m >"$work/each.out" 2>&1
 check "bb wait of several ends with their first failure and the table" "5 1 1" "$? $(grep -cE "^fails +$here +[a-z-]+ +failed +5 " "$work/each.out") $(grep -c '| the-reason' "$work/each.out")"
 
+exec 3>&2 2>/dev/null
 stop "$two_pid" "$two_winpid"
-wait "$two_pid" 2>/dev/null
+wait "$two_pid"
+exec 2>&3 3>&-
 "$bb" unpair smoke-two >/dev/null 2>&1
 "$bb" unpair smoke-away >/dev/null 2>&1
 "$bb" clean -w smoke-worker >/dev/null 2>&1

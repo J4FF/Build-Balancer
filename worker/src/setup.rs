@@ -308,6 +308,9 @@ fn set_up(at: &At, dir: &str, key: &str, done: &mut Done) -> Result<Ready, Strin
                 (done.state, done.error) = (d.state, d.error);
                 return Ok(Ready::Over);
             }
+            (_, d, _) if d.state != proto::ST_DONE && d.state != proto::ST_FAILED => {
+                return Err(format!("the project's setup ran, but its check did not come to an end, so the job did not run: {}", d.error));
+            }
             (_, d, _) if d.state != proto::ST_DONE => {
                 return Err(format!("the project's setup ended without an error, but its check still does not find what it was to bring ({}), so the job did not run.  Programs belong into $BB_CACHE/bin", setup.check.lines().next().unwrap_or("")));
             }

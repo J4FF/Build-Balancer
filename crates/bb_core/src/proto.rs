@@ -899,9 +899,10 @@ record! {
     }
 }
 
-/// how long a project's setup may take when it names no limit, and its check at most (seconds)
+/// how long a project's setup may take when it names no limit, and its check at most (seconds;
+/// jobs run below the normal priority: on a machine in full use even a quick one can take long)
 pub const SETUP_SECS: u64 = 1800;
-pub const SETUP_CHECK_SECS: u64 = 60;
+pub const SETUP_CHECK_SECS: u64 = 300;
 
 /// light jobs that run at once on a worker, beside the others
 pub const LIGHT_AT_ONCE: usize = 2;
