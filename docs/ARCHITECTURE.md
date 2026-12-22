@@ -927,7 +927,8 @@ one that is listened at.
   asked for lines: JFLib's `ui.terminal` knows no cursor addressing. It leaves out on purpose
   what would give a program there a hold on this machine: setting the clipboard (OSC 52),
   reading back the title. A pasted text loses its control characters, so it cannot end the
-  bracketed paste itself.
+  bracketed paste itself. `bb shell` gives the terminal it runs in what comes as it is, but for
+  such strings: of `ESC ]` only titles, colours and links pass, `ESC P`, `X`, `^` and `_` never.
 - **Files** (`worker/src/files.rs`, `bb_sync::named`; main machine: `bb_main::files`, the app's
   `files.rs`, `bb files`). The order `files` names an id, what to do (`list`, `put`, `get`,
   `mkdir`, `stop`) and a folder below the one the worker shares. Each is served on a thread of

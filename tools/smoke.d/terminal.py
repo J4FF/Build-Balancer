@@ -12,6 +12,8 @@
 #   stamp           print the time
 #   kill            end the program at once, as a crash would
 #   wait SECONDS
+#   raw BYTES       the program has written them (\x1b Escape), wherever
+#   never BYTES     it has not, so far
 #
 # The exit code is 0 when all of it came true; otherwise it says what did not, and what the
 # program showed.
@@ -196,6 +198,10 @@ def main():
             program.size(*(int(n) for n in steps.pop(0).split("x")))
         elif step == "wait":
             time.sleep(float(steps.pop(0)))
+        elif step in ("raw", "never"):
+            text = steps.pop(0)
+            if (text.encode().decode("unicode_escape").encode("latin-1") in screen.raw) != (step == "raw"):
+                failed = "%s: %s" % (step, text)
         elif step == "stamp":
             print("at %.3f" % time.time())
         elif step == "kill":

@@ -61,6 +61,10 @@ else
         type 'sleep 300\r' wait 1 type '\x03' type 'echo after-$((1 + 1))\r' see 'after-2' \
         type 'tty && echo term-$TERM\r' see 'term-xterm-256color' \
         type 'exit 5\r' end 5)"
+    # (whole, and in two pieces: what a program there writes reaches the title, not the clipboard here)
+    check "... a program there sets its title, and not the clipboard here" yes "$(person see 'To leave' \
+        type 'printf "\\033]2;a-title\\007\\033]52;c;eA==\\007"; sleep 1; printf "\\033]5"; sleep 1; printf "2;c;eA==\\007"; echo told-$((4 + 4))\r' see 'told-8' \
+        raw '\x1b]2;a-title\x07' never '\x1b]52' never '52;c;eA==\x07' type 'exit\r' end 0)"
     check "Enter ~ . leaves the terminal" yes "$(person see 'To leave' type "$aside\r" type 'echo sure-$((2 + 2))\r' see 'sure-4' type '\r~.' see 'leaving' end 0)"
     if command -v setsid >/dev/null 2>&1; then
         # (one that left the session, too: Linux knows it by what it inherited)
