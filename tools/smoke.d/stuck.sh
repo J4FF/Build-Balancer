@@ -2,7 +2,7 @@
 # main machine sees it also of a worker that says nothing; the word to update starts it again,
 # and no job is lost on the way.
 # (read into tools/smoke.sh; a second worker is paired for a while.  BB_FAKE_HANG names a file:
-# while it is there, the step of the worker whose name holds the file's text does not get on.)
+# while it is there, a step of the worker whose name holds one of its lines does not get on.)
 
 st_dir="$work/smoke-stuck"
 st_log="$st_dir/logs/worker.log"
@@ -78,6 +78,25 @@ check "held up somewhere else, it says that" 1 "$(st_hint | grep -c "it has been
 st_let_go
 check "... and gets on by itself when it can" yes "$(wait_for 40 st_online >/dev/null && wait_for 10 st_logged "this worker gets on again" 1)"
 
+# It gets on in the very moment its watcher says that it does not, and is at a long removal right
+# after: what was true before must not stay, neither at the relay nor for the app on this machine.
+st_before=$(grep -c "does not get on, and starts no job" "$st_log")
+st_again=$(grep -c "this worker gets on again" "$st_log")
+st_here() { grep -c "looking at the projects in" "$st_dir/status.json"; }
+printf 'looking at the projects in\ntelling the main machine in its place\n' >"$work/hang"
+wait_for 60 st_logged "does not get on, and starts no job" "$((st_before + 1))" >/dev/null
+check "the watcher holds back what it is to say" "1 0" "$(st_online | grep -c .) $(st_here)"
+st_seen=$(date +%s)
+st_fresh() { st_age=$(st_json status_age_seconds) && [ "${st_age:-999}" -le "$(($(date +%s) - st_seen))" ] && echo yes; }
+sleep 1
+printf 'removing projects it was asked to remove\ntelling the main machine in its place\n' >"$work/hang"
+check "... the worker gets on, and says so itself" yes "$(wait_for 40 st_fresh)"
+sleep 10 # (it looks for something to remove every three seconds, and is silent six later)
+printf 'removing projects it was asked to remove\n' >"$work/hang"
+check "... then the watcher has its say" yes "$(wait_for 40 st_logged "this worker gets on again" "$((st_again + 1))")"
+check "... and what stays is that it gets on, at the relay and here" "1 0 0" "$(st_online | grep -c .) $(st_json stuck_seconds) $(st_here)"
+st_let_go
+
 st_end() { # the worker, also one that started again by itself
     st_now=$(cat "$st_dir/engine.pid")
     exec 3>&2 2>/dev/null
@@ -124,6 +143,23 @@ if [ -f "$st_app" ]; then
     st_let_go
     check "... and is online again" yes "$(wait_for 60 st_online >/dev/null && echo yes)"
     st_end
+    # a window that lends itself: the worker in it hangs from the start, and the window goes on
+    # and says so once that took too long (without a display: a script looks at it)
+    printf 'looking at the projects in' >"$work/hang"
+    cat >"$work/st.uis" <<'UIS'
+size 1040 1600
+wait real 2000
+expect "Leistung verleihen" checked
+# (207: the bar that warns of it)
+expect #207 missing
+wait real 8000
+expect #207 exists
+UIS
+    BB_LEND_IN_WINDOW=1 BB_FAKE_HANG="$work/hang" BB_STUCK_SECS=6 BB_RELEASE_URL="http://127.0.0.1:9" "$st_app" --config "$work/st-conf" --data "$st_dir" --script "$work/st.uis" >"$work/st-window.out" 2>&1
+    st_r=$?
+    check "a window that lends itself says that its worker does not get on" 0 $st_r
+    [ "$st_r" = 0 ] || tail -n 20 "$work/st-window.out" | sed 's/^/      | /'
+    st_let_go
     rm -f "$BB_CONFIG/notify.json" "$BB_CONFIG/notify-state.json"
 else
     echo "      (no $st_app: the app is not looked at)"

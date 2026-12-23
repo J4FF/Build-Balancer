@@ -49,8 +49,8 @@ pub struct Stuck {
 pub struct At {
     step: Mutex<Option<Step>>,
     limit: u64,
-    /// for tests (BB_FAKE_HANG): as long as this file is there, the step whose name holds the
-    /// file's text does not get on
+    /// for tests (BB_FAKE_HANG): as long as this file is there, a step whose name holds one of
+    /// the file's lines does not get on
     hang: Option<String>,
 }
 
@@ -75,8 +75,19 @@ impl At {
     }
 
     fn set(&self, what: String, limit: u64) {
-        let hangs = |f: &String| plat::read_file(f).is_some_and(|t| what.contains(String::from_utf8_lossy(&t).trim()));
         *self.step.lock() = Some(Step { what: what.clone(), since: tick_ms(), limit });
+        self.hold(&what);
+    }
+
+    /// for tests: wait here as long as BB_FAKE_HANG says so
+    fn hold(&self, what: &str) {
+        // (a file without text is one that is being written: every step waits for that)
+        let hangs = |f: &String| {
+            plat::read_file(f).is_some_and(|t| {
+                let t = String::from_utf8_lossy(&t);
+                t.trim().is_empty() || t.lines().map(str::trim).any(|l| !l.is_empty() && what.contains(l))
+            })
+        };
         while self.hang.as_ref().is_some_and(hangs) {
             plat::sleep_ms(100);
         }
@@ -122,11 +133,14 @@ pub fn watch(w: &Worker) {
             continue;
         }
         next = tick_ms() + TELL_MS;
-        tell(w, &relay, last(w, stuck));
+        let said_stuck = stuck.is_some();
+        let st = last(w, stuck);
+        w.at.hold("telling the main machine in its place");
+        tell(w, &relay, st);
         // It got on while that was sent, which may have overwritten what it said of itself
         // meanwhile: that once more.  (Not left to the scheduler, which may be at a long
-        // removal by now.)
-        if !w.at.silent() {
+        // removal by now, and silent again.)
+        if w.at.stuck().is_none() && (said_stuck || !w.at.silent()) {
             tell(w, &relay, last(w, None));
         }
     }

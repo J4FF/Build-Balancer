@@ -335,7 +335,8 @@ take over otherwise. So should that scheduler get on after all while the program
 it starts no job and begins no removal, and one it was in the middle of ends at the next file
 (`Worker::cut`): by then the workspace may be another job's. For tests, `BB_STUCK_SECS` shortens the
 two minutes, `BB_SILENT_SECS` the main machine's ten, and as long as the file `BB_FAKE_HANG` names
-is there, the step whose name holds its text does not get on.
+is there, a step whose name holds one of its lines does not get on. `BB_LEND_IN_WINDOW` has the app's
+window lend itself, as it does where it cannot start one in the background.
 
 A worker learns that it should update or start again in three ways. The order `update` in
 its inbox (sealed by the main machine like every order) has it fetch the release. The file

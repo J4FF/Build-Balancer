@@ -547,6 +547,10 @@ impl Gui {
     /// Start this program without a window, lending on this machine's data folder
     /// (main.rs, --background) -> whether it started.  (It takes the data folder a moment later.)
     pub fn launch_background(&mut self) -> bool {
+        // (for tests: as where it cannot start, so the window lends itself)
+        if plat::env("BB_LEND_IN_WINDOW").is_some() {
+            return false;
+        }
         let Some(exe) = plat::current_exe() else { return false };
         let args = self.background_args();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
