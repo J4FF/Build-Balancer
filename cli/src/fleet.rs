@@ -3,6 +3,7 @@
 //   fleet(ctx)            every paired worker with what the relay knows (admitted, last seen)
 //                         and its own sealed status (what it lends, what runs, its tools)
 //   Needs::parse(text)    "os=linux arch=x86_64 cpu>=8 ram>=16G disk>=20G tool=cargo tag=gpu"
+//   WorkerView::stuck     a worker that answers, but does not get on: since when, and at what
 //   pick(views, ..)       the worker for a job: online, fits the needs, the least busy first;
 //                         when none fits, the error says for each worker why not
 //   view_json             the record `bb workers --json` and the MCP tool hand out
@@ -27,8 +28,38 @@ pub struct WorkerView {
     /// seconds since the relay heard from it (-1: never)
     pub idle_secs: i64,
     pub status: Option<WorkerStatus>,
+    /// for how many seconds it has been there and sent no status, by the relay's own clock (0:
+    /// the relay does not say)
+    pub silent_secs: i64,
     /// which way files go there (direct::look; until then: the relay)
     pub way: Way,
+}
+
+/// A worker sends its status every ten seconds.  One that answers the relay, and sends none for
+/// this long, does not get on.  (A worker from 0.1.18 on says so itself, after two minutes; an
+/// older one also sends none while it removes a large project.)
+const SILENT_SECS: i64 = 600;
+
+/// a worker that is online and does nothing
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stuck {
+    pub secs: i64,
+    /// what it is at, as it says itself ("": it does not say)
+    pub what: String,
+}
+
+impl WorkerView {
+    pub fn stuck(&self) -> Option<Stuck> {
+        if !self.online || !self.admitted {
+            return None;
+        }
+        if let Some(s) = self.status.as_ref().filter(|s| !s.stuck.is_empty()) {
+            return Some(Stuck { secs: s.stuck_secs as i64 + self.silent_secs, what: s.stuck.clone() });
+        }
+        // (BB_SILENT_SECS: for tests, which do not wait that long)
+        let most = plat::env("BB_SILENT_SECS").and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(SILENT_SECS);
+        (self.silent_secs >= most).then(|| Stuck { secs: self.silent_secs, what: String::new() })
+    }
 }
 
 pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
@@ -44,7 +75,9 @@ pub fn fleet(ctx: &Ctx) -> Result<Vec<WorkerView>, String> {
                 let plain = bb_core::crypt::open(&ctx.pair_key(p)?, &bb_core::crypt::aad(&p.id, "status"), &sealed)?;
                 WorkerStatus::from_json(&j::parse(&plain)?)
             });
-            WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status, way: Way::default() }
+            // (not from before it was away: a machine that wakes up is heard of before it reports)
+            let silent_secs = dev.map(|d| d.status_time.max(d.since)).filter(|t| *t > 0).map_or(0, |t| (relay_time - t).max(0));
+            WorkerView { paired: p.clone(), admitted: dev.is_some(), online: (0..=bb_core::ONLINE_SECS).contains(&idle_secs), idle_secs, status, silent_secs, way: Way::default() }
         })
         .collect())
 }
@@ -94,6 +127,9 @@ pub fn why_not(v: &WorkerView, n: &Needs, cpu: u32, ram: u64) -> Option<String> 
     }
     if !v.online {
         return Some(if v.idle_secs < 0 { String::from("never seen online (is bb-worker running there?)") } else { format!("offline for {}", bb_core::util::dur_text(v.idle_secs as u64 * 1000)) });
+    }
+    if let Some(s) = v.stuck() {
+        return Some(format!("does not get on for {}", bb_core::util::dur_text(s.secs as u64 * 1000)));
     }
     if v.status.is_none() {
         return Some(String::from("has not reported yet"));
@@ -152,12 +188,13 @@ pub fn pick<'a>(views: &'a [WorkerView], name: &str, n: &Needs, cpu: u32, ram: u
     if !name.is_empty() && name != "auto" {
         let v = views.iter().find(|v| v.paired.called(name)).ok_or_else(|| crate::rename::unknown(views.iter().map(|v| &v.paired), name))?;
         return match why_not(v, n, cpu, ram) {
-            // a named worker that is offline still gets the job, which starts once the worker is
-            // back -- unless what is known of it says it never could run it
-            Some(why) if v.admitted && !v.online => match unmet(v, n, cpu, ram) {
+            // a named worker that is offline, or does not get on, still gets the job, which starts
+            // once the worker is back -- unless what is known of it says it never could run it
+            Some(why) if v.admitted && (!v.online || v.stuck().is_some()) => match unmet(v, n, cpu, ram) {
                 Some(never) => Err(format!("worker {} cannot take this job: it {}", v.paired.name, never)),
                 None => {
-                    bb_core::util::err(&format!("note: {} is {}; the job waits at the relay until it is back\n", v.paired.name, why));
+                    let note = if v.online { format!("note: {} {}: the job waits there until it does (bb workers says more)\n", v.paired.name, why) } else { format!("note: {} is {}; the job waits at the relay until it is back\n", v.paired.name, why) };
+                    bb_core::util::err(&note);
                     Ok(v)
                 }
             },
@@ -190,6 +227,10 @@ pub fn view_json(v: &WorkerView) -> Value {
     if let Some(h) = hint(v) {
         o.insert("hint", j::s(&h));
     }
+    // it answers, but no job starts there: for how long, and what it is at (0, "": it gets on)
+    let stuck = v.stuck();
+    o.insert("stuck_seconds", Value::i64(stuck.as_ref().map_or(0, |s| s.secs)));
+    o.insert("stuck_at", j::s(stuck.as_ref().map_or("", |s| s.what.as_str())));
     let Some(s) = &v.status else { return o };
     let jobs = |list: &[bb_core::proto::JobBrief]| Value::Array(list.iter().map(|b| b.to_json()).collect());
     o.insert("version", j::s(&s.version));
@@ -306,6 +347,8 @@ pub fn table(views: &[WorkerView]) -> String {
     for v in views {
         let state = if !v.admitted {
             String::from("removed")
+        } else if let Some(s) = v.stuck() {
+            format!("STUCK {}", bb_core::util::dur_text(s.secs as u64 * 1000))
         } else if v.online {
             String::from("online")
         } else if v.idle_secs < 0 {
@@ -377,7 +420,8 @@ pub fn table(views: &[WorkerView]) -> String {
                 let mut how = format!("`bb update -w {}` has it fetch the newest release and start again.", v.paired.name);
                 // (one that says why it does not: from 0.1.17 on)
                 if s.os == "linux" && !s.knows_update_error() {
-                    how += "\n  Does it stay on that version?  A service whose programs are root's (/usr/local/bin) could not\n  replace them before 0.1.17, nor say so.  Once, on that machine:  sudo bb-worker update";
+                    how += "\n  Does it stay on that version?  A service whose programs are root's (/usr/local/bin) could not\n  replace them before 0.1.17, nor say so.  Once, on that machine:  ";
+                    how += &format!("curl -fsSL {}/releases/latest/download/install.sh | sudo sh", bb_core::REPOSITORY);
                 }
                 how
             } else {
@@ -399,11 +443,20 @@ pub fn older(version: &str) -> bool {
     matches!((n(version), n(bb_core::VERSION)), (Some(a), Some(b)) if a < b)
 }
 
-/// what to do about a worker that is not there (None: it is)
+/// what to do about a worker that is not there, or does not get on (None: it is there and does)
 pub fn hint(v: &WorkerView) -> Option<String> {
     let host = if v.paired.host.is_empty() { v.paired.name.as_str() } else { v.paired.host.as_str() };
     if !v.admitted {
         return Some(String::from("it was removed at the relay; `bb unpair` takes it off this list, `bb pair` adds it anew"));
+    }
+    if let Some(s) = v.stuck() {
+        let since = bb_core::util::dur_text(s.secs as u64 * 1000);
+        let look = "If it stops at the same place again, look at the machine: a drive that does not answer, or a question of the system's on its screen, holds a program up.";
+        return Some(if s.what.is_empty() {
+            format!("it answers, but has sent no status for {since}: no job starts there, and what is shown of it is that old.  Start Build Balancer on {host} again (the app, or the service; or the machine).  {look}")
+        } else {
+            format!("it answers, but does not get on: for {since} it has been {}.  No job starts there.  `bb update -w {}` starts it again.  {look}", s.what, v.paired.name)
+        });
     }
     if v.online {
         return None;

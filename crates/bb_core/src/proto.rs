@@ -62,6 +62,9 @@ record! {
         /// its sealed status (base64), opaque to the relay
         pub status: String,
         pub status_time: i64,
+        /// since when it has been heard from without a break of ONLINE_SECS (0: never, or a relay
+        /// before 0.1.18): one that is there and sends no status is measured from here
+        pub since: i64,
     }
 }
 
@@ -291,6 +294,11 @@ record! {
         /// Why the update it was asked for did not work, and what its owner can do about it
         /// ("": it did, none was asked for, or a worker before 0.1.17, which does not say).
         pub update_error: String,
+        /// It does not get on: what its scheduler has been at, and for how many seconds, when
+        /// this was sent ("": it gets on, or a worker before 0.1.18, which does not say).  All
+        /// else here is as old as `time`.
+        pub stuck: String,
+        pub stuck_secs: u64,
         /// it takes a picture of its screen when the main machine asks (ORDER_SHOT; false: its
         /// owner switched that off, or a worker before 0.1.10), and the last one it took
         pub shots: bool,
@@ -388,6 +396,12 @@ impl WorkerStatus {
     /// whether it says why an update did not work (update_error): a worker from 0.1.17 on
     pub fn knows_update_error(&self) -> bool {
         self.since(0, 1, 17)
+    }
+
+    /// whether it says that it does not get on (stuck), and starts again when it is asked to
+    /// update then: a worker from 0.1.18 on
+    pub fn knows_stuck(&self) -> bool {
+        self.since(0, 1, 18)
     }
 
     /// how many jobs wait there (its status names the first of them only)

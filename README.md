@@ -47,7 +47,7 @@ what every worker lends and is doing.
   macOS machine at the same time and ends with a table. What a project needs there, each
   machine sets up by itself.
 - **Tells you when it is done:** a message on your main machine and, if you like, on your
-  phone -- also when a machine is gone or hardly has room left.
+  phone -- also when a machine is gone, does not get on or hardly has room left.
 - **A task manager for every machine**, on the main machine: how busy processors, memory
   and graphics card are, and which programs take the most -- and its screen, its files and,
   where its owner allows it, a terminal.
@@ -229,6 +229,15 @@ itself and start again with it -- whether the worker runs in the app, in a termi
 service on Linux. From a terminal: `bb update --workers`. A machine that still runs 0.1.0 or
 0.1.1 is named instead of asked: it needs the install line once more. Where an update did not
 work, the machine's card and `bb workers` say why, and what to do there.
+
+**A machine that answers and does nothing** is shown as stuck, not as online: something holds
+its worker up, mostly a drive that does not answer, or a question of the system's that waits on
+its screen. The card and `bb workers` say for how long, and what it is stuck at. No job without
+`-w` goes there; one with `-w` waits until it gets on. **Start again** on the card, or
+`bb update -w NAME`, starts its worker anew, with nobody at that machine; jobs that run go on.
+Where it is stuck again at the same place, somebody has to look there. (A worker before 0.1.18
+does not say what it is stuck at and cannot be started again from here: it is shown as stuck
+once it has sent no status for ten minutes.)
 
 **A server set up before 0.1.17** needs somebody there once more. Its programs are root's
 (`/usr/local/bin`) and its worker is not, so that worker could not replace them. This brings
@@ -860,6 +869,7 @@ and a message when
   ones, too**, or **All**.) Many that end shortly after one another become one message: "12
   jobs done, 2 failed".
 - **a machine is gone** for longer than ten minutes, and when it is back.
+- **a machine is stuck**: it answers, and starts no job; and when it works again.
 - **the room on a machine** is nearly full: what it lends for projects, or its drive.
 
 A click on a message opens the app at that job. While you look at a job in the window there is
@@ -903,7 +913,7 @@ The point of the design: an agent on the main machine can see the fleet and deci
 ```sh
 bb guide                    # the workflow, written for an agent (put it into AGENTS.md / CLAUDE.md)
 bb workers --json           # online, os/arch, processors and memory lent and idle, running jobs, tools, tags,
-                            # and a "hint" for a machine that is not there: what to start on it
+                            # and a "hint" for a machine that is not there, or stuck: what to do
 bb run --json -w laptop --out "build/**" -- make        # -> state, exit_code, duration_ms, log_tail, outputs
 bb run -d --json ... ; bb wait JOB JOB --json           # several at once
 bb run --json --each os -- make test                    # one machine of every system
@@ -965,7 +975,7 @@ folder in the home folder or a fixed path in `/tmp` is refused on Linux and macO
   for ten minutes. What travels is sealed as it is for the relay.
 - **Messages to your phone** (off until you enter an address) go through a service of somebody
   else's. They hold the project, the task's name or the job's number, the machine's name and
-  how it ended, or which machine is gone or short of room -- never the command, its output,
+  how it ended, or which machine is gone, stuck or short of room -- never the command, its output,
   paths, environment variables, the relay's address or keys. Whoever has the address can read
   along: it is kept like your keys, and `bb` does not print it.
 - Keys and tokens live in files only their owner can read (`main.json`, `worker.json`,
@@ -1061,6 +1071,9 @@ main machine and worker on the one runner:
     lay at the worker; a stranger gets no answer.
   - *copy and paste* with a stand-in for the worker's screen, keys and clipboard (development
     builds only); on Windows and macOS the runner's own clipboard, too.
+  - *a worker that is stuck* (held up on purpose, in a terminal and in the app): it says so and
+    where, jobs without `-w` go elsewhere, one with `-w` waits; asked to update it starts again
+    while a job runs on, and nothing is lost; one that only sends no status is found out, too.
   - *messages*: which jobs are told, once and not again after a restart; the symbol's menu;
     the phone, with a small web server in its place. The symbol and the messages are printed
     there, not shown.
@@ -1074,8 +1087,8 @@ main machine and worker on the one runner:
   when the update is asked for (it runs on and the new worker takes it over, one that arrives
   meanwhile runs after the restart), a worker whose programs someone else's update replaced, an update that was
   cut short (it is taken back at the next start; where a program is in the way, what it
-  kept stays until it can be), a worker that may not replace its programs (the main machine is
-  told why, and it works on), a download that does not match its checksum.
+  kept stays until it can be), a worker that is stuck (it updates all the same), a worker that
+  may not replace its programs (the main machine is told why, and it works on), a download that does not match its checksum.
 - The desktop app, `gui/tests/demo.uis`: every page, the one-click removal, a pairing, a
   picture of another machine's screen, its remote control window with clicks, the wheel,
   keys and zoom, text pasted and copied there, a terminal, files dropped on a machine, beside

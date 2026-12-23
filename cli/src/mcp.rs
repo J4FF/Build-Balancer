@@ -126,7 +126,7 @@ const P_JOB: Prop = ("job", "string", "A job id, the start of one, or \"last\"."
 
 fn tools() -> Value {
     Value::Array(alloc::vec![
-        tool("bb_workers", "List the machines that lend their power: online or not, OS and architecture, processors / memory / disk lent and idle, running and queued jobs, the build tools found there, tags. Call this before deciding where to run something.", &[], &[]),
+        tool("bb_workers", "List the machines that lend their power: online or not, OS and architecture, processors / memory / disk lent and idle, running and queued jobs, the build tools found there, tags. One with stuck_seconds above 0 answers but starts no job: leave it out and tell the user its hint. Call this before deciding where to run something.", &[], &[]),
         tool(
             "bb_run",
             "Run a command on a worker: the project's files are sent first (only what changed), the command runs in the worker's copy, files matching `outputs` come back into the project folder. Returns the job with state, exit_code and log_tail once it ended, or its id when wait_seconds ran out.",

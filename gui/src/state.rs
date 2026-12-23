@@ -547,6 +547,10 @@ impl Gui {
     /// Start this program without a window, lending on this machine's data folder
     /// (main.rs, --background) -> whether it started.  (It takes the data folder a moment later.)
     pub fn launch_background(&mut self) -> bool {
+        // (for tests: as where it cannot start, so the window lends itself)
+        if plat::env("BB_LEND_IN_WINDOW").is_some() {
+            return false;
+        }
         let Some(exe) = plat::current_exe() else { return false };
         let args = self.background_args();
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1285,7 +1289,7 @@ impl Gui {
         }
         // this machine: cheap, and the navigation shows its running jobs on every page
         if let Some(e) = &self.engine {
-            self.wstatus = Some(e.status());
+            self.wstatus = e.status();
         }
         if self.is_worker() && (self.page == Page::Worker || self.ticks % 5 == 0) {
             self.projects = cleanup::projects(&self.worker_dir);
@@ -1410,6 +1414,10 @@ impl Gui {
                     self.release_jobs();
                     if let Some(en) = &self.engine {
                         bb_worker::update::tell(&en.w, "");
+                        // (one that does not get on starts again all the same: tick)
+                        if self.upd_ordered {
+                            bb_worker::stuck::start_again(&en.w);
+                        }
                     }
                     (self.upd_ordered, self.upd_tries) = (false, 0);
                     self.upd_found = Some(bb_update::Check { current: String::from(bb_core::VERSION), latest: String::from(bb_core::VERSION), newer: false });
@@ -1421,7 +1429,9 @@ impl Gui {
                         bb_worker::update::tell(&en.w, &e);
                     }
                     self.upd_tries += 1;
-                    if self.upd_ordered && self.upd_tries < 4 {
+                    if self.upd_ordered && self.engine.as_ref().is_some_and(|en| bb_worker::stuck::start_again(&en.w)) {
+                        (self.upd_ordered, self.upd_tries) = (false, 0);
+                    } else if self.upd_ordered && self.upd_tries < 4 {
                         // asked for from afar: a download can fail, so once more in a minute
                         self.upd_retry_at = bb_core::util::tick_ms() + 60_000;
                         if let Some(en) = &self.engine {

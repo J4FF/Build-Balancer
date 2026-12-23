@@ -50,7 +50,7 @@ fn auth(store: &Store, req: &Request) -> Result<(String, String), Response> {
     let hash = bb_core::crypt::token_hash(token);
     let mut st = store.st.lock();
     let role = st.file.devices.iter().find(|d| d.id == id && crypto::ct_eq(d.token_hash.as_bytes(), hash.as_bytes())).map(|d| d.role.clone()).ok_or_else(deny)?;
-    st.seen.insert(String::from(id), now());
+    st.heard(id);
     Ok((String::from(id), role))
 }
 
@@ -156,7 +156,7 @@ fn devices(store: &Store, req: &Request) -> Response {
         .iter()
         .map(|d| {
             let (status, status_time) = st.status.get(&d.id).map(|(b, t)| (crypto::b64::encode(b), *t)).unwrap_or_default();
-            Device { token_hash: String::new(), last_seen: st.seen.get(&d.id).copied().unwrap_or(0), status, status_time, ..d.clone() }
+            Device { token_hash: String::new(), last_seen: st.seen.get(&d.id).copied().unwrap_or(0), since: st.since.get(&d.id).copied().unwrap_or(0), status, status_time, ..d.clone() }
         })
         .collect();
     Response::json(200, &j::obj([("devices", j::list(&list)), ("time", Value::i64(now()))]))
@@ -176,7 +176,7 @@ fn device_add(store: &Store, req: &Request) -> Response {
     }
     st.file.devices.retain(|x| x.id != d.id);
     plat::log_info("relay", &format!("{} {} ({}) admitted", d.role, d.name, d.id));
-    st.file.devices.push(Device { added: now(), last_seen: 0, status: String::new(), status_time: 0, ..d });
+    st.file.devices.push(Device { added: now(), last_seen: 0, since: 0, status: String::new(), status_time: 0, ..d });
     if store.save(&st) { ok() } else { error(500, "storage", "the relay cannot write its data folder") }
 }
 
@@ -201,6 +201,7 @@ fn device_remove(store: &Store, req: &Request, id: &str) -> Response {
     }
     st.status.remove(id);
     st.seen.remove(id);
+    st.since.remove(id);
     let prefix = format!("{}/", id);
     let gone: Vec<String> = st.channels.keys().filter(|n| n.starts_with(&prefix)).cloned().collect();
     for n in gone {
@@ -358,7 +359,7 @@ fn ch_read(store: &Store, req: &Request, name: &str) -> Response {
         }
         st = store.changed.wait_timeout(st, Some(left.min(1000) as u32)).0;
         // a device that waits here is online
-        st.seen.insert(id.clone(), now());
+        st.heard(&id);
     }
 }
 

@@ -54,6 +54,8 @@ record! {
         /// the machines told of as gone (ids), and the places told of as full
         pub gone: Vec<String>,
         pub full: Vec<String>,
+        /// the machines told of as not getting on (ids)
+        pub stuck: Vec<String>,
         /// why the last message did not reach the phone ("": it did)
         pub phone_error: String,
     }

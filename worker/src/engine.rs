@@ -5,7 +5,7 @@
 //                          fit, watch memory, report the status, follow worker.json, tidy up),
 //                          the tool detection, the look at the machine's load (load.rs), and
 //                          one thread per running job
-//   engine.status()        what this machine offers and does right now (also sent to the main machine)
+//   engine.status()        what this machine offers and does, as it last told the main machine
 //   engine.online()        whether the relay took the last status
 //   engine.remove_project  remove a project's files here (cleanup.rs)
 //   engine.stop()          end the jobs, let the threads go
@@ -38,7 +38,7 @@ use crate::config::{self, Config, State};
 use crate::load::{self, Snapshot};
 use crate::turns::{Fit, Turns};
 use crate::update::Update;
-use crate::{cleanup, direct, job, shared};
+use crate::{cleanup, direct, job, shared, stuck};
 
 /// a job that holds processors right now
 pub struct Running {
@@ -135,6 +135,13 @@ pub struct Worker {
     pub unpaired: AtomicBool,
     /// why the last talk with the relay failed ("" while it works)
     pub relay_error: Mutex<String>,
+    /// what the scheduler is at, the last status it made, and whether it has ended (stuck.rs)
+    pub at: stuck::At,
+    pub last: Mutex<Option<WorkerStatus>>,
+    over: AtomicBool,
+    /// Nobody waits for the scheduler any more, and the data folder may be another engine's:
+    /// what it is removing it leaves at the next file, and it begins no other removal.
+    pub(crate) cut: AtomicBool,
     /// why the update it was asked for did not work ("": it did, or none was asked for) --
     /// told in the status (update.rs)
     pub update_error: Mutex<String>,
@@ -271,10 +278,14 @@ impl Worker {
     /// Remove the copy of a project's slot in one place (cleanup::remove_in), held free of
     /// jobs meanwhile.
     pub fn remove_in(&self, root: &str, project_id: &str, slot: &str) -> Result<u64, String> {
+        self.remove_in_while(root, project_id, slot, &|| true)
+    }
+
+    fn remove_in_while(&self, root: &str, project_id: &str, slot: &str, go: &dyn Fn() -> bool) -> Result<u64, String> {
         if !self.reserve_removal(project_id, slot) {
             return Err(String::from(cleanup::BUSY));
         }
-        let r = cleanup::remove_in(root, project_id, slot);
+        let r = cleanup::remove_in_while(root, project_id, slot, go);
         self.release_removal(project_id, slot);
         r
     }
@@ -399,6 +410,10 @@ impl Engine {
             online: AtomicBool::new(false),
             unpaired: AtomicBool::new(false),
             relay_error: Mutex::new(String::new()),
+            at: stuck::At::default(),
+            last: Mutex::new(None),
+            over: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             // (the first look reads the file in any case: it may have changed since this worker
             // read it, a moment ago when it started)
             settings_time: Mutex::new(0),
@@ -455,6 +470,11 @@ impl Engine {
         if plat::thread_spawn(0, Box::new(move || direct::run(&w6))).is_none() {
             plat::log_warn("worker", "the main machine cannot connect to this worker directly (no thread)");
         }
+        // (without it only the main machine sees that a worker does not get on, and not why)
+        let w6 = w.clone();
+        if plat::thread_spawn(0, Box::new(move || stuck::watch(&w6))).is_none() {
+            plat::log_warn("worker", "nobody looks whether this worker gets on (no thread)");
+        }
         // which process lends on this data folder: `bb-worker top` tells its jobs by it
         bb_core::util::put_file(&pid_file(dir), format!("{}", bb_exec::sys::own_pid()).as_bytes());
         // (without it a shared job another worker took is found out about when its turn comes)
@@ -476,9 +496,10 @@ impl Engine {
         Ok(Engine { w, _lock: lock, thread: Some(thread) })
     }
 
-    /// what this machine offers and does right now
-    pub fn status(&self) -> WorkerStatus {
-        status(&self.w)
+    /// what this machine offers and does, as it last told the main machine: every ten seconds,
+    /// and when a job starts or ends (None: it has not yet)
+    pub fn status(&self) -> Option<WorkerStatus> {
+        stuck::status(&self.w)
     }
 
     pub fn online(&self) -> bool {
@@ -508,14 +529,17 @@ impl Engine {
     /// command runs in its host is no reason to wait: the engine hands it over (hand_over),
     /// and the next one takes it over.  Jobs that arrive meanwhile wait; release() lets
     /// them go, a restart takes them along (they are on disk).
+    /// A worker that does not get on waits for no job that has ended and only tidies up: what
+    /// holds up the one may hold up the other.
     pub fn hold(&self) -> bool {
+        let stuck = self.w.at.stuck().is_some();
         // under the scheduler's lock: it starts jobs under it, so none slips in between
         let s = self.w.sched.lock();
         // (somebody works in a terminal here: that ends with this program)
         if self.w.shells.in_use() {
             return false;
         }
-        if !s.running.is_empty() && !(bb_exec::svc::jobs_outlive_worker() && s.running.iter().all(|r| r.hosted.load(Relaxed))) {
+        if !s.running.iter().all(|r| stuck && r.ended.load(Relaxed) || r.hosted.load(Relaxed) && bb_exec::svc::jobs_outlive_worker()) {
             return false;
         }
         self.w.hold.store(true, Relaxed);
@@ -542,15 +566,28 @@ impl Engine {
     }
 
     /// End the engine: running jobs are stopped and reported as cancelled, the scheduler is
-    /// waited for.  (The inbox thread may still wait at the relay for some seconds.  It is not
-    /// waited for: from here on it takes no job and leaves the orders it reads to the next
-    /// engine -- see Worker::end and take_job.)
+    /// waited for -- unless it does not get on (stuck.rs): then only the jobs are, for a moment.
+    /// (The inbox thread may still wait at the relay for some seconds.  It is not waited for:
+    /// from here on it takes no job and leaves the orders it reads to the next engine -- see
+    /// Worker::end and take_job.)
     pub fn stop(mut self) {
         self.w.end();
         plat::delete(&pid_file(&self.w.dir));
         plat::delete(&status_file(&self.w.dir));
         if let Some(t) = self.thread.take() {
-            t.join();
+            while !self.w.over.load(Relaxed) && !stuck::given_up(&self.w) {
+                plat::sleep_ms(50);
+            }
+            if self.w.over.load(Relaxed) {
+                t.join();
+            } else {
+                // (the scheduler would wait for the jobs' threads: they let go of the jobs that
+                // run on, or end them)
+                let end = tick_ms() + 15_000;
+                while tick_ms() < end && self.w.sched.lock().running.iter().any(|r| !r.ended.load(Relaxed)) {
+                    plat::sleep_ms(100);
+                }
+            }
         }
         // (what was started in a terminal ends with it, and the main machine is told)
         self.w.shells.wait_closed();
@@ -560,6 +597,8 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.w.end();
+        // (the data folder's lock goes with this, whatever the scheduler is still at)
+        self.w.cut.store(true, Relaxed);
         plat::delete(&pid_file(&self.w.dir));
     }
 }
@@ -755,13 +794,9 @@ pub fn run(dir: &str) -> i32 {
                 }
                 Ok(None) => {
                     plat::log_info("update", "asked to update: this is the newest version already");
-                    update.done(&e.w);
-                    false
+                    update.done(&e.w)
                 }
-                Err(m) => {
-                    update.failed(&e.w, &m, true);
-                    false
-                }
+                Err(m) => update.failed(&e.w, &m, true),
             },
         };
         if !ready {
@@ -783,7 +818,13 @@ pub fn run(dir: &str) -> i32 {
 /// remove the projects somebody on this machine asked to have removed (bb-worker clean), and
 /// those a worker before this one had begun to
 fn remove_asked(w: &Worker) {
+    w.at.removing("removing projects it was asked to remove");
+    let go = || !w.cut.load(Relaxed);
     cleanup::take_requests(&w.dir, &mut |project, slot| {
+        // (the wish stays for the engine that has the data folder now)
+        if !go() {
+            return false;
+        }
         // (nothing waits on this thread: what cannot go right now goes at the next look)
         if !w.reserve_removal(project, slot) {
             let soon = w.soon(project, slot);
@@ -792,12 +833,12 @@ fn remove_asked(w: &Worker) {
             }
             return !soon;
         }
-        let r = cleanup::remove_project(&w.dir, project, slot);
+        let r = cleanup::remove_project_while(&w.dir, project, slot, &go);
         w.release_removal(project, slot);
         if let Err(e) = r {
             plat::log_warn("worker", &e);
         }
-        true
+        go()
     });
 }
 
@@ -808,6 +849,10 @@ fn scheduler(w: &Arc<Worker>) {
     // an end is told again once the job's own attempt (five minutes at most) is surely over
     let mut resend_age = 0i64;
     let mut online: Option<bool> = None;
+    let remove = |what: &str, r: &str, p: &str, s: &str| {
+        w.at.removing(what);
+        w.remove_in_while(r, p, s, &|| !w.cut.load(Relaxed))
+    };
     // (before a job starts in what was to go)
     remove_asked(w);
     // this program's file was seen to be replaced (said and acted on once)
@@ -816,13 +861,16 @@ fn scheduler(w: &Arc<Worker>) {
         let t = tick_ms();
         if t >= next_cfg {
             next_cfg = t + 3000;
+            w.at.step("reading its settings");
             reload_config(w);
             remove_asked(w);
+            w.at.step("looking for drives it is to use no more");
             // a drive that was given up: what lies there goes as soon as no job runs in it
             let c = w.cfg.lock().clone();
             if c.disk == 0 || c.stores.iter().any(|s| s.disk == 0) {
-                cleanup::give_up(&w.dir, &c, &|r, p, s| w.remove_in(r, p, s));
+                cleanup::give_up(&w.dir, &c, &|r, p, s| remove("removing a project from a drive that was given up", r, p, s));
             }
+            w.at.step("looking whether its programs were replaced");
             // `bb-worker update` asks whoever runs here to start again with the programs that
             // are there now
             if let Some(text) = plat::read_file(&restart_request(&w.dir)) {
@@ -843,27 +891,31 @@ fn scheduler(w: &Arc<Worker>) {
         if t >= next_tidy {
             next_tidy = t + 3_600_000;
             let days = w.cfg.lock().keep_days;
-            cleanup::expire(&w.dir, days, &|r, p, s| w.remove_in(r, p, s));
+            w.at.step("looking for projects that were not used for long");
+            cleanup::expire(&w.dir, days, &|r, p, s| remove("removing a project that was not used for long", r, p, s));
+            w.at.removing("removing the records of old jobs");
             job::prune(&w.dir);
         }
         if t >= next_resend {
             next_resend = t + 30_000;
+            w.at.step("telling the main machine how earlier jobs ended");
             job::resend_pending(w, resend_age);
             resend_age = 360;
         }
+        w.at.step("choosing the next job");
         start_jobs(w);
         watch_memory(w);
         let dirty = core::mem::take(&mut w.sched.lock().dirty);
         if dirty || t >= next_status {
             next_status = t + 10_000;
-            let ok = send_status(w);
-            // (the app on this machine reads it: a worker in the background shows there)
-            let (offer_change, offer_error) = w.offer_reply.lock().clone();
-            let local = LocalStatus { pid: bb_exec::sys::own_pid(), time: now(), online: ok, unpaired: w.unpaired.load(Relaxed), relay_error: w.relay_error.lock().clone(), offer_change, offer_error, status: status(w) };
-            bb_core::util::put_file(&status_file(&w.dir), j::text(&local.to_json()).as_bytes());
+            let st = status(w);
+            *w.last.lock() = Some(st.clone());
+            w.at.step("sending its status to the relay");
+            let ok = put_status(w, &w.relay, &st);
+            put_local(w, ok, st);
             w.online.store(ok, Relaxed);
             if online != Some(ok) {
-                // (one that no longer admits this worker said so in send_status)
+                // (one that no longer admits this worker said so in put_status)
                 if ok {
                     plat::log_info("worker", "connected to the relay");
                 } else if !w.unpaired.load(Relaxed) {
@@ -872,12 +924,14 @@ fn scheduler(w: &Arc<Worker>) {
                 online = Some(ok);
             }
         }
+        w.at.rest();
         let g = w.sched.lock();
         if !g.dirty && !w.stopping() {
             let ms = g.turns.sleep_ms(tick_ms());
             let _ = w.wake.wait_timeout(g, Some(ms));
         }
     }
+    w.at.rest();
     // the job threads see the stop, end their processes and report -- or, handing over, let
     // go of them (what still fetches its files or sends its outputs is waited for)
     let rounds = if w.handover.load(Relaxed) { 6000 } else { 150 };
@@ -888,6 +942,7 @@ fn scheduler(w: &Arc<Worker>) {
         plat::sleep_ms(100);
     }
     w.online.store(false, Relaxed);
+    w.over.store(true, Relaxed);
 }
 
 /// Take over a changed worker.json (bb-worker config, the app's sliders).  The scheduler does
@@ -947,8 +1002,9 @@ fn start_jobs(w: &Arc<Worker>) {
     let (free, ram_total) = (if lent.auto { bb_exec::sys::mem_free() } else { None }, plat::mem_total());
     loop {
         let mut s = w.sched.lock();
-        // the programs are being replaced: what waits keeps waiting (Engine::hold)
-        if w.hold.load(Relaxed) {
+        // the programs are being replaced: what waits keeps waiting (Engine::hold) -- and what an
+        // engine that was stopped still has is the next one's
+        if w.hold.load(Relaxed) || w.stopping() {
             return;
         }
         // (light jobs hold nothing and are not among the jobs at once)
@@ -1082,17 +1138,20 @@ fn watch_memory(w: &Worker) {
     }
 }
 
+/// (the scheduler's: it says what is asked next, before everything that can hang -- stuck.rs)
 fn status(w: &Worker) -> WorkerStatus {
     let c = w.cfg.lock().clone();
+    w.at.step("looking for the drives it keeps projects on");
     // Every place that is there, with what it lends and what the projects in it take -- and
     // the drives named that are not there right now.  The disk in all: every place that lends
     // something, each volume counted once.
     let (mut free, mut total, mut volumes) = (0u64, 0u64, Vec::new());
     let (mut drives, mut workspaces) = (Vec::new(), Vec::new());
     for p in config::places(&w.dir, &c) {
-        let at = if p.path.is_empty() { w.dir.as_str() } else { p.path.as_str() };
-        let (f, t) = plat::fs::free_space(at).unwrap_or((0, 0));
-        let dev = plat::fs::stat(at).map_or(0, |m| m.dev);
+        let place = if p.path.is_empty() { w.dir.as_str() } else { p.path.as_str() };
+        w.at.step(format!("looking at the projects in {}", place));
+        let (f, t) = plat::fs::free_space(place).unwrap_or((0, 0));
+        let dev = plat::fs::stat(place).map_or(0, |m| m.dev);
         if p.limit > 0 && !volumes.contains(&dev) {
             volumes.push(dev);
             free += f;
@@ -1106,6 +1165,7 @@ fn status(w: &Worker) -> WorkerStatus {
     let lent_disk: u64 = drives.iter().filter(|d| d.there).map(|d| d.lent).sum();
     let ((offer_change, offer_error), update_error) = (w.offer_reply.lock().clone(), w.update_error.lock().clone());
     let (lent, load) = (w.lent(), w.load.lock().clone());
+    w.at.step("asking the system how the machine is");
     // everything that asks the system or takes another lock comes before the scheduler's lock
     let (host, cpu_model, ram_free, cpu_busy) = (plat::net::hostname(), plat::cpu_brand(), bb_exec::sys::mem_available(), w.meter.lock().percent());
     let (tools, near) = (w.tools.lock().clone(), w.direct.told());
@@ -1179,13 +1239,23 @@ fn status(w: &Worker) -> WorkerStatus {
         tools,
         tags: c.tags.clone(),
         started: w.started,
+        // (whoever says that of it: stuck::watch)
+        stuck: String::new(),
+        stuck_secs: 0,
     }
 }
 
-fn send_status(w: &Worker) -> bool {
-    let st = status(w);
+/// for the app on this machine: a worker in the background shows there
+pub(crate) fn put_local(w: &Worker, online: bool, status: WorkerStatus) {
+    let (offer_change, offer_error) = w.offer_reply.lock().clone();
+    let local = LocalStatus { pid: bb_exec::sys::own_pid(), time: now(), online, unpaired: w.unpaired.load(Relaxed), relay_error: w.relay_error.lock().clone(), offer_change, offer_error, status };
+    bb_core::util::put_file(&status_file(&w.dir), j::text(&local.to_json()).as_bytes());
+}
+
+/// tell the main machine, over `relay` -> whether the relay took it
+pub(crate) fn put_status(w: &Worker, relay: &Relay, st: &WorkerStatus) -> bool {
     let sealed = crypt::seal(&w.pair, &crypt::aad(&st.id, "status"), j::text(&st.to_json()).as_bytes());
-    match w.relay.status_put(&sealed) {
+    match relay.status_put(&sealed) {
         Ok(()) => {
             w.unpaired.store(false, Relaxed);
             w.relay_error.lock().clear();
