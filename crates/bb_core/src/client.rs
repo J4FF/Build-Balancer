@@ -13,6 +13,10 @@
 //                                last two lines then stays in the local network where it can
 //   direct                       a client for a worker's own server there
 //
+// The way to the relay goes through the proxy the environment names (HTTPS_PROXY, NO_PROXY: see
+// netio::proxy), as a tunnel: the certificate is the relay's and pinned there, too.  The way to a
+// worker's own server never does.
+//
 // One Relay holds one kept-alive connection behind a lock; a thread that waits in a long poll
 // takes its own with fork().  Every call is blocking with timeouts.
 
@@ -25,7 +29,7 @@ use core::fmt;
 
 use netio::client::{Connector, Session};
 use netio::tls::{self, ClientConfig, Identity, Trust};
-use netio::{Client, Headers, HttpError, Stream, Url};
+use netio::{Client, Headers, HttpError, Proxy, Stream, Url};
 use plat::net::{SocketAddr, TcpStream};
 use plat::sync::Mutex;
 
@@ -124,6 +128,8 @@ pub struct Relay {
     seen: Arc<Mutex<Option<[u8; 32]>>>,
     /// a worker's own server: how this side signs in there
     who: Option<Identity>,
+    /// the proxy in between ("host:port", without its credentials), for what an error says
+    via: Option<String>,
     near: Option<Box<dyn Near>>,
 }
 
@@ -191,8 +197,14 @@ impl Relay {
         (client.connect_ms, client.timeout_ms) = if who.is_some() { (NEAR_CONNECT_MS, NEAR_TIMEOUT_MS) } else { (8000, 90_000) };
         client.max_body = 96 << 20;
         client.user_agent = format!("build-balancer/{}", crate::VERSION);
+        // (a worker's own server is in this network: a proxy would not find it)
+        let proxy = if who.is_none() { Proxy::from_env() } else { None };
+        let via = proxy.as_ref().and_then(|p| p.for_url(&base)).map(|e| e.key());
+        if let Some(p) = proxy {
+            client = client.with_proxy(p);
+        }
         let kept = Kept { session: Session::new(client.clone(), base.clone()), client, used: 0 };
-        Relay { session: Mutex::new(kept), base, pin, auth, seen, who, near: None }
+        Relay { session: Mutex::new(kept), base, pin, auth, seen, who, via, near: None }
     }
 
     /// The relay's info for a first contact (setup, pairing).  A relay that does not answer
@@ -240,7 +252,12 @@ impl Relay {
         drop(kept);
         let r = match r {
             Ok(r) => r,
-            Err(e) => return fail(0, format!("{}", e)),
+            Err(e) => {
+                return fail(0, match &self.via {
+                    Some(p) => format!("through the proxy {}: {}", p, e),
+                    None => format!("{}", e),
+                })
+            }
         };
         if (200..300).contains(&r.status) {
             return Ok(r.body_bytes().to_vec());

@@ -81,6 +81,15 @@ Another port, 443 for example where a network lets nothing else out: `bb-relay s
 the workers need version 0.1.19 or later: an older one looks for the relay on 7700 after the first
 contact.
 
+A network that lets programs out only through its http proxy: the programs take the proxy from
+`HTTPS_PROXY` (`http://[USER:PASSWORD@]HOST:PORT`), as curl does, and reach the relay through it;
+hosts in `NO_PROXY` are reached directly. The proxy only passes on what is encrypted, and the
+relay's certificate is checked as before. Many proxies allow no port but 443, so let the relay
+listen there. A worker that runs as a service on Linux does not see the variables of your
+terminal: `sudo systemctl edit buildbalancer-worker`, and there `[Service]` and
+`Environment=HTTPS_PROXY=http://HOST:PORT`. Connections to a worker in the same network never go
+through the proxy; `bb update` and the messages to your phone do not use it yet.
+
 ### 2. Your main PC
 
 Fetch Build Balancer (the line above), open **BuildBalancer**, choose **This is my main

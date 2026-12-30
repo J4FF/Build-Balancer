@@ -91,6 +91,8 @@ main machine and worker on the one runner:
     listed, brought to and taken from, and is shut again afterwards.
   - *a relay on port 443*, with a main machine and a worker of its own: found again after the
     first contact, paired through, a job runs (Linux gives that port to root only: skipped there).
+  - *a relay behind an http proxy* (`HTTPS_PROXY`; a Python script plays the proxy): set up, paired
+    through, a job runs; `NO_PROXY`, a proxy that refuses, one that leads to another relay.
   - *copy and paste* with a stand-in for the worker's screen, keys and clipboard (development
     builds only); on Windows and macOS the runner's own clipboard, too.
   - *a worker that is stuck* (held up on purpose, in a terminal and in the app): it says so and
