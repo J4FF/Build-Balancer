@@ -119,7 +119,9 @@ if [ -f "$st_app" ]; then
     printf '{"background": true}' >"$BB_CONFIG/notify.json"
     st_tells() { grep "title=smoke-stuck does not get on" "$work/st-app.log"; }
     st_works() { grep "title=smoke-stuck works again" "$work/st-app.log"; }
-    jfgui_TRAY_DRYRUN=1 BB_NOTIFY_STEP_SECS=1 BB_NOTIFY_GONE_SECS=2 BB_SILENT_SECS=5 "$st_app" --background --config "$BB_CONFIG" --data "$work/no-worker" --lang en >"$work/st-app.log" 2>&1 &
+    # (15 s: a worker reports every ten.  With less it counts as silent in between, and an app
+    # that looks every five may always meet it then)
+    jfgui_TRAY_DRYRUN=1 BB_NOTIFY_STEP_SECS=1 BB_NOTIFY_GONE_SECS=2 BB_SILENT_SECS=15 "$st_app" --background --config "$BB_CONFIG" --data "$work/no-worker" --lang en >"$work/st-app.log" 2>&1 &
     st_apppid=$!
     st_appwin=$(winpid "$st_apppid")
     check "the app tells of it" 1 "$(wait_for 40 st_tells | grep -c "has started no job for")"
